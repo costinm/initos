@@ -25,8 +25,11 @@ machine. Then transfer the complete store closure and rendered configuration
 to TARGET over SSH, activate the already-built system there, and set the next
 boot to the alternate InitOS slot. --reboot reboots after a successful upgrade.
 
-TARGET is an ssh destination such as root@host17. The target must already have
-initos-upgrade installed and the SSH user must be root.
+TARGET is an ssh destination such as root@host17. The SSH user must be root.
+The target does not need initos-upgrade installed: the version packaged with
+the system closure (nix/initos-upgrade.nix) is transferred with the store and
+run from there, so the tool on the target cannot drift from the upgrade flow
+the build machine expects.
 EOF
     exit 2
 }
@@ -47,7 +50,7 @@ main() {
     local hostname="${2}"
     local target="${3}"
     local reboot_option="${4:-}"
-    local work rendered system_link system_path remote_config
+    local work rendered system_link system_path remote_config remote_upgrade
     local -a closure
 
     [ -f "${source}" ] || { echo "ERROR: NixOS configuration not found: ${source}" >&2; exit 1; }
@@ -72,6 +75,8 @@ main() {
     CONFIGURE_WORK="${work}"
     CONFIGURE_TARGET="${target}"
     trap configure_cleanup EXIT
+    repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    export NIX_PATH="${NIX_PATH:+${NIX_PATH}:}initos=${repo_root}"
     rendered="${work}/configuration.nix"
     system_link="${work}/result"
     sed "s/\\\$INITOS_HOSTNAME/${hostname}/g" "${source}" > "${rendered}"
@@ -90,7 +95,15 @@ main() {
 
     mapfile -t closure < <(nix-store --query --requisites "${system_path}")
     echo "Transferring ${#closure[@]} store paths to ${target}"
-    nix-store --export "${closure[@]}" | ssh "${target}" 'nix-store --import >/dev/null'
+    # nix copy only sends paths the target is missing and streams NARs over
+    # the store serve protocol, which is much faster than a full export over
+    # SSH. Fall back to the plain nix-store export if the target's nix is too
+    # old for the serve protocol.
+    if ! nix --extra-experimental-features 'nix-command' \
+            copy --to "ssh://${target}" "${system_path}"; then
+        echo "nix copy failed; falling back to nix-store export/import"
+        nix-store --export "${closure[@]}" | ssh "${target}" 'nix-store --import >/dev/null'
+    fi
 
     remote_config=$(ssh "${target}" 'mktemp /tmp/initos-configuration.XXXXXX')
     case "${remote_config}" in
@@ -98,11 +111,20 @@ main() {
         *) echo "ERROR: target returned an unsafe temporary path: ${remote_config}" >&2; exit 1 ;;
     esac
     CONFIGURE_REMOTE_CONFIG="${remote_config}"
+
+    # Run the initos-upgrade packaged with the system closure; the
+    # configuration must include it so the tool version always matches the
+    # deployed configuration.
+    remote_upgrade="${system_path}/sw/bin/initos-upgrade"
+    ssh "${target}" test -x "${remote_upgrade}" || {
+        echo "ERROR: ${remote_upgrade} is missing on ${target}; add initos-upgrade to environment.systemPackages" >&2
+        exit 1
+    }
     scp "${rendered}" "${target}:${remote_config}"
     if [ "${reboot_option}" = --reboot ]; then
-        ssh "${target}" initos-upgrade configure "${remote_config}" "${system_path}" --boot-next --reboot
+        ssh "${target}" "${remote_upgrade}" configure "${remote_config}" "${system_path}" --boot-next --reboot
     else
-        ssh "${target}" initos-upgrade configure "${remote_config}" "${system_path}" --boot-next
+        ssh "${target}" "${remote_upgrade}" configure "${remote_config}" "${system_path}" --boot-next
     fi
     ssh "${target}" rm -f -- "${remote_config}"
     CONFIGURE_REMOTE_CONFIG=""

@@ -6,6 +6,21 @@
 
 { config, lib, pkgs, ... }:
 
+let
+  # ssh-mesh module: mesh-init supervisor plus the ssh-mesh SSH/HTTP server.
+  # The server runs as a child supervised by mesh-init, not as a systemd unit;
+  # its configuration is seeded on first start from the packaged defaults.
+  # Must match the ssh-mesh input in the top-level flake.nix.
+  sshMesh = builtins.getFlake "github:costinm/ssh-mesh";
+  # Build-side composefs tool: turns a Nix store closure into a composefs
+  # image and /z/composefs object store.
+  nixComposefs = (builtins.getFlake "github:costinm/nix-composefs").packages.${pkgs.system}.nixComposefs;
+  # Packaged target-side upgrade tool; transferred with the system closure so
+  # the activation step runs the version matching this configuration. The
+  # <initos> search path must be provided by the caller (configure-nixos sets
+  # it to the repository root).
+  initos-upgrade = pkgs.callPackage <initos/nix/initos-upgrade.nix> { };
+in
 {
   #imports =
   #  [ # Include the results of the hardware scan.
@@ -21,7 +36,9 @@
 
   #This breaks getty and other things - not the right approach
   boot.isContainer = false;
-  
+
+  imports = [ sshMesh.nixosModules.mesh-init ];
+
   fileSystems."/" = {
     device = "none";
     fsType = "tmpfs";
@@ -142,7 +159,7 @@
   # List packages installed in system profile.
   # You can use https://search.nixos.org/ to find more packages (and options).
   environment.systemPackages = with pkgs; [
-     tmux 
+     tmux
      labwc
      foot
      mc
@@ -154,11 +171,13 @@
      curl
      git
      composefs
+     nixComposefs
      fsverity-utils
      jq
      skopeo
      umoci
-     
+     sshMesh.packages.${pkgs.system}.ssh-mesh
+     initos-upgrade
    ];
 
   systemd.services.initos-rc-local = {
@@ -190,6 +209,18 @@
        PermitRootLogin = "yes";
      };
    };
+
+  # mesh-init supervises the ssh-mesh service (SSH on 15022, HTTP on 8080).
+  # Service configuration lives in /home/system/etc/mesh-init and is seeded
+  # from /opt/ssh-mesh/share/mesh-init/defaults on first start; the module
+  # never rewrites operator-edited files there.
+  services.mesh-init = {
+    enable = true;
+    package = sshMesh.packages.${pkgs.system}.ssh-mesh;
+    authorizedKeys = [
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILKkZBAiTUDYeQNH2YWVBhY2ONSvD80akbrvDqmIiNyF build@devvm.h.webinf.info"
+    ];
+  };
 
   
 

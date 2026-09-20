@@ -13,9 +13,13 @@
       url = "github:costinm/ssh-mesh";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    nix-composefs = {
+      url = "github:costinm/nix-composefs";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
-  outputs = { self, nixpkgs, rust-overlay, crane, flake-utils, ssh-mesh }:
+  outputs = { self, nixpkgs, rust-overlay, crane, flake-utils, ssh-mesh, nix-composefs }:
     let
       system = "x86_64-linux";
       muslTarget = "x86_64-unknown-linux-musl";
@@ -114,6 +118,7 @@
         inherit nixpkgs flake-utils;
       };
       sshMesh = ssh-mesh.packages.${system}.default;
+      nixComposefs = nix-composefs.packages.${system}.nixComposefs;
       gpu = gpuFlake.packages.${system}.default;
       vm = pkgs.symlinkJoin {
         name = "initos-vm";
@@ -372,10 +377,13 @@
         };
       };
 
+      # Shared with nix/ui/etc/nixos/configuration.nix via nix/initos-upgrade.nix
+      initos-upgrade = pkgs.callPackage ./nix/initos-upgrade.nix { };
+
     in
     {
       packages.${system} = {
-        inherit initos efi initos-signer directBootInitrd linux-direct-efi kernel-host-direct-efi docker-image docker-signer-tools-image docker-kernel-artifacts-image docker-signer-kernel-image docker-host-runtime-image deps initos-host initos-host-with-nvidia gpu vm;
+        inherit initos efi initos-upgrade initos-signer directBootInitrd linux-direct-efi kernel-host-direct-efi docker-image docker-signer-tools-image docker-kernel-artifacts-image docker-signer-kernel-image docker-host-runtime-image deps initos-host initos-host-with-nvidia gpu vm nixComposefs;
         default = initos-signer;
       };
     };

@@ -17,6 +17,21 @@
     },
     "crane_2": {
       "locked": {
+        "lastModified": 1788465171,
+        "narHash": "sha256-Y1/TTVXjYXGF068IThQH9fPSZ0SIE74PABlUxnWTUH0=",
+        "owner": "ipetkov",
+        "repo": "crane",
+        "rev": "eb35abda9f232cc6610b1d1e3200d15c49b7ac54",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ipetkov",
+        "repo": "crane",
+        "type": "github"
+      }
+    },
+    "crane_3": {
+      "locked": {
         "lastModified": 1781825982,
         "narHash": "sha256-SlXKwIRIhrOSAcTjCB3ftPLzJWZStQIPS7J1FlZPnKk=",
         "owner": "ipetkov",
@@ -66,6 +81,28 @@
         "type": "github"
       }
     },
+    "nix-composefs": {
+      "inputs": {
+        "crane": "crane_2",
+        "nixpkgs": [
+          "nixpkgs"
+        ],
+        "rust-overlay": "rust-overlay"
+      },
+      "locked": {
+        "lastModified": 1789875749,
+        "narHash": "sha256-xegX2r4kun7P58667Jw4YS3pg1w95Bf9KQp/JCA8rWA=",
+        "owner": "costinm",
+        "repo": "nix-composefs",
+        "rev": "496d6a1be4701acd54bc2070b73317b16a82ab57",
+        "type": "github"
+      },
+      "original": {
+        "owner": "costinm",
+        "repo": "nix-composefs",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1788752844,
@@ -86,12 +123,34 @@
       "inputs": {
         "crane": "crane",
         "flake-utils": "flake-utils",
+        "nix-composefs": "nix-composefs",
         "nixpkgs": "nixpkgs",
-        "rust-overlay": "rust-overlay",
+        "rust-overlay": "rust-overlay_2",
         "ssh-mesh": "ssh-mesh"
       }
     },
     "rust-overlay": {
+      "inputs": {
+        "nixpkgs": [
+          "nix-composefs",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1789196581,
+        "narHash": "sha256-yJr1Bt4fKkKIpPYbsKGqJ0VFdoDnURgRwuffmBQ2WzY=",
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "rev": "228ecefb6329d5a531b77b46b581a2f0c26ee056",
+        "type": "github"
+      },
+      "original": {
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "type": "github"
+      }
+    },
+    "rust-overlay_2": {
       "inputs": {
         "nixpkgs": [
           "nixpkgs"
@@ -111,7 +170,7 @@
         "type": "github"
       }
     },
-    "rust-overlay_2": {
+    "rust-overlay_3": {
       "inputs": {
         "nixpkgs": [
           "ssh-mesh",
@@ -134,19 +193,19 @@
     },
     "ssh-mesh": {
       "inputs": {
-        "crane": "crane_2",
+        "crane": "crane_3",
         "flake-utils": "flake-utils_2",
         "nixpkgs": [
           "nixpkgs"
         ],
-        "rust-overlay": "rust-overlay_2"
+        "rust-overlay": "rust-overlay_3"
       },
       "locked": {
-        "lastModified": 1788563298,
-        "narHash": "sha256-woMmTxIaoROmPICSW/wDbB2wUtY06YJMPPWhjagNP0M=",
+        "lastModified": 1789871254,
+        "narHash": "sha256-LVGe3QKCa2jsWA174ddhDAudTFhLIYjgxcFrgiDa+Ls=",
         "owner": "costinm",
         "repo": "ssh-mesh",
-        "rev": "c669115cb9d33b9b536e89f4c40563b63fb0b9b2",
+        "rev": "c987ed56cc8bc40c75986511cf469715c79eac04",
         "type": "github"
       },
       "original": {
