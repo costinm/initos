@@ -7,8 +7,6 @@ usage() {
 Usage:
   initos-upgrade fetch [OWNER/REPO] [TAG] [DEST]
   initos-upgrade configure CONFIGURATION_NIX SYSTEM_PATH [--boot-next] [--reboot]
-  initos-upgrade firmware-publish FIRMWARE_TREE BARE_REPO [REF]
-  initos-upgrade firmware-fetch GIT_URL REV COMPOSEFS_IMAGE SLOT
   initos-upgrade install RELEASE_DIR DISK SLOT --write
 
 fetch downloads and verifies the stable signed release assets.
@@ -17,27 +15,11 @@ configure records an already-rendered configuration and SYSTEM_PATH under
 boot into the alternate InitOS slot. --reboot requires --boot-next. It must run
 as root. Closure construction and transfer belong on the build machine; use
 scripts/configure-nixos from the InitOS source tree.
-firmware-publish stores a firmware tree in a bare Git repository and prints the
-commit ID. firmware-fetch incrementally fetches that commit, materializes
-fs-verity-enabled composefs backing objects under /z/img/composefs, and verifies
-none are missing.
 install atomically extracts the signed slot payload into /z/img/SLOT, updates
 its slot-local firmware payload, and writes its VFAT image to DISK partition
 SLOT. SLOT must be 101 or 102; --write is mandatory.
 EOF
     exit 2
-}
-
-firmware_tree_root() {
-    local tree="${1}"
-    if [ -d "${tree}/lib/firmware" ]; then
-        printf '%s\n' "${tree}/lib/firmware"
-    elif [ -d "${tree}" ]; then
-        printf '%s\n' "${tree}"
-    else
-        echo "ERROR: firmware tree not found: ${tree}" >&2
-        return 1
-    fi
 }
 
 image_has_signature() {
@@ -179,141 +161,6 @@ configure_nixos() {
     fi
 }
 
-firmware_publish() {
-    local tree="${1:?firmware tree is required}"
-    local repo="${2:?bare Git repository path is required}"
-    local ref="${3:-refs/heads/main}"
-    local tree_root tree_id commit_id
-
-    tree_root=$(firmware_tree_root "${tree}")
-    case "${ref}" in
-        refs/heads/*) ;;
-        *) echo "ERROR: publish ref must start with refs/heads/: ${ref}" >&2; exit 1 ;;
-    esac
-    if [ ! -d "${repo}" ]; then
-        install -d -m 0755 "$(dirname "${repo}")"
-        git init --bare --initial-branch=main "${repo}" >/dev/null
-    fi
-    if [ ! -f "${repo}/HEAD" ]; then
-        echo "ERROR: not a bare Git repository: ${repo}" >&2
-        exit 1
-    fi
-    # Firmware blobs are binary inputs even when a filename looks textual.
-    # Never apply a caller's line-ending conversion policy.
-    GIT_DIR="${repo}" git config core.autocrlf false
-
-    GIT_DIR="${repo}" GIT_WORK_TREE="${tree_root}" git read-tree --empty
-    GIT_DIR="${repo}" GIT_WORK_TREE="${tree_root}" git add -A
-    tree_id=$(GIT_DIR="${repo}" git write-tree)
-    commit_id=$(printf 'InitOS firmware tree %s\n' "${tree_id}" | \
-        GIT_AUTHOR_NAME=InitOS GIT_AUTHOR_EMAIL=initos@localhost \
-        GIT_COMMITTER_NAME=InitOS GIT_COMMITTER_EMAIL=initos@localhost \
-        GIT_AUTHOR_DATE='@1 +0000' GIT_COMMITTER_DATE='@1 +0000' \
-        GIT_DIR="${repo}" git commit-tree "${tree_id}")
-    GIT_DIR="${repo}" git update-ref "${ref}" "${commit_id}"
-    GIT_DIR="${repo}" git symbolic-ref HEAD "${ref}"
-    : > "${repo}/git-daemon-export-ok"
-    chmod -R a+rX "${repo}"
-    printf '%s\n' "${commit_id}"
-}
-
-firmware_fetch() {
-    local git_url="${1:?firmware Git URL is required}"
-    local revision="${2:?firmware Git revision is required}"
-    local composefs_image="${3:?composefs image is required}"
-    local slot="${4:?slot is required}"
-    local destination shared_root objects
-    local repo source_repo record mode path object_id object_type
-    local stage object_file digest object_dir object_name tree_path link_target
-
-    case "${slot}" in
-        101|102) ;;
-        *) echo "ERROR: SLOT must be 101 or 102" >&2; exit 1 ;;
-    esac
-    destination="/z/img/${slot}/firmware-objects"
-    shared_root="/z/img/composefs"
-    objects="${shared_root}/objects"
-    if [[ ! "${revision}" =~ ^[0-9a-f]{40}$ ]] && [[ ! "${revision}" =~ ^[0-9a-f]{64}$ ]]; then
-        echo "ERROR: firmware revision must be a 40- or 64-character Git commit ID" >&2
-        exit 1
-    fi
-    if [ ! -f "${composefs_image}" ]; then
-        echo "ERROR: composefs image not found: ${composefs_image}" >&2
-        exit 1
-    fi
-
-    install -d -m 0755 "${destination}" "${destination}/revisions" \
-        "${destination}/trees" "${shared_root}" "${objects}" /z/img/git
-    # New installations use one append-only CAS shared by both boot slots.
-    # Retain an existing slot-local objects directory for compatibility; boot
-    # prefers the shared CAS and falls back to the legacy directory.
-    if [ ! -e "${destination}/objects" ]; then
-        ln -s ../../composefs/objects "${destination}/objects"
-    fi
-    if [ -d "${git_url}/objects" ]; then
-        source_repo="${git_url}"
-    else
-        repo="/z/img/git/initos-firmware.git"
-        if [ ! -f "${repo}/HEAD" ]; then
-            git init --bare --initial-branch=main "${repo}" >/dev/null
-        fi
-        git --git-dir="${repo}" fetch --no-tags "${git_url}" "${revision}"
-        source_repo="${repo}"
-    fi
-    git --git-dir="${source_repo}" rev-parse --verify "${revision}^{commit}" >/dev/null
-
-    stage=$(mktemp -d "${destination}/.objects.XXXXXX")
-    # Expand the private mktemp path now: function-local variables no longer
-    # exist when an EXIT trap runs after an error.
-    trap "rm -rf -- '${stage}'" EXIT
-    mkdir -p "${stage}/tree"
-    git --git-dir="${source_repo}" ls-tree -r -z "${revision}" | \
-      while IFS= read -r -d "" record; do
-        mode=${record%% *}
-        object_type=${record#* }
-        object_type=${object_type%% *}
-        [ "${object_type}" = blob ] || continue
-        object_id=${record#* blob }
-        object_id=${object_id%%$'\t'*}
-        path=${record#*$'\t'}
-        case "/${path}/" in
-            *'/../'*|*'/./'*) echo "ERROR: unsafe Git path: ${path}" >&2; exit 1 ;;
-        esac
-        tree_path="${stage}/tree/${path}"
-        mkdir -p "$(dirname "${tree_path}")"
-        if [ "${mode}" = 120000 ]; then
-            link_target=$(git --git-dir="${source_repo}" cat-file blob "${object_id}")
-            ln -s "${link_target}" "${tree_path}"
-            continue
-        fi
-        object_file=$(mktemp "${stage}/object.XXXXXX")
-        git --git-dir="${source_repo}" cat-file blob "${object_id}" > "${object_file}"
-        digest=$(fsverity digest "${object_file}" | awk '{print $1}' | sed 's/^sha256://')
-        object_dir="${objects}/$(printf '%s' "${digest}" | cut -c1-2)"
-        object_name=$(printf '%s' "${digest}" | cut -c3-)
-        mkdir -p "${object_dir}"
-        if [ ! -e "${object_dir}/${object_name}" ]; then
-            fsverity enable "${object_file}" >/dev/null
-            chmod 0444 "${object_file}"
-            mv "${object_file}" "${object_dir}/${object_name}"
-        else
-            rm -f "${object_file}"
-        fi
-        ln -s "${object_dir}/${object_name}" "${tree_path}"
-    done
-    composefs-info --basedir="${objects}" missing-objects "${composefs_image}"
-    if [ -e "${destination}/trees/${revision}" ]; then
-        rm -rf "${stage}/tree"
-    else
-        mv "${stage}/tree" "${destination}/trees/${revision}"
-    fi
-    printf '%s\n' "${git_url}" > "${destination}/revisions/${revision}.source"
-    ln -sfn "trees/${revision}" "${destination}/current"
-    rm -rf "${stage}"
-    trap - EXIT
-    printf '%s\n' "${objects}"
-}
-
 partition_device() {
     local disk="${1}"
     local slot="${2}"
@@ -419,8 +266,6 @@ main() {
     case "${1:-}" in
         fetch) shift; fetch_release "$@" ;;
         configure) shift; [ "$#" -ge 2 ] && [ "$#" -le 4 ] || usage; configure_nixos "$@" ;;
-        firmware-publish) shift; [ "$#" -ge 2 ] && [ "$#" -le 3 ] || usage; firmware_publish "$@" ;;
-        firmware-fetch) shift; [ "$#" -eq 4 ] || usage; firmware_fetch "$@" ;;
         install) shift; [ "$#" -eq 4 ] || usage; install_slot "$@" ;;
         *) usage ;;
     esac

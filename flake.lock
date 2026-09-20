@@ -90,11 +90,11 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1789875749,
-        "narHash": "sha256-xegX2r4kun7P58667Jw4YS3pg1w95Bf9KQp/JCA8rWA=",
+        "lastModified": 1789878263,
+        "narHash": "sha256-pCbqcwxWtv5Pi7HoVzaPHcJQyk7vxjaRK/oEg53r8Xo=",
         "owner": "costinm",
         "repo": "nix-composefs",
-        "rev": "496d6a1be4701acd54bc2070b73317b16a82ab57",
+        "rev": "aeb92ae042f3bd7921d2a1d1159659823ec8cdab",
         "type": "github"
       },
       "original": {

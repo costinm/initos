@@ -30,10 +30,6 @@ SECRETS="${secrets_dir}" SIGNING_KEYS_REQUIRED=1 \
     "${signer}/bin/sign.sh" artifacts "${work_dir}/signed" \
     "${kernel}/opt/kernel-image" "${signer}"
 printf '%s\n' "${revision}" > "${work_dir}/signed/img/revision"
-if [ -n "${FIRMWARE_REVISION:-}" ]; then
-    printf '%s\n' "${FIRMWARE_REVISION}" > "${work_dir}/signed/img/firmware.git-revision"
-fi
-
 tar -C "${work_dir}/signed/img" \
     --exclude='firmware*.erofs*' \
     -czf "${output_dir}/initos-signed-slot.tar.gz" .

@@ -93,8 +93,8 @@ firmware-oci-current.objects
 `/z/img/101` or `/z/img/102`: `boot-initos-signed.vfat`, the InitOS image and
 signatures, signed module EROFS images, and the signed
 `firmware-light.composefs` metadata image. Firmware regular-file content lives
-in the shared `/z/img/composefs/objects` CAS and is transported either through
-Git for local builds or `ghcr.io/<owner>/initos-firmware` for GitHub builds.
+in the shared `/z/img/composefs/objects` CAS and is transported through
+`ghcr.io/<owner>/initos-firmware` for GitHub builds.
 There is intentionally no full firmware EROFS or signed-artifact NAR:
 the release does not transfer a Nix closure full of mostly unchanged inputs.
 
@@ -112,10 +112,11 @@ OverlayFS/metacopy, and fs-verity. Boot requires the slot-local signed composefs
 metadata and the shared fs-verity object store; it does not fall back to a
 self-contained firmware image.
 
-The `git-hashing` Nix feature supplies Git blob/tree content addresses, but by
-itself it does not make an ordinary binary cache transfer changed files from a
-monolithic Nix output. File-granular upgrades additionally require a
-Git-object-capable source/store for the firmware tree (or finer Nix outputs).
+The composefs-rs firmware-CAS OCI experiment is published separately as
+`ghcr.io/<owner>/initos-firmware-composefs`. It follows the same periodic
+baseline and bounded-20-percent-delta policy as the established firmware OCI
+artifact. It transports only repository objects today; it does not replace the
+signed boot firmware image or its established `/z/img/composefs/objects` CAS.
 
 Local and GitHub release builds use the same entry point. All mutable local
 build/sign/package state stays below the checkout's ignored `target/`
@@ -131,12 +132,6 @@ test keys, uploads the slot archive and checksum, and publishes the firmware
 CAS as `ghcr.io/<owner>/initos-firmware:<revision>`. The `baseline` tag is
 replaced when the compressed cumulative delta exceeds 20 percent of its layer;
 `latest` and revision tags select the current baseline-plus-delta manifest.
-Trusted main builds also publish the deterministic firmware tree to
-`https://git.h.webinf.info/costin/initos-firmware`, retain it under
-`github-<revision>`, and include its Git commit ID as `firmware.git-revision` in
-the slot payload. The repository-scoped `GITEA_FIRMWARE_SSH_KEY` deploy key is
-used with strict host verification against `GITEA_KNOWN_HOSTS`; neither secret
-is embedded in a URL or repository configuration.
 
 Import OCI firmware before installing its corresponding slot archive:
 
@@ -147,11 +142,9 @@ sudo initos-firmware-oci import \
 ```
 
 The importer validates every digest-named object, enables fs-verity on its
-inode, and verifies that the metadata image has no missing objects. Local builds
-may continue using `initos-upgrade firmware-publish` and `firmware-fetch` to
-exercise the Git transport against the same CAS and composefs metadata.
+inode, and verifies that the metadata image has no missing objects.
 
-## Publish and fetch the incremental firmware tree
+## Configure NixOS hosts
 
 `SIGN_HOST` is the build and firmware source machine; `SERVER_HOST` is a
 separate server.
@@ -208,44 +201,6 @@ other environment needed by its commands. Inspect failures with:
 systemctl status initos-rc-local.service
 journalctl -u initos-rc-local.service -b
 ```
-
-On `SIGN_HOST`, publish a built firmware output into a persistent bare
-repository:
-
-```sh
-firmware=$(nix build ./linux#firmware --no-link --print-out-paths)
-revision=$(initos-upgrade firmware-publish \
-  "$firmware" /z/img/git/initos-firmware.git)
-```
-
-If consumers can access `SIGN_HOST`, fetch a pinned commit and construct the
-composefs object directory directly:
-
-```sh
-initos-upgrade firmware-fetch \
-  "build@${SIGN_HOST}:/z/img/git/initos-firmware.git" \
-  "$revision" "/z/img/${SLOT}/firmware-light.composefs" "${SLOT}"
-```
-
-Where SSH access intentionally runs only from `SIGN_HOST` to a consumer, push the
-bare repository to that consumer and materialize from the local path instead:
-
-```sh
-ssh "root@${UI_HOST}" 'git init --bare --initial-branch=main /z/img/git/initos-firmware.git'
-git --git-dir=/z/img/git/initos-firmware.git push \
-  "root@${UI_HOST}:/z/img/git/initos-firmware.git" refs/heads/main
-ssh "root@${UI_HOST}" initos-upgrade firmware-fetch \
-  /z/img/git/initos-firmware.git "$revision" \
-  "/z/img/${SLOT}/firmware-light.composefs" "${SLOT}"
-```
-
-Git transfers and retains objects, so later pushes reuse unchanged firmware
-blobs. `firmware-fetch` streams each Git blob into the shared digest object
-directory, enables fs-verity on new objects, and validates the directory
-against the signed composefs metadata. The firmware contents therefore do not
-need to be copied into `/nix/store`. `trusted-users = root costin system build`
-on `SIGN_HOST` authorizes the local `build` account for privileged Nix operations,
-but it does not grant SSH access.
 
 ## Import on the master and promote through canary
 
