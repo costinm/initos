@@ -123,6 +123,39 @@ verify_mount_fixtures() {
     fi
 }
 
+verify_composefs_9p() {
+    echo "=== QEMU COMPOSEFS 9P TEST ==="
+    mkdir -p /mnt/qemu-composefs-meta /mnt/qemu-composefs
+    composefs_device=
+    for serial in /sys/block/vd*/device/serial /sys/block/nvme*n*/device/serial; do
+        if [ -r "${serial}" ] && [ "$(tr -d ' ' < "${serial}")" = "composefs-meta" ]; then
+            composefs_device="/dev/$(basename "${serial%/device/serial}")"
+            break
+        fi
+    done
+    if [ -z "${composefs_device}" ]; then
+        echo "=== QEMU COMPOSEFS 9P FAIL (METADATA DEVICE NOT FOUND) ==="
+        return
+    fi
+    if ! mount -t erofs -o ro "${composefs_device}" /mnt/qemu-composefs-meta; then
+        echo "=== QEMU COMPOSEFS 9P FAIL (EROFS BLOCK MOUNT) ==="
+        return
+    fi
+    if ! mount -t overlay composefs \
+        -o "metacopy=on,redirect_dir=on,lowerdir=/mnt/qemu-composefs-meta::/x/composefs-objects" \
+        /mnt/qemu-composefs; then
+        echo "=== QEMU COMPOSEFS 9P FAIL (COMPOSEFS MOUNT) ==="
+        return
+    fi
+    cfs_data=$(cat /mnt/qemu-composefs/test/fixture.txt 2>&1)
+    echo "QEMU COMPOSEFS FIXTURE READ: [${cfs_data}]"
+    if [ "${cfs_data}" = "initos qemu composefs fixture" ]; then
+        echo "=== QEMU COMPOSEFS 9P OK ==="
+    else
+        echo "=== QEMU COMPOSEFS 9P FAIL (CONTENT) ==="
+    fi
+}
+
 run_tests() {
     echo "===== Hello World from initos! ====="
     echo "Kernel: $(uname -r)"
@@ -247,11 +280,18 @@ if ! touch /z/.initos-qemu-state-check 2>/dev/null; then
 fi
 rm -f /z/.initos-qemu-state-check
 
-tag9p=/sys/bus/virtio/drivers/9pnet_virtio/virtio0/mount_tag
-if [ -r "${tag9p}" ]; then
+tag9p=
+for candidate in /sys/bus/virtio/drivers/9pnet_virtio/virtio*/mount_tag; do
+    if [ -r "${candidate}" ]; then
+        tag9p="${candidate}"
+        break
+    fi
+done
+if [ -n "${tag9p}" ]; then
     echo "Using qemu 9p $(cat "${tag9p}")"
     mkdir -p /x
     if mount -t 9p -o trans=virtio,version=9p2000.L "$(cat "${tag9p}")" /x; then
+        verify_composefs_9p
         if [ -f /x/test.sh ]; then
             exec /x/test.sh
         fi

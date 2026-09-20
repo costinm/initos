@@ -367,6 +367,16 @@ build_qemu_mount_fixtures() {
         "${fixture_root}/modules"
     SECRETS="${keys}" "${src}/sidecar/bin/sign.sh" image \
         "${ARTIFACTS}/img" "modules-${kernel_release}.erofs"
+
+    # The metadata image is attached to QEMU as a block device. Its backing
+    # objects stay in the QEMU 9p share, exercising composefs without making
+    # fs-verity part of this transport/mount smoke test.
+    mkdir -p "${out}/qemu/composefs-source/test" "${out}/qemu/composefs-objects"
+    printf 'initos qemu composefs fixture\n' \
+        > "${out}/qemu/composefs-source/test/fixture.txt"
+    mkcomposefs --use-epoch --threads=1 \
+        --digest-store="${out}/qemu/composefs-objects" \
+        "${out}/qemu/composefs-source" "${out}/qemu/composefs.erofs"
 }
 
 # 4.1 Pack a STATE rootfs containing all image artifacts.

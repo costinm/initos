@@ -107,6 +107,14 @@ nix build ./linux#firmwareImagesLight --out-link target/initos-firmware-light
 
 `firmware-light.basedir` contains the slot-relative `../../composefs/objects`
 marker; it never embeds a build-host path.
+
+The independent composefs-rs firmware-CAS experiment runs manually or weekly
+in `composefs-firmware.yml`. It publishes only its object-store OCI artifact
+and rolling inventory; it is not part of a signed boot release. When that
+experiment gains a receiver, its InitOS-owned repository root is
+`/z/initos/cfs`. Keep general Nix closure repositories at `/z/cfs`; these
+short names deliberately distinguish the new repositories from the existing
+boot-slot `/z/img/composefs` layout until that runtime is migrated.
 The kernel configuration enables built-in EROFS, file-backed EROFS,
 OverlayFS/metacopy, and fs-verity. Boot requires the slot-local signed composefs
 metadata and the shared fs-verity object store; it does not fall back to a

@@ -46,6 +46,30 @@ set_out() {
     ESP_DIR="${out}/test_efi"
 }
 
+stage_composefs_fixture() {
+    local fixture_source="${out}/qemu/composefs-source"
+    local fixture_objects="${out}/qemu/composefs-objects"
+    local fixture_image="${out}/qemu/composefs.erofs"
+    local nix_bin
+
+    mkdir -p "${fixture_source}/test" "${fixture_objects}"
+    printf 'initos qemu composefs fixture\n' > "${fixture_source}/test/fixture.txt"
+    if command -v mkcomposefs >/dev/null 2>&1; then
+        mkcomposefs --use-epoch --threads=1 --digest-store="${fixture_objects}" \
+            "${fixture_source}" "${fixture_image}"
+        return
+    fi
+
+    nix_bin=$(type -P nix || true)
+    if [ -z "${nix_bin}" ]; then
+        echo "mkcomposefs is required to stage the composefs QEMU fixture" >&2
+        exit 1
+    fi
+    "${nix_bin}" shell nixpkgs#composefs --command \
+        mkcomposefs --use-epoch --threads=1 --digest-store="${fixture_objects}" \
+        "${fixture_source}" "${fixture_image}"
+}
+
 stage_nix_artifacts() {
     local nix_result="${1:-${NIX_RESULT:-result}}"
     local rootfs_img="${nix_result}/img/initos.erofs"
@@ -61,7 +85,9 @@ stage_nix_artifacts() {
 
     set_out "${NIX_QEMU_OUT:-${src}/target/nix-qemu}"
 
-    rm -rf "${ESP_DIR}" "${out}/disks" "${out}/qemu/state.ext4"
+    rm -rf "${ESP_DIR}" "${out}/disks" "${out}/qemu/state.ext4" \
+        "${out}/qemu/composefs-source" "${out}/qemu/composefs-objects" \
+        "${out}/qemu/composefs.erofs"
     mkdir -p "${ESP_DIR}" "${out}/disks/state/img" "${out}/test"
 
     cp "${rootfs_img}" "${out}/disks/state/img/initos.erofs"
@@ -81,6 +107,7 @@ stage_nix_artifacts() {
         fi
     done
 
+    stage_composefs_fixture
     build_qemu_state
 }
 
@@ -152,6 +179,8 @@ run() {
         -drive "file=fat:rw:${ESP_DIR},media=disk,format=raw"
         -drive "file=${out}/qemu/state.ext4,format=raw,if=none,id=initos_state"
         -device "nvme,drive=initos_state,serial=initos-state"
+        -drive "file=${out}/qemu/composefs.erofs,format=raw,readonly=on,if=none,id=composefs_metadata"
+        -device "nvme,drive=composefs_metadata,serial=composefs-meta"
     )
 
     # Same as: -bios $OVMF
@@ -342,6 +371,7 @@ test_initos_signed() {
         grep -q "initos: binding /sysroot/mnt/firmware to /sysroot/usr/lib/firmware" "${log_file}" && \
         grep -q "initos: binding /sysroot/mnt/modules to /sysroot/usr/lib/modules" "${log_file}" && \
         grep -q "initos: mounting proc at /sysroot/proc" "${log_file}" && \
+        grep -q "=== QEMU COMPOSEFS 9P OK ===" "${log_file}" && \
         grep -q "initos: mounting sysfs at /sysroot/sys" "${log_file}" && \
         grep -q "initos: mounting devtmpfs at /sysroot/dev" "${log_file}" && \
         grep -q "=== INITRD TPM UNLOCK OK ===" "${log_file}" && \
@@ -375,6 +405,7 @@ test_initos_signed_stateless() {
     if grep -q "initos: image db signature verified OK" "${log_file}" && \
         grep -q "initos: verifying image /z/img/firmware.erofs" "${log_file}" && \
         grep -qE "initos: verifying image /z/img/modules-.*\\.erofs" "${log_file}" && \
+        grep -q "=== QEMU COMPOSEFS 9P OK ===" "${log_file}" && \
         grep -q "=== INITRD ROOTFS FIRMWARE BIND OK ===" "${log_file}" && \
         grep -q "=== INITRD ROOTFS MODULES BIND OK ===" "${log_file}" && \
         grep -q "=== INITRD STATELESS ROOT OK ===" "${log_file}" && \

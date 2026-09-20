@@ -152,58 +152,6 @@ jobs:
           fi
           echo "firmware_oci_image=${image}" >> "$GITHUB_ENV"
 
-      - name: Build composefs-rs firmware CAS OCI baseline or bounded delta
-        # Experimental transport for the repository written by nix-composefs.
-        # It is separate from the booted firmware image and existing OCI CAS.
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && env.release_signed == 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y jq skopeo umoci
-          owner_lc=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          image="ghcr.io/${owner_lc}/initos-firmware-composefs"
-          firmware_tree=$(nix build ./linux#firmwareTree --no-link --print-out-paths)
-          generator=$(nix build .#nixComposefs --no-link --print-out-paths)
-          repository=target/firmware-composefs-repository
-          printf '%s\n' "$firmware_tree" | \
-            "$generator/bin/nix-composefs" \
-              --cas "$repository" --image firmware.composefs
-
-          # The OCI layers contain only repository objects. meta.json and the
-          # named image ref remain build-side experiment metadata for now; do
-          # not switch the signed boot firmware to this layout yet.
-          objects="$repository/objects"
-          layout=target/firmware-composefs-oci
-          base_inventory=target/release/firmware-composefs-oci-baseline.objects
-          current_inventory=target/release/firmware-composefs-oci-current.objects
-
-          if curl -fL --retry 3 \
-               -o "$base_inventory" \
-               https://github.com/${{ github.repository }}/releases/download/signed-rolling/firmware-composefs-oci-baseline.objects && \
-             skopeo copy "docker://${image}:baseline" "oci:${layout}:baseline"; then
-            sidecar/bin/initos-firmware-oci delta \
-              "$objects" "$base_inventory" "$layout" baseline current "$current_inventory"
-            if sidecar/bin/initos-firmware-oci ratio "$layout" current 20; then
-              echo "firmware_composefs_oci_rebased=false" >> "$GITHUB_ENV"
-            else
-              status=$?
-              [ "$status" -eq 10 ] || exit "$status"
-              chmod -R u+w "$layout" 2>/dev/null || true
-              rm -rf "$layout"
-              sidecar/bin/initos-firmware-oci baseline \
-                "$objects" "$layout" current "$current_inventory"
-              cp "$current_inventory" "$base_inventory"
-              echo "firmware_composefs_oci_rebased=true" >> "$GITHUB_ENV"
-            fi
-          else
-            chmod -R u+w "$layout" 2>/dev/null || true
-            rm -rf "$layout"
-            sidecar/bin/initos-firmware-oci baseline \
-              "$objects" "$layout" current "$current_inventory"
-            cp "$current_inventory" "$base_inventory"
-            echo "firmware_composefs_oci_rebased=true" >> "$GITHUB_ENV"
-          fi
-          echo "firmware_composefs_oci_image=${image}" >> "$GITHUB_ENV"
-
       - name: Load and Push Docker/OCI images to GHCR
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
@@ -227,19 +175,6 @@ jobs:
             skopeo copy "oci:target/firmware-oci:current" \
               "docker://${firmware_oci_image}:baseline"
           fi
-
-      - name: Push experimental composefs-rs firmware CAS OCI artifact
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && env.release_signed == 'true'
-        run: |
-          skopeo copy "oci:target/firmware-composefs-oci:current" \
-            "docker://${firmware_composefs_oci_image}:${GITHUB_SHA}"
-          skopeo copy "oci:target/firmware-composefs-oci:current" \
-            "docker://${firmware_composefs_oci_image}:latest"
-          if [ "${firmware_composefs_oci_rebased}" = true ]; then
-            skopeo copy "oci:target/firmware-composefs-oci:current" \
-              "docker://${firmware_composefs_oci_image}:baseline"
-          fi
-
 
       - name: Create Release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -270,8 +205,6 @@ jobs:
             target/release/SHA256SUMS
             target/release/firmware-oci-baseline.objects
             target/release/firmware-oci-current.objects
-            target/release/firmware-composefs-oci-baseline.objects
-            target/release/firmware-composefs-oci-current.objects
           body: "Signed InitOS slot payload for ${{ github.sha }}. Firmware CAS: ghcr.io/${{ github.repository_owner }}/initos-firmware:${{ github.sha }}."
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

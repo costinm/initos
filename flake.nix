@@ -87,6 +87,7 @@
 
       # ── Runtime deps for signing ────────────────────────────────────────
       signRuntimeDeps = with pkgs; [
+        composefs
         coreutils
         diffutils
         erofs-utils

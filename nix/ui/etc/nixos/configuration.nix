@@ -178,6 +178,15 @@ in
      umoci
      sshMesh.packages.${pkgs.system}.ssh-mesh
      initos-upgrade
+
+     # Useful for debug
+     net-tools
+     lsof
+     lnav # log navigator, sql
+     fblog # structured log viewer
+
+     # Not strictly required, but good to have a local web server
+     #caddy
    ];
 
   systemd.services.initos-rc-local = {

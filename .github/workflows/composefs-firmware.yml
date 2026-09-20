@@ -1,0 +1,94 @@
+name: Composefs Firmware Experiment
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 3 * * 0'
+
+jobs:
+  firmware-cas:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v30
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install OCI tools
+        run: sudo apt-get update && sudo apt-get install -y jq skopeo umoci
+
+      - name: Build composefs-rs firmware CAS OCI baseline or bounded delta
+        run: |
+          owner_lc=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          image="ghcr.io/${owner_lc}/initos-firmware-composefs"
+          firmware_tree=$(nix build ./linux#firmwareTree --no-link --print-out-paths)
+          generator=$(nix build .#nixComposefs --no-link --print-out-paths)
+          repository=target/firmware-cfs
+          printf '%s\n' "$firmware_tree" | \
+            "$generator/bin/nix-composefs" --cas "$repository" --image firmware.composefs
+
+          objects="$repository/objects"
+          layout=target/firmware-cfs-oci
+          base_inventory=target/firmware-cfs-baseline.objects
+          current_inventory=target/firmware-cfs-current.objects
+          if curl -fL --retry 3 -o "$base_inventory" \
+               "https://github.com/${{ github.repository }}/releases/download/composefs-rolling/firmware-cfs-baseline.objects" && \
+             skopeo copy "docker://${image}:baseline" "oci:${layout}:baseline"; then
+            sidecar/bin/initos-firmware-oci delta \
+              "$objects" "$base_inventory" "$layout" baseline current "$current_inventory"
+            if sidecar/bin/initos-firmware-oci ratio "$layout" current 20; then
+              echo "rebased=false" >> "$GITHUB_ENV"
+            else
+              status=$?
+              [ "$status" -eq 10 ] || exit "$status"
+              chmod -R u+w "$layout" 2>/dev/null || true
+              rm -rf "$layout"
+              sidecar/bin/initos-firmware-oci baseline \
+                "$objects" "$layout" current "$current_inventory"
+              cp "$current_inventory" "$base_inventory"
+              echo "rebased=true" >> "$GITHUB_ENV"
+            fi
+          else
+            chmod -R u+w "$layout" 2>/dev/null || true
+            rm -rf "$layout"
+            sidecar/bin/initos-firmware-oci baseline \
+              "$objects" "$layout" current "$current_inventory"
+            cp "$current_inventory" "$base_inventory"
+            echo "rebased=true" >> "$GITHUB_ENV"
+          fi
+          echo "image=${image}" >> "$GITHUB_ENV"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push composefs CAS artifact
+        run: |
+          skopeo copy "oci:target/firmware-cfs-oci:current" "docker://${image}:${GITHUB_SHA}"
+          skopeo copy "oci:target/firmware-cfs-oci:current" "docker://${image}:latest"
+          if [ "${rebased}" = true ]; then
+            skopeo copy "oci:target/firmware-cfs-oci:current" "docker://${image}:baseline"
+          fi
+
+      - name: Publish composefs baseline inventory
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: composefs-rolling
+          name: Composefs Experiment Rolling State
+          draft: false
+          prerelease: true
+          make_latest: false
+          files: |
+            target/firmware-cfs-baseline.objects
+            target/firmware-cfs-current.objects
+          body: "Rolling inventory for the experimental composefs firmware CAS. This is not a boot release."
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
