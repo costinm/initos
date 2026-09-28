@@ -2,7 +2,9 @@
 
 These instructions are for a trusted build/sign machine that has Nix. 
 
-We fetch the InitOS flake from GitHub, build the signer and the kernel artifacts locally, and retain the host-tool plus NVIDIA-compute closure for transfer to another Nix machine.
+We fetch the InitOS flake from GitHub, build the signer and generic kernel
+artifacts locally, and retain the generic host-tool closure for transfer to
+another Nix machine.
 
 The signed boot artifacts are built and signed - ready to distribute. They can
 also be produced by the protected GitHub Actions signing path described below.
@@ -13,15 +15,16 @@ also be produced by the protected GitHub Actions signing path described below.
 initos=github:costinm/initos
 linux="$initos?dir=linux"
 
-# The kernel build also pulls its modules, firmware, and matched NVIDIA payload.
+# The kernel build also pulls its modules and firmware; GPU hosts use the
+# separate kernel-host-nvidia payload (not built by the regular flows).
 kernel=$(nix build --refresh --no-link --print-out-paths "$linux#kernel-host")
 
 # Retained Nix output links: these are registered as GC roots. The host root
-# includes SSH-mesh. CUDA llama.cpp is an optional `.#gpu` package for GPU hosts.
+# includes SSH-mesh but no NVIDIA userspace or CUDA workloads.
 mkdir -p "$HOME/opt"
 signer=$(nix build --refresh --out-link "$HOME/opt/initos-signer" "$initos#initos-signer" --print-out-paths)
 
-host_with_nvidia=$(nix build --refresh --out-link "$HOME/opt/initos-host" "$initos#initos-host-with-nvidia" --print-out-paths)
+host=$(nix build --refresh --out-link "$HOME/opt/initos-host" "$initos#initos-host" --print-out-paths)
 ```
 
 The signer and host links are Nix GC roots, so their complete closures are
@@ -167,11 +170,11 @@ caches, exports the complete closure over ordinary SSH, and only then asks the
 target to install the pushed configuration and activate that exact system:
 
 ```sh
-scripts/configure-nixos \
-  nix/ui/etc/nixos/configuration.nix "${UI_HOST}" "root@${UI_HOST}"
+sidecar/bin/setup-nixos \
+  examples/ui/etc/nixos/configuration.nix "${UI_HOST}" "root@${UI_HOST}"
 
-scripts/configure-nixos \
-  nix/server/etc/nixos/configuration.nix "${SERVER_HOST}" "root@${SERVER_HOST}"
+sidecar/bin/setup-nixos \
+  examples/server/etc/nixos/configuration.nix "${SERVER_HOST}" "root@${SERVER_HOST}"
 ```
 
 The target-side `initos-upgrade configure CONFIGURATION_NIX SYSTEM_PATH`
@@ -191,8 +194,8 @@ one-shot setting and does not change `BootOrder`. Pass `--reboot` only when the
 machine should reboot immediately:
 
 ```sh
-scripts/configure-nixos \
-  nix/server/etc/nixos/configuration.nix "${SERVER_HOST}" \
+sidecar/bin/setup-nixos \
+  examples/server/etc/nixos/configuration.nix "${SERVER_HOST}" \
   "root@${SERVER_HOST}" --reboot
 ```
 
@@ -302,9 +305,14 @@ echo -n $pass | initos seal --dev
 These are intentionally excluded from the normal host and signing closures.
 
 ```sh
-# CUDA llama.cpp profile for GPU hosts.
-# About 5 GB
-llama=$(nix build --refresh --out-link "$HOME/opt/llama" --print-out-paths "$initos#gpu")
+# The server example intentionally includes CUDA llama.cpp and NVIDIA
+# userspace in its NixOS closure. Its standalone profile is useful when only
+# the runtime payload is being deployed; it is not part of generic InitOS.
+# About 5 GB.
+llama=$(nix build --refresh --out-link "$HOME/opt/llama" --print-out-paths "$initos?dir=examples/server/gpu")
+
+# Build and sign the paired GPU server slot; generic builds keep kernel-host.
+KERNEL_HOST_ATTR=kernel-host-nvidia scripts/build-release.sh
 
 # `ssh://` can fail while copying a content-addressed output when the remote
 # store does not implement `registerDrvOutput`.  Export/import transfers the

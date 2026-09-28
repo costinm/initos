@@ -14,7 +14,8 @@ configure records an already-rendered configuration and SYSTEM_PATH under
 /z/c/initos/upgrades, activates that pre-built system, and can set a one-shot
 boot into the alternate InitOS slot. --reboot requires --boot-next. It must run
 as root. Closure construction and transfer belong on the build machine; use
-scripts/configure-nixos from the InitOS source tree.
+sidecar/bin/setup-nixos from the InitOS source tree, or
+/opt/initos/bin/setup-nixos from the packaged sidecar.
 install atomically extracts the signed slot payload into /z/img/SLOT, updates
 its slot-local firmware payload, and writes its VFAT image to DISK partition
 SLOT. SLOT must be 101 or 102; --write is mandatory.
@@ -101,21 +102,24 @@ configure_nixos() {
     trap 'rc=$?; if [ "${rc}" -eq 0 ]; then printf "complete\n" > "'"${record}"'/status"; else printf "failed exit=%s\n" "${rc}" > "'"${record}"'/status"; fi' EXIT
 
     if command -v efibootmgr >/dev/null 2>&1; then
-        efibootmgr > "${record}/efibootmgr.before" 2>&1 || true
+        efibootmgr -v > "${record}/efibootmgr.before" 2>&1 || true
         current_boot=$(sed -n 's/^BootCurrent: \([[:xdigit:]]\{4\}\)$/\1/p' "${record}/efibootmgr.before" | head -n 1)
         if [ -n "${current_boot}" ]; then
             current_slot=$(sed -n "/^Boot${current_boot}[* ]/s/.*HD(\([0-9][0-9]*\),.*/\1/p" "${record}/efibootmgr.before" | head -n 1)
         fi
-        if [ -z "${current_slot:-}" ] && [ -f "${state_root}/current-slot" ]; then
-            current_slot=$(cat "${state_root}/current-slot")
-            printf 'saved-state\n' > "${record}/current-slot-source"
-        elif [ -n "${current_slot:-}" ]; then
-            printf 'efibootmgr\n' > "${record}/current-slot-source"
-        fi
-        if [ -n "${current_slot:-}" ]; then
-            printf '%s\n' "${current_slot}" > "${record}/current-slot"
-            printf '%s\n' "${current_slot}" > "${state_root}/current-slot"
-        fi
+        case "${current_slot:-}" in
+            101|102)
+                printf 'efibootmgr\n' > "${record}/current-slot-source"
+                printf '%s\n' "${current_slot}" > "${record}/current-slot"
+                printf '%s\n' "${current_slot}" > "${state_root}/current-slot"
+                ;;
+            *)
+                # A bootstrap/USB entry is not evidence of an active InitOS
+                # slot.  Do not use stale state to select or modify a slot.
+                current_slot=""
+                printf 'not-initos\n' > "${record}/current-slot-source"
+                ;;
+        esac
     fi
 
     echo "Upgrade record: ${record}"
@@ -126,19 +130,29 @@ configure_nixos() {
         case "${current_slot:-}" in
             101) next_slot=102 ;;
             102) next_slot=101 ;;
-            *) echo "ERROR: current boot entry is not InitOS slot 101 or 102" >&2; exit 1 ;;
+            *)
+                echo "Current EFI boot entry is not InitOS slot 101 or 102; skipping BootNext"
+                boot_next=0
+                ;;
         esac
-        mapfile -t old_records < <(sed -n "s/^Boot\([[:xdigit:]]\{4\}\)[* ] .*HD(${next_slot},.*/\1/p" "${record}/efibootmgr.before")
-        if [ "${#old_records[@]}" -ne 1 ]; then
-            echo "ERROR: expected exactly one EFI boot entry for alternate slot ${next_slot}, found ${#old_records[@]}" >&2
-            exit 1
+        if [ "${boot_next}" -eq 1 ]; then
+            # InitOS owns the canonical EFI ids Boot0101 and Boot0102.  A
+            # firmware can retain duplicate stale entries for the same
+            # partition (for example Boot1001), so never choose merely by a
+            # partition-number match. Verify that the canonical entry still
+            # addresses the alternate slot partition before using it.
+            next_boot="01${next_slot}"
+            mapfile -t old_records < <(sed -n "s/^Boot${next_boot}[* ] .*HD(${next_slot},.*/${next_boot}/p" "${record}/efibootmgr.before")
+            if [ "${#old_records[@]}" -ne 1 ]; then
+                echo "ERROR: canonical EFI entry Boot${next_boot} does not match alternate slot ${next_slot}" >&2
+                exit 1
+            fi
+            efibootmgr --bootnext "${next_boot}"
+            efibootmgr -v > "${record}/efibootmgr.after" 2>&1
+            printf '%s\n' "${next_slot}" > "${record}/next-slot"
+            printf '%s\n' "${next_boot}" > "${record}/next-boot-entry"
+            echo "Next boot is temporarily set to InitOS slot ${next_slot} (Boot${next_boot})"
         fi
-        next_boot="${old_records[0]}"
-        efibootmgr --bootnext "${next_boot}"
-        efibootmgr > "${record}/efibootmgr.after" 2>&1
-        printf '%s\n' "${next_slot}" > "${record}/next-slot"
-        printf '%s\n' "${next_boot}" > "${record}/next-boot-entry"
-        echo "Next boot is temporarily set to InitOS slot ${next_slot} (Boot${next_boot})"
     fi
 
     # Keep every record from the last three weeks and always retain the ten

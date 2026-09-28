@@ -2,34 +2,41 @@
 
 set -euo pipefail
 
-CONFIGURE_WORK=""
-CONFIGURE_TARGET=""
-CONFIGURE_REMOTE_CONFIG=""
+SETUP_WORK=""
+SETUP_TARGET=""
+SETUP_REMOTE_CONFIG=""
 
-configure_cleanup() {
-    if [ -n "${CONFIGURE_WORK}" ] && [ -d "${CONFIGURE_WORK}" ]; then
-        rm -rf -- "${CONFIGURE_WORK}"
+setup_cleanup() {
+    if [ -n "${SETUP_WORK}" ] && [ -d "${SETUP_WORK}" ]; then
+        rm -rf -- "${SETUP_WORK}"
     fi
-    if [ -n "${CONFIGURE_TARGET}" ] && [ -n "${CONFIGURE_REMOTE_CONFIG}" ]; then
-        ssh "${CONFIGURE_TARGET}" rm -f -- "${CONFIGURE_REMOTE_CONFIG}" >/dev/null 2>&1 || true
+    if [ -n "${SETUP_TARGET}" ] && [ -n "${SETUP_REMOTE_CONFIG}" ]; then
+        ssh "${SETUP_TARGET}" rm -f -- "${SETUP_REMOTE_CONFIG}" >/dev/null 2>&1 || true
     fi
 }
 
 usage() {
     cat >&2 <<'EOF'
 Usage:
-  scripts/configure-nixos CONFIGURATION_NIX HOSTNAME TARGET [--reboot]
+  setup-nixos CONFIGURATION_NIX HOSTNAME TARGET [--reboot] [--no-boot-next]
 
 Render a hostname-neutral InitOS NixOS configuration and build it on this
 machine. Then transfer the complete store closure and rendered configuration
 to TARGET over SSH, activate the already-built system there, and set the next
 boot to the alternate InitOS slot. --reboot reboots after a successful upgrade.
+--no-boot-next skips the alternate-slot boot-next step entirely, leaving the
+UBEF boot configuration untouched; bootstrap hosts (which did not boot from an
+InitOS slot) can also use this to activate without cycling the slot.
+
+Run from the source tree (sidecar/bin/setup-nixos) or from a packaged sidecar
+(/opt/initos/bin/setup-nixos) on the build/signing machine.
 
 TARGET is an ssh destination such as root@host17. The SSH user must be root.
 The target does not need initos-upgrade installed: the version packaged with
-the system closure (nix/initos-upgrade.nix) is transferred with the store and
-run from there, so the tool on the target cannot drift from the upgrade flow
-the build machine expects.
+the system closure (examples/base/configuration.nix, exposed at
+/opt/initos/bin/initos-upgrade) is transferred with the store and run from
+there, so the tool on the target cannot drift from the upgrade flow the build
+machine expects.
 EOF
     exit 2
 }
@@ -44,18 +51,27 @@ validate_hostname() {
 }
 
 main() {
-    [ "$#" -ge 3 ] && [ "$#" -le 4 ] || usage
+    [ "$#" -ge 3 ] || usage
 
     local source="${1}"
     local hostname="${2}"
     local target="${3}"
-    local reboot_option="${4:-}"
+    shift 3
+    local reboot_option=no boot_next=yes
+    while [ "$#" -gt 0 ]; do
+        case "${1}" in
+            --reboot) reboot_option=--reboot ;;
+            --no-boot-next) boot_next=no ;;
+            *) usage ;;
+        esac
+        shift
+    done
     local work rendered system_link system_path remote_config remote_upgrade
     local -a closure
 
     [ -f "${source}" ] || { echo "ERROR: NixOS configuration not found: ${source}" >&2; exit 1; }
     validate_hostname "${hostname}"
-    if [ -n "${reboot_option}" ] && [ "${reboot_option}" != --reboot ]; then
+    if [ "${reboot_option}" != no ] && [ "${reboot_option}" != --reboot ]; then
         usage
     fi
     case "${target}" in
@@ -72,11 +88,22 @@ main() {
     done
 
     work=$(mktemp -d)
-    CONFIGURE_WORK="${work}"
-    CONFIGURE_TARGET="${target}"
-    trap configure_cleanup EXIT
-    repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-    export NIX_PATH="${NIX_PATH:+${NIX_PATH}:}initos=${repo_root}"
+    SETUP_WORK="${work}"
+    SETUP_TARGET="${target}"
+    trap setup_cleanup EXIT
+    # Resolve the initos root: the source tree (sidecar/bin) or a packaged
+    # sidecar (e.g. /opt/initos/bin). The root holds the example
+    # configurations, referenced as <initos/examples/...>.
+    tool_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    root="$(cd "${tool_dir}/../.." && pwd)"
+    if [ ! -d "${root}/examples" ]; then
+        root="$(cd "${tool_dir}/.." && pwd)"
+    fi
+    [ -d "${root}/examples" ] || {
+        echo "ERROR: initos root with examples/ not found relative to ${BASH_SOURCE[0]}" >&2
+        exit 1
+    }
+    export NIX_PATH="${NIX_PATH:+${NIX_PATH}:}initos=${root}"
     rendered="${work}/configuration.nix"
     system_link="${work}/result"
     sed "s/\\\$INITOS_HOSTNAME/${hostname}/g" "${source}" > "${rendered}"
@@ -110,24 +137,34 @@ main() {
         /tmp/initos-configuration.*) ;;
         *) echo "ERROR: target returned an unsafe temporary path: ${remote_config}" >&2; exit 1 ;;
     esac
-    CONFIGURE_REMOTE_CONFIG="${remote_config}"
+    SETUP_REMOTE_CONFIG="${remote_config}"
 
-    # Run the initos-upgrade packaged with the system closure; the
-    # configuration must include it so the tool version always matches the
-    # deployed configuration.
-    remote_upgrade="${system_path}/sw/bin/initos-upgrade"
+    # Run the initos-upgrade from the sidecar package transferred with the
+    # system closure. On the target it is exposed at
+    # /opt/initos/bin/initos-upgrade; before activation that link does not
+    # exist yet, so resolve the store path from the closure. Operational
+    # scripts are kept out of /run/current-system/sw/bin.
+    sidecar_path=$(printf '%s\n' "${closure[@]}" | grep -E '/[a-z0-9]+-initos-sidecar$' | head -n 1)
+    if [ -z "${sidecar_path}" ]; then
+        echo "ERROR: no initos-sidecar package in the system closure; examples/base/configuration.nix must package sidecar/bin under /opt/initos" >&2
+        exit 1
+    fi
+    remote_upgrade="${sidecar_path}/bin/initos-upgrade"
     ssh "${target}" test -x "${remote_upgrade}" || {
-        echo "ERROR: ${remote_upgrade} is missing on ${target}; add initos-upgrade to environment.systemPackages" >&2
+        echo "ERROR: ${remote_upgrade} is missing on ${target}" >&2
         exit 1
     }
     scp "${rendered}" "${target}:${remote_config}"
     if [ "${reboot_option}" = --reboot ]; then
+        [ "${boot_next}" = yes ] || { echo "ERROR: --reboot requires a boot-next slot switch (omit --no-boot-next)" >&2; exit 1; }
         ssh "${target}" "${remote_upgrade}" configure "${remote_config}" "${system_path}" --boot-next --reboot
-    else
+    elif [ "${boot_next}" = yes ]; then
         ssh "${target}" "${remote_upgrade}" configure "${remote_config}" "${system_path}" --boot-next
+    else
+        ssh "${target}" "${remote_upgrade}" configure "${remote_config}" "${system_path}"
     fi
     ssh "${target}" rm -f -- "${remote_config}"
-    CONFIGURE_REMOTE_CONFIG=""
+    SETUP_REMOTE_CONFIG=""
 
     echo "Activated ${system_path} on ${target}"
 }

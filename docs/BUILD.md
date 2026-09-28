@@ -8,17 +8,17 @@ operators should use [usage-nix.md](usage-nix.md).
 
 The normal published image is `docker-image`, tagged
 `initos-signer:latest` and published as `ghcr.io/costinm/initos-signer:latest`.
-It is normally the only image pulled in practice: kernel, modules, firmware,
-and NVIDIA compute dominate the payload, so splitting out host runtime saves
-little for an operator.
+It contains the generic kernel, modules, firmware, signer, and host runtime.
+NVIDIA modules, userspace, and CUDA workloads belong solely to the GPU server
+example and are not dependencies of ordinary InitOS outputs.
 
 | Nix output | Compressed archive | Contents |
 | --- | ---: | --- |
 | `docker-signer-tools-image` | 78 MB | signer script, unsigned `img/` inputs, signing tools; no kernel |
-| `docker-kernel-artifacts-image` | rebuild required | kernel, modules, firmware, `sign-file`, matched NVIDIA compute |
+| `docker-kernel-artifacts-image` | rebuild required | generic kernel, modules, firmware, and `sign-file`; no NVIDIA payload |
 | `docker-signer-kernel-image` | rebuild required | compatibility combination of signer tools and kernel artifacts |
 | `docker-host-runtime-image` | rebuild required | `/result`: generic host tools, SSH-mesh, Nix, signing tools; no kernel/NVIDIA |
-| `docker-image` | rebuild required | published workflow image: signer, kernel artifacts, and `/result` |
+| `docker-image` | rebuild required | published generic workflow image: signer, kernel artifacts, and `/result`; no NVIDIA payload |
 | `./linux#docker-image` | 1.52 GB | legacy kernel-artifacts image from the Linux subflake |
 
 Archive sizes are measured compressed Docker tarballs. Rows marked `rebuild
@@ -26,8 +26,11 @@ required` changed after the previous measurement. The largest individual
 objects are `initos-kernel-host` and `nvidia-x11`; see the current build report
 or `nix path-info --json` for exact NAR sizes.
 
-CUDA llama.cpp is deliberately separate because its closure is about 5.18 GiB
-unpacked. Build it only on GPU hosts with `nix build .#gpu`.
+The GPU server example deliberately includes CUDA llama.cpp and NVIDIA
+userspace in its NixOS closure (about 5.18 GiB unpacked). Build its matching
+signed slot payload explicitly with
+`KERNEL_HOST_ATTR=kernel-host-nvidia scripts/build-release.sh`; ordinary
+InitOS builds use `kernel-host` and contain no NVIDIA dependency.
 
 ## Build with Nix
 

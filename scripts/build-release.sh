@@ -24,7 +24,11 @@ install -d -m 0700 "${work_dir}/tmp"
 export TMPDIR="${work_dir}/tmp"
 
 signer=$(nix build "${repo_root}#initos-signer" --no-link --print-out-paths)
-kernel=$(nix build "${repo_root}/linux#kernel-host" --no-link --print-out-paths)
+# Kernel payload attribute. The regular signed releases use the standard
+# kernel-host (no NVIDIA); GPU hosts use kernel-host-nvidia, built and
+# signed locally - the regular GitHub flows do not build it.
+kernel_host_attr="${KERNEL_HOST_ATTR:-kernel-host}"
+kernel=$(nix build "${repo_root}/linux#${kernel_host_attr}" --no-link --print-out-paths)
 
 SECRETS="${secrets_dir}" SIGNING_KEYS_REQUIRED=1 \
     "${signer}/bin/sign.sh" artifacts "${work_dir}/signed" \

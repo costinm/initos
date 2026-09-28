@@ -110,17 +110,12 @@
         self = ./linux;
         inherit nixpkgs;
       };
-      gpuFlake = (import ./sidecar/gpu/flake.nix).outputs {
-        self = ./sidecar/gpu;
-        inherit nixpkgs;
-      };
       vmFlake = (import ./vm/flake.nix).outputs {
         self = ./vm;
         inherit nixpkgs flake-utils;
       };
       sshMesh = ssh-mesh.packages.${system}.default;
       nixComposefs = nix-composefs.packages.${system}.nixComposefs;
-      gpu = gpuFlake.packages.${system}.default;
       vm = pkgs.symlinkJoin {
         name = "initos-vm";
         paths = with vmFlake.packages.${system}; [ kernel-cloud vm-tools vm-scripts ];
@@ -344,24 +339,11 @@
         };
       };
 
-      # The workflow image transfers the generic host package set together with
-      # NVIDIA compute userspace stays distinct from the standalone host-runtime
-      # image: it is available when a workflow image upgrades a host, while
-      # the CUDA llama.cpp profile remains an explicit optional `.#gpu` package.
-      initos-host-with-nvidia = pkgs.symlinkJoin {
-        name = "initos-host-with-nvidia";
-        paths = [ initos-host linuxFlake.packages.${system}.nvidia-compute ];
-      };
-
-      initos-host-with-nvidia-closure = pkgs.closureInfo {
-        rootPaths = [ initos-host-with-nvidia ];
-      };
-
       workflow-runtime-root = pkgs.runCommand "initos-workflow-runtime-root" { } ''
         mkdir -p "$out"
-        ln -s ${initos-host-with-nvidia} "$out/result"
-        ln -s ${initos-host-with-nvidia-closure} "$out/result-closure"
-        printf '%s\n' '${initos-host-with-nvidia}' > "$out/result-path"
+        ln -s ${initos-host} "$out/result"
+        ln -s ${initos-host-closure} "$out/result-closure"
+        printf '%s\n' '${initos-host}' > "$out/result-path"
       '';
 
       # Retain the original all-in-one workflow image, but make the smaller
@@ -378,13 +360,10 @@
         };
       };
 
-      # Shared with nix/ui/etc/nixos/configuration.nix via nix/initos-upgrade.nix
-      initos-upgrade = pkgs.callPackage ./nix/initos-upgrade.nix { };
-
     in
     {
       packages.${system} = {
-        inherit initos efi initos-upgrade initos-signer directBootInitrd linux-direct-efi kernel-host-direct-efi docker-image docker-signer-tools-image docker-kernel-artifacts-image docker-signer-kernel-image docker-host-runtime-image deps initos-host initos-host-with-nvidia gpu vm nixComposefs;
+        inherit initos efi initos-signer directBootInitrd linux-direct-efi kernel-host-direct-efi docker-image docker-signer-tools-image docker-kernel-artifacts-image docker-signer-kernel-image docker-host-runtime-image deps initos-host vm nixComposefs;
         default = initos-signer;
       };
     };

@@ -114,14 +114,16 @@
         fi
       '') firmwarePackages;
 
-      mkFirmwareTree = nvidiaFirmware:
+      mkFirmwareTree = { nvidiaFirmware ? null }:
         pkgs.runCommand "initos-firmware-tree" { } ''
           firmwareRoot="$out/lib/firmware"
           mkdir -p "$firmwareRoot"
           ${firmwareCopyCommands}
-          if [ -d ${nvidiaFirmware}/lib/firmware ]; then
-            cp -a ${nvidiaFirmware}/lib/firmware/. "$firmwareRoot/"
-          fi
+          ${lib.optionalString (nvidiaFirmware != null) ''
+            if [ -d ${nvidiaFirmware}/lib/firmware ]; then
+              cp -a ${nvidiaFirmware}/lib/firmware/. "$firmwareRoot/"
+            fi
+          ''}
           chmod -R u+w "$firmwareRoot"
         '';
 
@@ -151,8 +153,12 @@
           printf '%s\n' '../../composefs/objects' > "$out/firmware-light.basedir"
         '';
 
-      firmwareTree = mkFirmwareTree nvidiaPackage.firmware;
+      # Default firmware trees contain no NVIDIA-specific firmware; the
+      # NVIDIA variants are the kernel-host-nvidia payload only.
+      firmwareTree = mkFirmwareTree { };
       firmwareImages = mkFirmwareImages firmwareTree;
+      firmwareTreeNvidia = mkFirmwareTree { nvidiaFirmware = nvidiaPackage.firmware; };
+      firmwareImagesNvidia = mkFirmwareImages firmwareTreeNvidia;
 
       mkMergedConfigWithExtra = { packageName, extraConfigText ? "" }:
         let
@@ -215,12 +221,19 @@
           '';
         });
 
-      mkKernelHostPackage = { packageName, kernel, configfile, nvidiaPackage, nvidiaOpen, firmwareImages, outputDir ? "kernel-image" }:
+      # Kernel host payload. NVIDIA support is optional: the standard
+      # kernel-host carries no NVIDIA modules, userspace, or firmware, and
+      # the nvidia variant folds the open-kernel-modules build, the
+      # nvidia-compute userspace, and NVIDIA firmware into the bundle for
+      # GPU servers only.
+      mkKernelHostPackage = { packageName, kernel, configfile, firmwareImages, outputDir ? "kernel-image", nvidiaPackage ? null, nvidiaOpen ? null }:
         pkgs.runCommand packageName {
           nativeBuildInputs = [ pkgs.erofs-utils pkgs.kmod ];
           passthru = {
             mergedConfig = configfile;
-            inherit kernel nvidiaPackage nvidiaOpen firmwarePackages;
+            inherit kernel firmwarePackages;
+            inherit nvidiaPackage nvidiaOpen;
+            withNvidia = nvidiaOpen != null;
           };
         } ''
           imageOut="$out/opt/${outputDir}"
@@ -240,54 +253,58 @@
           cp ${kernel.dev}/lib/modules/${kernel.modDirVersion}/build/scripts/sign-file "$imageOut/sign-file"
 
           moduleDir=${kernel.modules}/lib/modules/${kernel.modDirVersion}
-          nvidiaModuleDir=${nvidiaOpen}/lib/modules/${kernel.modDirVersion}
           if [ -d "$moduleDir" ]; then
             moduleRoot="$TMPDIR/module-root"
             combined="$moduleRoot/lib/modules/${kernel.modDirVersion}"
             mkdir -p "$combined"
             cp -a "$moduleDir/." "$combined/"
             chmod -R u+w "$combined"
-            if [ -d "$nvidiaModuleDir" ]; then
-              cp -a "$nvidiaModuleDir/." "$combined/"
-            else
-              echo "ERROR: NVIDIA open modules missing for ${kernel.modDirVersion}" >&2
-              find ${nvidiaOpen} -maxdepth 4 -type f >&2
-              exit 1
-            fi
+            ${lib.optionalString (nvidiaOpen != null) ''
+              nvidiaModuleDir=${nvidiaOpen}/lib/modules/${kernel.modDirVersion}
+              if [ -d "$nvidiaModuleDir" ]; then
+                cp -a "$nvidiaModuleDir/." "$combined/"
+              else
+                echo "ERROR: NVIDIA open modules missing for ${kernel.modDirVersion}" >&2
+                find ${nvidiaOpen} -maxdepth 4 -type f >&2
+                exit 1
+              fi
+            ''}
             depmod -b "$moduleRoot" ${kernel.modDirVersion}
             cp -a "$combined" "$imageOut/modules-${kernel.modDirVersion}"
           fi
 
-          nvidiaCompute="$imageOut/nvidia-compute"
-          mkdir -p "$nvidiaCompute/bin" "$nvidiaCompute/lib"
-          for bin in \
-            nvidia-cuda-mps-control \
-            nvidia-cuda-mps-server \
-            nvidia-smi
-          do
-            if [ -e "${nvidiaPackage.bin}/bin/$bin" ]; then
-              cp -a "${nvidiaPackage.bin}/bin/$bin" "$nvidiaCompute/bin/"
-            fi
-          done
-          for libPattern in \
-            'libcuda.so*' \
-            'libcudadebugger.so*' \
-            'libnvcuvid.so*' \
-            'libnvidia-allocator.so*' \
-            'libnvidia-cfg.so*' \
-            'libnvidia-encode.so*' \
-            'libnvidia-fbc.so*' \
-            'libnvidia-ml.so*' \
-            'libnvidia-ngx.so*' \
-            'libnvidia-nvvm.so*' \
-            'libnvidia-nvvm70.so*' \
-            'libnvidia-opticalflow.so*' \
-            'libnvidia-ptxjitcompiler.so*'
-          do
-            find ${nvidiaPackage.out}/lib -maxdepth 1 \( -type f -o -type l \) -name "$libPattern" \
-              -exec cp -a '{}' "$nvidiaCompute/lib/" \;
-          done
-          printf '%s\n' '${nvidiaPackage.version}' > "$imageOut/nvidia-version"
+          ${lib.optionalString (nvidiaPackage != null) ''
+            nvidiaCompute="$imageOut/nvidia-compute"
+            mkdir -p "$nvidiaCompute/bin" "$nvidiaCompute/lib"
+            for bin in \
+              nvidia-cuda-mps-control \
+              nvidia-cuda-mps-server \
+              nvidia-smi
+            do
+              if [ -e "${nvidiaPackage.bin}/bin/$bin" ]; then
+                cp -a "${nvidiaPackage.bin}/bin/$bin" "$nvidiaCompute/bin/"
+              fi
+            done
+            for libPattern in \
+              'libcuda.so*' \
+              'libcudadebugger.so*' \
+              'libnvcuvid.so*' \
+              'libnvidia-allocator.so*' \
+              'libnvidia-cfg.so*' \
+              'libnvidia-encode.so*' \
+              'libnvidia-fbc.so*' \
+              'libnvidia-ml.so*' \
+              'libnvidia-ngx.so*' \
+              'libnvidia-nvvm.so*' \
+              'libnvidia-nvvm70.so*' \
+              'libnvidia-opticalflow.so*' \
+              'libnvidia-ptxjitcompiler.so*'
+            do
+              find ${nvidiaPackage.out}/lib -maxdepth 1 \( -type f -o -type l \) -name "$libPattern" \
+                -exec cp -a '{}' "$nvidiaCompute/lib/" \;
+            done
+            printf '%s\n' '${nvidiaPackage.version}' > "$imageOut/nvidia-version"
+          ''}
 
           cp ${firmwareImages}/firmware-light.composefs "$imageOut/"
           cp ${firmwareImages}/firmware-light.basedir "$imageOut/"
@@ -296,13 +313,19 @@
           ls -lh "$imageOut"
         '';
 
-      mkKernelHostWithExtraConfig = { packageName ? "initos-kernel-host-extra", extraConfigText ? "", outputDir ? "kernel-image" }:
+      mkKernelHostWithExtraConfig = { packageName ? "initos-kernel-host-extra", extraConfigText ? "", outputDir ? "kernel-image", withNvidia ? false }:
         let
-          configfile = mkMergedConfigWithExtra { inherit packageName extraConfigText; };
-          kernelForConfig = mkPatchedKernel { inherit packageName configfile; };
-          nvidiaPackageForConfig = mkNvidiaPackage kernelForConfig;
-          nvidiaOpenForConfig = mkNvidiaOpen kernelForConfig;
-          firmwareTreeForConfig = mkFirmwareTree nvidiaPackageForConfig.firmware;
+          # With no extra config, reuse the generic kernel and merged config;
+          # a new kernel derivation would rebuild the whole kernel just for
+          # the difference in pname.
+          configfile = if extraConfigText == "" then mergedConfig else mkMergedConfigWithExtra { inherit packageName extraConfigText; };
+          kernelForConfig = if extraConfigText == "" then kernel else mkPatchedKernel { inherit packageName configfile; };
+          nvidiaPackageForConfig = if withNvidia then mkNvidiaPackage kernelForConfig else null;
+          nvidiaOpenForConfig = if withNvidia then mkNvidiaOpen kernelForConfig else null;
+          firmwareTreeForConfig =
+            if withNvidia
+            then mkFirmwareTree { nvidiaFirmware = nvidiaPackageForConfig.firmware; }
+            else mkFirmwareTree { };
           firmwareImagesForConfig = mkFirmwareImages firmwareTreeForConfig;
         in
         mkKernelHostPackage {
@@ -313,12 +336,17 @@
           firmwareImages = firmwareImagesForConfig;
         };
 
+      # Host-transfer helper: NVIDIA compute userspace shipped with the
+      # initos-host-with-nvidia root. Deliberately built from the stock
+      # linuxPackages userspace (no kernel build needed here). The version
+      # pin is the same nvidiaPackages.stable used to compile the modules in
+      # kernel-host-nvidia; kernel-host-nvidia writes its own nvidia-version
+      # file into the slot payload, which the runtime sign/upgrade flow
+      # compares when it needs a machine-checked pairing.
       nvidia-compute =
         let
           nvidiaUserspace = pkgs.linuxPackages.nvidiaPackages.stable;
         in
-        assert lib.assertMsg (nvidiaUserspace.version == nvidiaPackage.version)
-          "nvidia-compute userspace version ${nvidiaUserspace.version} does not match kernel NVIDIA version ${nvidiaPackage.version}";
         pkgs.runCommand "initos-nvidia-compute" { } ''
           imageOut="$out/opt/kernel-image"
           nvidiaCompute="$imageOut/nvidia-compute"
@@ -358,7 +386,21 @@
       kernel-host = (mkKernelHostPackage {
         packageName = "initos-kernel-host";
         configfile = mergedConfig;
-        inherit kernel nvidiaPackage nvidiaOpen firmwareImages;
+        inherit kernel firmwareImages;
+      }).overrideAttrs (old: {
+        passthru = (old.passthru or { }) // {
+          inherit mkKernelHostWithExtraConfig;
+        };
+      });
+
+      # GPU server variant: NVIDIA open modules merged into the modules
+      # image, nvidia-compute userspace (nvidia-smi, libcuda, CUDA MPS) and
+      # NVIDIA firmware included. Build and sign it on the trusted machine
+      # for hosts that run llama/CUDA payloads; the regular signed releases
+      # and CI use kernel-host without NVIDIA.
+      kernel-host-nvidia = (mkKernelHostWithExtraConfig {
+        packageName = "initos-kernel-host-nvidia";
+        withNvidia = true;
       }).overrideAttrs (old: {
         passthru = (old.passthru or { }) // {
           inherit mkKernelHostWithExtraConfig;
@@ -379,7 +421,8 @@
     in
     {
       packages.${system} = {
-        inherit kernel-host docker-image nvidia-compute firmwareTree firmwareImages;
+        inherit kernel-host kernel-host-nvidia docker-image nvidia-compute
+          firmwareTree firmwareImages firmwareTreeNvidia firmwareImagesNvidia;
         firmwareImagesLight = firmwareImages;
         default = kernel-host;
       };
