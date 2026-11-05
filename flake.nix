@@ -17,9 +17,13 @@
       url = "github:costinm/nix-composefs";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    dmesh = {
+      url = "github:costinm/dmesh";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
-  outputs = { self, nixpkgs, rust-overlay, crane, flake-utils, ssh-mesh, nix-composefs }:
+  outputs = { self, nixpkgs, rust-overlay, crane, flake-utils, ssh-mesh, nix-composefs, dmesh }:
     let
       system = "x86_64-linux";
       muslTarget = "x86_64-unknown-linux-musl";
@@ -362,6 +366,13 @@
 
     in
     {
+      # Pinned flake re-exports (ssh-mesh, dmesh) for consumers that
+      # evaluate this repo through <initos> / NIX_PATH rather than as a
+      # flake - e.g. examples/base/configuration.nix. Single source of
+      # truth is THIS flake.lock; moving a dependency to head is exactly
+      # `nix flake update <name>` here, never a literal rev in the config.
+      initosDeps.${system} = { inherit ssh-mesh dmesh nix-composefs; };
+
       packages.${system} = {
         inherit initos efi initos-signer directBootInitrd linux-direct-efi kernel-host-direct-efi docker-image docker-signer-tools-image docker-kernel-artifacts-image docker-signer-kernel-image docker-host-runtime-image deps initos-host vm nixComposefs;
         default = initos-signer;
