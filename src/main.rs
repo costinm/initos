@@ -96,6 +96,13 @@ fn main() {
                 }
                 cmd_verify(&args[2])
             }
+            "mount_slot" => {
+                if args.len() < 4 {
+                    eprintln!("Usage: initos mount_slot <IMAGE.erofs> <TARGET_DIR>");
+                    process::exit(1);
+                }
+                cmd_mount_slot(&args[2], &args[3])
+            }
             "efi" => cmd_efi(),
             "encrypt" => initos::cmd::cmd_encrypt(),
             "decrypt" => initos::cmd::cmd_decrypt(),
@@ -463,6 +470,37 @@ fn cmd_verify(img: &str) -> Result<(), Box<dyn std::error::Error>> {
     let pub_key = env::var("INITOS_PUB_KEY").unwrap_or_default();
     initos::boot::verify_image_trusted(img, &pub_key, true)?;
     eprintln!("initos: VERIFIED OK: {}", img);
+    Ok(())
+}
+
+/// Verify a slot payload image and loop-mount it read-only (Design B:
+/// nvidia-compute.erofs -> /run/opengl-driver). One atomic mechanism in
+/// Rust so shell/systemd glue only names image + target. Verification
+/// follows the boot.rs trust rules: UEFI db in verified boot, pass-through
+/// in development mode. The first verify after an install pays a full read
+/// to build the fs-verity Merkle tree; later verifies are an ioctl. Once
+/// enabled, every read through the loop device is kernel-verified against
+/// that tree.
+fn cmd_mount_slot(img: &str, target: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let pub_key = env::var("INITOS_PUB_KEY").unwrap_or_default();
+    let verified_boot = initos::boot::detect_verified_boot_strict()?;
+    initos::boot::verify_image_trusted(img, &pub_key, verified_boot)?;
+
+    if std::fs::read_to_string("/proc/mounts")
+        .map(|mounts| {
+            mounts.lines().any(|l| l.split_whitespace().nth(1) == Some(target))
+        })
+        .unwrap_or(false)
+    {
+        eprintln!("initos: {} already mounted at {}", img, target);
+        return Ok(());
+    }
+
+    std::fs::create_dir_all(target)?;
+    initos::mount::mount_loop(img, target).map_err(|e| -> Box<dyn std::error::Error> {
+        format!("initos: mount {} at {}: {}", img, target, e).into()
+    })?;
+    eprintln!("initos: verified {} and mounted at {}", img, target);
     Ok(())
 }
 
