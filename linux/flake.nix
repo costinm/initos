@@ -125,6 +125,15 @@
             fi
           ''}
           chmod -R u+w "$firmwareRoot"
+          # wireless-regdb: the cfg80211 regulatory database (regulatory.db
+          # + regulatory.db.p7s) is NOT part of linux-firmware anymore;
+          # without it wifi hosts log "Direct firmware load for
+          # regulatory.db failed" and fall back to the world regulatory
+          # domain every boot (observed 2026-11-04). It rides the composefs
+          # tree so the kernel-free rootfs stays firmware-free. Must run
+          # AFTER the chmod: the cp -a copies above restore source modes,
+          # leaving $firmwareRoot read-only until u+w is reapplied.
+          cp ${pkgs.wireless-regdb}/lib/firmware/regulatory.db* "$firmwareRoot/"
         '';
 
       mkFirmwareImages = firmwareTree:
@@ -396,7 +405,8 @@
       # GPU server variant: NVIDIA open modules merged into the modules
       # image, nvidia-compute userspace (nvidia-smi, libcuda, CUDA MPS) and
       # NVIDIA firmware included. Build and sign it on the trusted machine
-      # for hosts that run llama/CUDA payloads; the regular signed releases
+      # for hosts that run CUDA payloads (strata is installed at user level);
+      # the regular signed releases
       # and CI use kernel-host without NVIDIA.
       kernel-host-nvidia = (mkKernelHostWithExtraConfig {
         packageName = "initos-kernel-host-nvidia";
@@ -421,7 +431,7 @@
     in
     {
       packages.${system} = {
-        inherit kernel-host kernel-host-nvidia docker-image nvidia-compute
+        inherit kernel kernel-host kernel-host-nvidia docker-image nvidia-compute
           firmwareTree firmwareImages firmwareTreeNvidia firmwareImagesNvidia;
         firmwareImagesLight = firmwareImages;
         default = kernel-host;
