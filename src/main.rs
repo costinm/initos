@@ -96,6 +96,14 @@ fn main() {
                 }
                 cmd_verify(&args[2])
             }
+            "verity-enable" => {
+                if args.len() < 3 {
+                    eprintln!("Usage: initos verity-enable <OBJECTS_DIR>");
+                    process::exit(1);
+                }
+                initos::boot::enable_store_verity(std::path::Path::new(&args[2]))
+                    .map(|()| eprintln!("initos: digest store enabled + validated: {}", args[2]))
+            }
             "mount_slot" => {
                 if args.len() < 4 {
                     eprintln!("Usage: initos mount_slot <IMAGE.erofs> <TARGET_DIR>");
@@ -488,7 +496,9 @@ fn cmd_mount_slot(img: &str, target: &str) -> Result<(), Box<dyn std::error::Err
 
     if std::fs::read_to_string("/proc/mounts")
         .map(|mounts| {
-            mounts.lines().any(|l| l.split_whitespace().nth(1) == Some(target))
+            mounts
+                .lines()
+                .any(|l| l.split_whitespace().nth(1) == Some(target))
         })
         .unwrap_or(false)
     {

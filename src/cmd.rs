@@ -392,6 +392,7 @@ pub fn print_help() {
     eprintln!(
         "  verify <IMG>                  Verify fsverity digest + .sig signature of an image"
     );
+    eprintln!("  verity-enable <DIR>           Enable fs-verity on every digest-named object");
     eprintln!("  efi                           Read EFI variables (SecureBoot, BootCurrent, db)");
     eprintln!("  unseal [--dev|--secure] [--handle HANDLE]");
     eprintln!("                                 Unseal TPM2 key via PCR SHA256:7 policy");
