@@ -1,0 +1,149 @@
+name: GPU Kernel Build
+
+# NVIDIA is deliberately NOT part of the regular flows: the GPU closure is
+# very slow and large (kernel rebuild + driver modules + ~GB userspace),
+# and most testing uses the normal kernel. GPU keeps the "nix tax" - there
+# is no :gpu signer OCI image; slot payloads are produced here and signed
+# with the protected keys. Reuse or add the docker path back only if GPU
+# hosts become common.
+
+on:
+  schedule:
+    # Weekly (GitHub cron cannot express "every other week" natively; drop
+    # to the 2nd/4th via the day-of-month guard below only if runs get
+    # painful - each run is expensive).
+    - cron: "17 4 * * 2"
+  workflow_dispatch:
+
+concurrency:
+  group: gpu-kernel
+  cancel-in-progress: false
+
+jobs:
+  build-gpu:
+    runs-on: ubuntu-latest
+    environment: signing
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v30
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Self-seeding cache: kernel-host-nvidia is rebuilt from scratch only
+      # when its derivation actually changes (nixpkgs bump, driver bump,
+      # kernel/config edits). This workflow publishes the NAR it used, so
+      # the next run restores it first.
+      - name: Restore GPU kernel NAR cache
+        continue-on-error: true
+        run: |
+          curl -fL --retry 3 \
+            -o "$RUNNER_TEMP/initos-kernel-host-nvidia.nar" \
+            https://github.com/costinm/initos/releases/download/rolling-release/initos-kernel-host-nvidia.nar
+          nix-store --import < "$RUNNER_TEMP/initos-kernel-host-nvidia.nar"
+
+      - name: Build GPU kernel payload
+        run: nix build ./linux#kernel-host-nvidia -o result-kernel-host-nvidia
+
+      - name: Verify composefs kernel support
+        run: |
+          kernel_config=result-kernel-host-nvidia/opt/kernel-image/config
+          for setting in \
+            CONFIG_EROFS_FS=y \
+            CONFIG_EROFS_FS_XATTR=y \
+            CONFIG_EROFS_FS_BACKED_BY_FILE=y \
+            CONFIG_OVERLAY_FS=y \
+            CONFIG_OVERLAY_FS_METACOPY=y \
+            CONFIG_FS_VERITY=y
+          do
+            grep -qx "$setting" "$kernel_config"
+          done
+
+      - name: Package GPU kernel artifacts
+        run: |
+          STORE_PATH=$(readlink -f result-kernel-host-nvidia)
+          nix-store --export "$STORE_PATH" > initos-kernel-host-nvidia.nar
+          tar -C result-kernel-host-nvidia -czf initos-kernel-host-nvidia.tar.gz .
+
+      - name: Publish GPU kernel NAR cache seed
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: rolling-release
+          name: Rolling Release
+          draft: false
+          prerelease: true
+          make_latest: false
+          files: |
+            initos-kernel-host-nvidia.nar
+            initos-kernel-host-nvidia.tar.gz
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Signing: protected keys when the environment provides them
+      # (schedule/dispatch only - this workflow never runs on PRs).
+      - name: Prepare signing keys
+        env:
+          INITOS_SIGNING_KEYS_B64: ${{ secrets.INITOS_SIGNING_KEYS_B64 }}
+        run: |
+          install -d -m 0700 "$RUNNER_TEMP/uefi-keys"
+          if [ -n "${INITOS_SIGNING_KEYS_B64}" ]; then
+            printf '%s' "${INITOS_SIGNING_KEYS_B64}" | base64 --decode | \
+              tar -xz -C "$RUNNER_TEMP/uefi-keys" --no-same-owner
+            echo "release_signed=true" >> "$GITHUB_ENV"
+          else
+            echo "release_signed=false" >> "$GITHUB_ENV"
+            echo "No protected keys in this environment - skipping signing"
+          fi
+          find "$RUNNER_TEMP/uefi-keys" -type f -name '*.key' -exec chmod 0600 {} +
+
+      - name: Sign GPU release payload
+        if: env.release_signed == 'true'
+        env:
+          SECRETS: ${{ runner.temp }}/uefi-keys
+          REVISION: ${{ github.sha }}
+          KERNEL_HOST_ATTR: kernel-host-nvidia
+        run: |
+          # GPU slot payload: NVIDIA modules merged into modules-*.erofs
+          # plus the signed nvidia-compute.erofs userspace bundle
+          # (sign.sh INITOS_PAYLOADS allowlist). Distinct asset names keep
+          # this release independent of the generic signed-rolling one.
+          scripts/build-release.sh target/release-gpu
+          mv target/release-gpu/initos-signed-slot.tar.gz \
+             target/release-gpu/initos-signed-slot-gpu.tar.gz
+          (cd target/release-gpu && \
+           sha256sum initos-signed-slot-gpu.tar.gz > SHA256SUMS-gpu)
+
+      - name: Remove signing keys
+        if: always()
+        run: |
+          find "$RUNNER_TEMP/uefi-keys" -type f -delete 2>/dev/null || true
+          rmdir "$RUNNER_TEMP/uefi-keys" 2>/dev/null || true
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-kernel-${{ github.run_number }}
+          retention-days: 14
+          path: |
+            initos-kernel-host-nvidia.nar
+            initos-kernel-host-nvidia.tar.gz
+
+      - name: Create Signed GPU Rolling Release
+        if: env.release_signed == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: signed-rolling-gpu
+          name: Signed GPU Rolling Release
+          draft: false
+          prerelease: true
+          make_latest: false
+          files: |
+            target/release-gpu/initos-signed-slot-gpu.tar.gz
+            target/release-gpu/SHA256SUMS-gpu
+          body: "Signed GPU (kernel-host-nvidia) slot payload for ${{ github.sha }}. Nix-only flow: sign locally with KERNEL_HOST_ATTR=kernel-host-nvidia scripts/build-release.sh; no :gpu OCI signer is published."
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -88,6 +88,9 @@ jobs:
           REVISION: ${{ github.sha }}
         run: |
           scripts/build-release.sh target/release
+          # GPU slots are built and signed in the separate GPU Kernel Build
+          # workflow (gpu-kernel.yml) - the NVIDIA closure is slow/large and
+          # most testing uses the normal kernel.
 
       - name: Remove signing keys
         if: always()
@@ -205,6 +208,6 @@ jobs:
             target/release/SHA256SUMS
             target/release/firmware-oci-baseline.objects
             target/release/firmware-oci-current.objects
-          body: "Signed InitOS slot payload for ${{ github.sha }}. Firmware CAS: ghcr.io/${{ github.repository_owner }}/initos-firmware:${{ github.sha }}."
+          body: "Signed InitOS slot payload for ${{ github.sha }}. Firmware CAS: ghcr.io/${{ github.repository_owner }}/initos-firmware:${{ github.sha }}. GPU slots: see the GPU Kernel Build workflow (assets on signed-rolling-gpu)."
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

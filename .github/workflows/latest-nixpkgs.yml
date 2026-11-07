@@ -43,7 +43,9 @@ jobs:
           # Signer tarball
           tar -C result-signer -czf initos-signer.tar.gz .
 
-          # Kernel NAR + tarball
+          # Kernel NAR + tarball. The NAR is the CI store cache (restored by
+          # nix.yml / gpu-kernel.yml) - not an operator distribution channel;
+          # published on rolling-release so each run's import stays cheap.
           STORE_PATH=$(readlink -f result-kernel-host)
           nix-store --export "$STORE_PATH" > initos-kernel-host.nar
           tar -C result-kernel-host -czf initos-kernel-host.tar.gz .
