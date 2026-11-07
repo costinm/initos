@@ -26,7 +26,8 @@ export TMPDIR="${work_dir}/tmp"
 signer=$(nix build "${repo_root}#initos-signer" --no-link --print-out-paths)
 # Kernel payload attribute. The regular signed releases use the standard
 # kernel-host (no NVIDIA); GPU hosts use kernel-host-nvidia, built and
-# signed locally - the regular GitHub flows do not build it.
+# signed by the separate weekly GPU Kernel Build workflow (gpu-kernel.yml)
+# or locally with KERNEL_HOST_ATTR - never in the normal GitHub flows.
 kernel_host_attr="${KERNEL_HOST_ATTR:-kernel-host}"
 kernel=$(nix build "${repo_root}/linux#${kernel_host_attr}" --no-link --print-out-paths)
 

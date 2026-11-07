@@ -38,6 +38,11 @@ if [ -d "${out}/nix/profiles/profile/bin" ]; then
 fi
 
 PATH=${src}/prebuilt/bin:${src}/sidecar/bin:/sbin:/usr/sbin:$PATH
+# Nix profile tools (mkcomposefs, mformat, mkfs.erofs) when present - the
+# deb/composefs staging needs them.
+if [ -d "${src}/target/nix/profiles/profile/bin" ]; then
+    PATH="${src}/target/nix/profiles/profile/bin:${PATH}"
+fi
 
 # The EFI dir - will be exported as vfat in qemu, no need to create an img.
 ESP_DIR="${out}/test_efi"
@@ -46,28 +51,50 @@ set_out() {
     ESP_DIR="${out}/test_efi"
 }
 
-stage_composefs_fixture() {
-    local fixture_source="${out}/qemu/composefs-source"
-    local fixture_objects="${out}/qemu/composefs-objects"
-    local fixture_image="${out}/qemu/composefs.erofs"
+run_mkcomposefs() {
     local nix_bin
-
-    mkdir -p "${fixture_source}/test" "${fixture_objects}"
-    printf 'initos qemu composefs fixture\n' > "${fixture_source}/test/fixture.txt"
     if command -v mkcomposefs >/dev/null 2>&1; then
-        mkcomposefs --use-epoch --threads=1 --digest-store="${fixture_objects}" \
-            "${fixture_source}" "${fixture_image}"
+        mkcomposefs "$@"
         return
     fi
-
     nix_bin=$(type -P nix || true)
     if [ -z "${nix_bin}" ]; then
         echo "mkcomposefs is required to stage the composefs QEMU fixture" >&2
         exit 1
     fi
-    "${nix_bin}" shell nixpkgs#composefs --command \
-        mkcomposefs --use-epoch --threads=1 --digest-store="${fixture_objects}" \
+    "${nix_bin}" shell nixpkgs#composefs --command mkcomposefs "$@"
+}
+
+stage_composefs_fixture() {
+    local fixture_source="${out}/qemu/composefs-source"
+    local fixture_objects="${out}/qemu/composefs-objects"
+    local fixture_image="${out}/qemu/composefs.erofs"
+    local state_img="${out}/artifacts/img"
+    local keys="${INITOS_TEST_KEYS:-${src}/prebuilt/testdata/uefi-keys}"
+
+    mkdir -p "${fixture_source}/test" "${fixture_objects}"
+    # >64 bytes so mkcomposefs creates a real backing object (small files
+    # are inlined into the metadata and would leave the store empty).
+    printf 'initos qemu composefs fixture - padded past the inline threshold so a digest-store object exists aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' > "${fixture_source}/test/fixture.txt"
+
+    # 9p-share fixture: metadata image attached as a block device, objects
+    # in the 9p dir - exercises composefs mount with verity OFF (dev mode).
+    run_mkcomposefs --use-epoch --threads=1 --digest-store="${fixture_objects}" \
         "${fixture_source}" "${fixture_image}"
+
+    # STATE-side composefs firmware: exactly the layout the boot path
+    # expects from sign.sh artifacts - img/firmware-light.composefs +
+    # img/composefs/objects + db.sig. Without it, verified boot fails
+    # "light image or object directory is missing".
+    mkdir -p "${state_img}" "${state_img}/composefs/objects"
+    rm -rf "${state_img}/composefs" "${state_img}/firmware-light.composefs"*
+    mkdir -p "${state_img}/composefs/objects"
+    run_mkcomposefs --use-epoch --threads=1 \
+        --digest-store="${state_img}/composefs/objects" \
+        "${fixture_source}" "${state_img}/firmware-light.composefs"
+    printf '%s\n' '../../composefs/objects' > "${state_img}/firmware-light.basedir"
+    SECRETS="${keys}" "${src}/sidecar/bin/sign.sh" image \
+        "${state_img}" "firmware-light.composefs"
 }
 
 stage_nix_artifacts() {
@@ -127,9 +154,14 @@ build_qemu_state() {
     mkdir -p "${out}/disks/state/img"
     cp "${out}/artifacts/img/initos.erofs" "${rootfs_img}"
     for f in "${out}"/artifacts/img/modules-*.erofs "${out}"/artifacts/img/firmware.erofs \
+             "${out}"/artifacts/img/firmware-light.composefs "${out}"/artifacts/img/firmware-light.basedir \
              "${out}"/artifacts/img/*.sig; do
         [ -f "$f" ] && cp "$f" "${out}/disks/state/img/"
     done
+    # composefs firmware backing store: img/composefs/objects (digest-named),
+    # resolved at boot via firmware-light.basedir.
+    [ -d "${out}/artifacts/img/composefs" ] && \
+        cp -a "${out}/artifacts/img/composefs" "${out}/disks/state/img/"
     echo "${mode}" > "${out}/disks/state/qemu-test-mode"
 
     img_size_bytes=$(stat -c%s "${rootfs_img}")
@@ -140,8 +172,12 @@ build_qemu_state() {
     mkdir -p "${genimage_dir}"
     dd if=/dev/zero of="${genimage_dir}/${data_img}" bs=1M count="${state_size_mb}" status=none
 
+    # NO inline_data: ext4 inline tail bytes are not zeroed, so the
+    # kernel's fs-verity Merkle digest of a small object differs from the
+    # userspace `fsverity digest` its filename claims -> verity=require
+    # mounts fail digest validation. Create STATE with encrypt+verity only.
     mkfs.ext4 -q -F -b 4096 \
-        -O inline_data,extents,uninit_bg,dir_index,has_journal,verity,encrypt \
+        -O extents,uninit_bg,dir_index,has_journal,verity,encrypt \
         -L "STATE" -d "${out}/disks/state" \
         "${genimage_dir}/${data_img}"
 }
@@ -177,7 +213,7 @@ run() {
 
     QEMU_ARGS=(
         -drive "file=fat:rw:${ESP_DIR},media=disk,format=raw"
-        -drive "file=${out}/qemu/state.ext4,format=raw,if=none,id=initos_state"
+        -drive "file=${STATE_IMG:-${out}/qemu/state.ext4},format=raw,if=none,id=initos_state"
         -device "nvme,drive=initos_state,serial=initos-state"
         -drive "file=${out}/qemu/composefs.erofs,format=raw,readonly=on,if=none,id=composefs_metadata"
         -device "nvme,drive=composefs_metadata,serial=composefs-meta"
@@ -185,8 +221,7 @@ run() {
 
     # Same as: -bios $OVMF
     QEMU_ARGS+=(-drive "if=pflash,readonly=on,format=raw,file=${OVMF}")
-    OVMF_VARS="$(dirname "${OVMF}")/OVMF_VARS.fd"
-    QEMU_ARGS+=(-drive "if=pflash,format=raw,file=${OVMF_VARS}")
+    QEMU_ARGS+=(-drive "if=pflash,format=raw,file=${OVMF_VARS:-$(dirname "${OVMF}")/OVMF_VARS.fd}")
 
     local swtpm_pid=""
     if [[ "${QEMU_ENABLE_TPM:-1}" != 0 ]]; then
@@ -364,9 +399,9 @@ test_initos_signed() {
         grep -q "initos: EFI SecureBoot=1 verified_boot=true" "${log_file}" && \
         grep -q "initos: image db signature verified OK" "${log_file}" && \
         grep -q "initos: unlocked /z/c using TPM" "${log_file}" && \
-        grep -q "initos: verifying image /z/img/firmware.erofs" "${log_file}" && \
+        grep -q "initos: verifying image /z/img/firmware-light.composefs" "${log_file}" && \
         grep -qE "initos: verifying image /z/img/modules-.*\\.erofs" "${log_file}" && \
-        grep -q "initos: mounting /z/img/firmware.erofs at /sysroot/mnt/firmware" "${log_file}" && \
+        grep -qE "initos: mounted slot .* composefs firmware /z/img/firmware-light.composefs" "${log_file}" && \
         grep -qE "initos: mounting /z/img/modules-.*\\.erofs at /sysroot/mnt/modules/.*" "${log_file}" && \
         grep -q "initos: binding /sysroot/mnt/firmware to /sysroot/usr/lib/firmware" "${log_file}" && \
         grep -q "initos: binding /sysroot/mnt/modules to /sysroot/usr/lib/modules" "${log_file}" && \
@@ -380,6 +415,7 @@ test_initos_signed() {
         grep -q "=== INITRD ROOTFS HOME BIND OK ===" "${log_file}" && \
         (grep -q "=== INITRD ROOTFS ROOT BIND OK ===" "${log_file}" || grep -q "=== INITRD ROOTFS ROOT BIND SKIP ===" "${log_file}") && \
         grep -q "=== INITRD ROOTFS NIX BIND OK ===" "${log_file}" && \
+        grep -qE "=== INITRD MESH STACK (OK|SKIP) ===" "${log_file}" && \
         grep -q "=== ALL TESTS COMPLETE ===" "${log_file}"; then
         echo "✅ SUCCESS: Signed InitOS booted, unlocked /z/c in initrd, verified module/firmware mounts, and completed all tests!"
     else
@@ -403,7 +439,7 @@ test_initos_signed_stateless() {
 
     echo "=== Analyzing Signed InitOS Stateless Boot ==="
     if grep -q "initos: image db signature verified OK" "${log_file}" && \
-        grep -q "initos: verifying image /z/img/firmware.erofs" "${log_file}" && \
+        grep -q "initos: verifying image /z/img/firmware-light.composefs" "${log_file}" && \
         grep -qE "initos: verifying image /z/img/modules-.*\\.erofs" "${log_file}" && \
         grep -q "=== QEMU COMPOSEFS 9P OK ===" "${log_file}" && \
         grep -q "=== INITRD ROOTFS FIRMWARE BIND OK ===" "${log_file}" && \
@@ -451,9 +487,160 @@ test_direct_kernel_embedded_if_present() {
     fi
 }
 
+# Smallest bootable Debian: debian:trixie-slim + systemd, packed as a
+# composefs root (metadata image + shared digest store under img/composefs/
+# objects), signed with the harness test keys and booted on the VERIFIED
+# path (SecureBoot=1, db.sig checks on config/initrd/root image, store
+# objects enabled+validated via verity=require). Validates the
+# debian-on-composefs mechanism from docs/TODO.md; persistence (state upper)
+# is intentionally NOT tested yet - the initrd mounts a volatile tmpfs
+# upper (see mount_composefs_root in src/boot.rs).
+debian_composefs() {
+    # Debian WITHOUT systemd: plain trixie-slim + the static mesh-init from
+    # the ssh-mesh flake input as PID 1 (its README: "if it is PID1 will
+    # also take care of zombies"). The initrd already provides proc/sys/
+    # dev/run/tmp; no apt packages, no systemd units - the smallest thing
+    # that proves "distro-independent boot environment" with a foreign
+    # init stack.
+    local root="${out}/deb-root-mesh"
+    local state_dir="${out}/debstate-mesh"
+    local log_file="${out}/qemu_debian_composefs.log"
+    local firmware_src="${out}/qemu/composefs-source"
+    local keys="${INITOS_TEST_KEYS:-${src}/prebuilt/testdata/uefi-keys}"
+
+    # One canonical builder: scripts/build.sh (default chain) rebuilds the
+    # rust bins, rootfs, initrd, signed VFAT and state.ext4 from the current
+    # tree. INITOS_CMDLINE flows into sign.sh build_boot_initos_signed, so
+    # the debian root override is baked into the SIGNED config there -
+    # nothing is re-signed or hand-patched here. Under SecureBoot=0 the
+    # loader skips config verification entirely; this test runs the verified
+    # path, so the config must come from the signing chain.
+    echo "=== [deb] rebuild boot artifacts with debian root cmdline ==="
+    INITOS_CMDLINE="rdinit=/init console=tty1 systemd.default_timeout_start_sec=15 console=ttyS0,115200 console=hvc0 loglevel=6 net.ifnames=0 panic=5 INITOS_IMG=/img/debian.composefs INITOS_TEST_MODE=1 INITOS_TEST_PROVISION_VERITY=1" \
+        "${src}/scripts/build.sh" >/dev/null
+
+    echo "=== [deb] minimal Debian rootfs (mesh-init PID1, cached at ${root}) ==="
+    # Pure Debian + one /sbin/init shim: every InitOS component (mesh-init
+    # included) arrives at runtime through the /opt binds of the mounted
+    # boot sidecar (src/boot.rs mount_sidecar). The v1 cache baked
+    # /opt/ssh-mesh in-tree - force a rebuild when it is still there.
+    if [[ ! -x "${root}/sbin/init" || -e "${root}/opt/ssh-mesh" ]]; then
+        rm -rf "${root}"; mkdir -p "${root}"
+        podman rm -f initos-deb-min >/dev/null 2>&1 || true
+        podman run --name initos-deb-min docker.io/library/debian:trixie-slim true >/dev/null 2>&1 || true
+        podman commit initos-deb-min localhost/initos-debmin-mesh:latest >/dev/null
+        podman rm -f initos-deb-min >/dev/null
+        local cid
+        cid=$(podman create localhost/initos-debmin-mesh:latest)
+        podman export "${cid}" | tar -x -C "${root}"
+        podman rm -f "${cid}" >/dev/null
+
+        printf '#!/bin/sh\necho "MESH-INIT: debian composefs root, mesh-init as PID1"\nexec /opt/ssh-mesh/bin/mesh-init\n' \
+            > "${root}/sbin/init"
+        chmod 0755 "${root}/sbin/init"
+    fi
+    [[ -x "${root}/sbin/init" ]] || { echo "[deb] no /sbin/init in rootfs" >&2; return 1; }
+
+    echo "=== [deb] pack composefs root + firmware/module fixtures ==="
+    rm -rf "${state_dir}"
+    mkdir -p "${state_dir}/img/composefs/objects"
+    run_mkcomposefs --use-epoch --threads=4 --digest-store="${state_dir}/img/composefs/objects" \
+        "${root}" "${state_dir}/img/debian.composefs"
+    # The boot flow always wants firmware + modules for $(uname -r);
+    # reuse the regular fixtures (objects share the same CAS).
+    stage_composefs_fixture
+    run_mkcomposefs --use-epoch --threads=4 \
+        --digest-store="${state_dir}/img/composefs/objects" \
+        "${firmware_src}" "${state_dir}/img/firmware-light.composefs"
+    printf '%s\n' '../../composefs/objects' > "${state_dir}/img/firmware-light.basedir"
+    cp "${out}"/artifacts/img/modules-*.erofs* "${state_dir}/img/" 2>/dev/null || true
+    # The signed boot sidecar: initrd mounts it at /mnt/initos and binds
+    # /opt/{initos,busybox,ssh-mesh,...} from it - the shim's mesh-init
+    # must resolve through that bind, not a copy baked into the Debian tree.
+    cp "${out}"/artifacts/img/initos.erofs* "${state_dir}/img/" || {
+        echo "[deb] signed initos.erofs sidecar missing from artifacts" >&2; return 1; }
+
+    # Sign the new images with the harness test keys (verified path).
+    SECRETS="${keys}" "${src}/sidecar/bin/sign.sh" image "${state_dir}/img" "debian.composefs"
+    SECRETS="${keys}" "${src}/sidecar/bin/sign.sh" image "${state_dir}/img" "firmware-light.composefs"
+
+    local bytes mb
+    bytes=$(du -sk "${state_dir}" | cut -f1)   # KB in 4K blocks (verity adds
+    mb=$(( (bytes + 1023) / 1024 + 64 ))      # descriptors; -sb would underrate)
+    echo "=== [deb] state.ext4 (${mb} MB) ==="
+    rm -f "${out}/qemu/state.ext4.deb"
+    dd if=/dev/zero of="${out}/qemu/state.ext4.deb" bs=1M count="${mb}" status=none
+    # NO inline_data: ext4 inline tail bytes are not zeroed, so the
+    # kernel's fs-verity Merkle digest of a small object differs from the
+    # userspace `fsverity digest` its filename claims -> verity=require
+    # mounts fail digest validation. Create STATE with encrypt+verity only.
+    mkfs.ext4 -q -F -b 4096 \
+        -O extents,uninit_bg,dir_index,has_journal,verity,encrypt \
+        -L STATE -d "${state_dir}" "${out}/qemu/state.ext4.deb"
+
+    echo "=== [deb] ESP from the signed VFAT (config already carries the override) ==="
+    rm -rf "${ESP_DIR}"; mkdir -p "${ESP_DIR}"
+    mcopy -i "${out}/disks/img/boot-initos-signed.vfat" -s ::EFI "${ESP_DIR}/" || true
+    grep -q "INITOS_IMG=/img/debian.composefs" "${ESP_DIR}/EFI/BOOT/config" || {
+        echo "[deb] signed config does not carry the debian override" >&2; return 1; }
+
+    echo "=== [deb] booting Debian composefs root (signed test keys) ==="
+    QEMU_ENABLE_TPM=0 RESET_TPM=1 LOG_FILE="${log_file}" \
+        STATE_IMG="${out}/qemu/state.ext4.deb" \
+        run "${DEB_TIMEOUT:-180}"
+
+    echo "=== [deb] analyzing ==="
+    local plain="${log_file}.plain"
+    sed -e 's/\x1b\[[0-9;?]*[a-zA-Z]//g' -e 's/\r$//' "${log_file}" > "${plain}" 2>/dev/null || cp "${log_file}" "${plain}"
+    # mesh-init as PID1: the shim banner must appear and the kernel must NOT
+    # report init death ("Attempted to kill init" = daemon exited).
+    if grep -q "initos: mounted composefs root /z/img/debian.composefs" "${plain}" && \
+        grep -q "QEMU test fixture CAS provisioned before mount" "${plain}" && \
+        grep -q "initos: mounted boot sidecar" "${plain}" && \
+        grep -q "initos: bound /opt/ssh-mesh from the boot sidecar" "${plain}" && \
+        grep -q "MESH-INIT: debian composefs root" "${plain}" && \
+        ! grep -q "Attempted to kill init" "${plain}"; then
+        echo "✅ SUCCESS: Debian composefs root running mesh-init as PID1 (no systemd), sidecar components bind-mounted."
+    else
+        echo "❌ FAILURE: mesh-init PID1 check. Log tail:"
+        tail -40 "${plain}"
+        return 1
+    fi
+}
+
+mesh_boot() {
+    # initos.erofs root + INITOS_MESH=1: after the regular test pass the
+    # qemu init hands PID1 to mesh-init instead of rebooting. Rebuild the
+    # signed artifacts with the flag first:
+    #   INITOS_CMDLINE="rdinit=/init console=tty1 console=ttyS0,115200 \
+    #     console=hvc0 loglevel=6 net.ifnames=0 panic=5 INITOS_MESH=1" \
+    #     scripts/build.sh build_qemu_test
+    local mlog="${out}/qemu_mesh_boot.log"
+    rm -rf "${ESP_DIR}"; mkdir -p "${ESP_DIR}"
+    mcopy -i "${out}/disks/img/boot-initos-signed.vfat" -s ::EFI "${ESP_DIR}/" || true
+    grep -q "INITOS_MESH=1" "${ESP_DIR}/EFI/BOOT/config" || {
+        echo "mesh_boot: config lacks INITOS_MESH=1 - rebuild with INITOS_CMDLINE (see function comment)" >&2; return 1; }
+    QEMU_ENABLE_TPM=0 RESET_TPM=1 LOG_FILE="${mlog}" run "${MESH_TIMEOUT:-150}"
+    sed -e 's/\x1b\[[0-9;?]*[a-zA-Z]//g' -e 's/\r$//' "${mlog}" > "${mlog}.plain" 2>/dev/null
+    if grep -q "=== INITRD MESH STACK OK ===" "${mlog}.plain" && \
+        grep -q "MESH-BOOT: handing PID1 to mesh-init" "${mlog}.plain" && \
+        grep -q "MESH-BOOT: mesh-init pid=.* alive=yes" "${mlog}.plain" && \
+        ! grep -q "Attempted to kill init" "${mlog}.plain"; then
+        echo "✅ SUCCESS: initos root handed PID1 to mesh-init and it stayed up."
+    else
+        echo "❌ FAILURE: mesh PID1 handover. Log tail:"
+        tail -30 "${mlog}.plain"
+        return 1
+    fi
+}
+
 test() {
     if [[ "${RESET_QEMU_STATE_FROM_ARTIFACTS:-1}" != 0 ]]; then
-        "${src}/scripts/build.sh" build_qemu_state
+        # Full chain: stage rootfs+initrd, sign, build fixtures (including
+        # the STATE-side composefs firmware store), rebuild state.ext4.
+        # Staging alone (build_qemu_state) used to miss freshly-built
+        # firmware-light.composefs + img/composefs/objects.
+        "${src}/scripts/build.sh" build_qemu_test
     fi
     require_artifacts
     test_initos_signed
