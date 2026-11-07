@@ -119,7 +119,30 @@
         inherit nixpkgs flake-utils;
       };
       sshMesh = ssh-mesh.packages.${system}.default;
+      dmeshPkg = dmesh.packages.${system}.dmesh;
       nixComposefs = nix-composefs.packages.${system}.nixComposefs;
+      # cfsctl - the composefs-rs CLI, managing the repository format that
+      # nix-composefs emits (--cas: objects/ + images/refs roots + gc).
+      # composefs-rs ships no flake and is not in nixpkgs yet, so build
+      # from the published crates.io tarball. The heavy optional C links
+      # (fuse, ostree/containers-storage) are disabled; oci keeps registry
+      # and OCI-layout repo management. Runtime registry ops spawn skopeo
+      # (packaged alongside); local layouts - e.g. 'oras cp --to-oci-layout'
+      # mirrors - are read directly, no daemon needed. See docs/oci-cas.md.
+      cfsctl = pkgs.rustPlatform.buildRustPackage {
+        pname = "cfsctl";
+        version = "0.10.0";
+        src = pkgs.fetchCrate {
+          crateName = "composefs-ctl";
+          version = "0.10.0";
+          sha256 = "sha256-mtLjAVMKpkDzUq8ewgQkj89u/bqc0ugAfjILrO4oYPI=";
+        };
+        cargoHash = "sha256-uuTN0V11xKgh5jHWRPHttRJRSlFuICvZDa6HJjcc8H8=";
+        noDefaultFeatures = true;
+        features = [ "oci" "pre-6.15" ];
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [ pkgs.openssl pkgs.zlib pkgs.zstd ];
+      };
       vm = pkgs.symlinkJoin {
         name = "initos-vm";
         paths = with vmFlake.packages.${system}; [ kernel-cloud vm-tools vm-scripts ];
@@ -135,6 +158,12 @@
         export USE_BUSYBOX="${pkgs.pkgsStatic.busybox}/bin/busybox"
         export INITOS_BIN="${initos}/bin/initos"
         export EFI_BIN="${efi}/bin/efi.efi"
+        # Mesh stack in the root image: ssh-mesh and dmesh ship musl
+        # static-pie binaries; staging refuses dynamic ones (scripts/build.sh
+        # _populate_staging). Opt-in by env - debian/docker builds without
+        # these vars skip the section.
+        export MESH_PKG="${sshMesh}"
+        export DMESH_PKG="${dmeshPkg}"
 
         bash $src/scripts/build.sh build_initos
         bash $src/scripts/build.sh build_initrd
@@ -291,8 +320,10 @@
         nettools
         nftables
         nix
+        nixComposefs
         openssh
         openssl
+        oras
         pciutils
         radvd
         rsync
@@ -343,20 +374,43 @@
         };
       };
 
-      workflow-runtime-root = pkgs.runCommand "initos-workflow-runtime-root" { } ''
-        mkdir -p "$out"
-        ln -s ${initos-host} "$out/result"
-        ln -s ${initos-host-closure} "$out/result-closure"
-        printf '%s\n' '${initos-host}' > "$out/result-path"
-      '';
-
-      # Retain the original all-in-one workflow image, but make the smaller
-      # signer and host-runtime images independently selectable and measurable.
+      # Published core signer image: produces the signed slot (VFAT, modules,
+      # firmware, initos.erofs) completely offline - signer scripts, the
+      # kernel payload at /opt/kernel-image, and the signing toolchain. The
+      # host-runtime /result closure is deliberately NOT here any more: it
+      # served only the experimental init_nix/copy_nix subcommands, and
+      # bundling a whole Nix distribution into the trusted core image made
+      # it heavier without making the slot any more verified. That flow now
+      # lives in docker-nix-sync-image (initos-nix-syncer).
       docker-image = pkgs.dockerTools.buildLayeredImage {
         # Keep this tag aligned with the published GHCR workflow.
         name = "initos-signer";
         tag = "latest";
-        contents = [ initos-signer pkgs.coreutils usrBinEnv pkgs.bash tmpDir linuxFlake.packages.${system}.kernel-host workflow-runtime-root ] ++ signRuntimeDeps;
+        # e2fsprogs: mkfs.ext4 for the shipped sidecar/bin/setup-initos-host
+        # disk helpers (disk_setup/setup_fs) run via `docker run --privileged`.
+        # oras: CAS mirror/pull without containers-storage (docs/oci-cas.md).
+        contents = [ initos-signer pkgs.coreutils pkgs.e2fsprogs pkgs.oras usrBinEnv pkgs.bash tmpDir linuxFlake.packages.${system}.kernel-host ] ++ signRuntimeDeps;
+        config = {
+          Entrypoint = [ "/bin/sign.sh" ];
+          Env = [ "PATH=/bin" ];
+          WorkingDir = "/";
+        };
+      };
+
+      # Local-only experiment: distribute Nix packages through an OCI
+      # registry instead of the usual nix mirrors. Carries the host-runtime
+      # closure as data (/result, /result-closure, /result-path) and drives
+      # the sidecar's init_nix / copy_nix subcommands to seed or sync a
+      # machine's /nix - no builds, no nix on the delivery host beforehand.
+      # Deliberately NOT published to GHCR: build and load it locally
+      #   nix build .#docker-nix-sync-image -o /tmp/syncer.tar.gz
+      #   gzip -dc /tmp/syncer.tar.gz | docker load
+      # The core docker-image stays the trusted slot producer with no Nix
+      # runtime inside.
+      docker-nix-sync-image = pkgs.dockerTools.buildLayeredImage {
+        name = "initos-nix-syncer";
+        tag = "experimental";
+        contents = [ initos-signer pkgs.coreutils usrBinEnv pkgs.bash tmpDir host-runtime-root ] ++ signRuntimeDeps;
         config = {
           Entrypoint = [ "/bin/sign.sh" ];
           Env = [ "PATH=/bin" ];
@@ -374,7 +428,7 @@
       initosDeps.${system} = { inherit ssh-mesh dmesh nix-composefs; };
 
       packages.${system} = {
-        inherit initos efi initos-signer directBootInitrd linux-direct-efi kernel-host-direct-efi docker-image docker-signer-tools-image docker-kernel-artifacts-image docker-signer-kernel-image docker-host-runtime-image deps initos-host vm nixComposefs;
+        inherit initos efi initos-signer directBootInitrd linux-direct-efi kernel-host-direct-efi docker-image docker-nix-sync-image docker-signer-tools-image docker-kernel-artifacts-image docker-signer-kernel-image docker-host-runtime-image deps initos-host vm nixComposefs cfsctl;
         default = initos-signer;
       };
     };

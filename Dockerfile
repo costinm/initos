@@ -1,8 +1,23 @@
 # syntax=docker/dockerfile:1.10
 
-# Sidecar container
-# DOCKER_BUILDKIT=1 podman build --target sidecar -t sidecar .
-# podman build --output DIR --target out .
+# InitOS sidecar containers - Debian toolchain, no Nix anywhere.
+#
+#   podman build --target sidecar -t sidecar .          # kernel-build tools + sidecar/bin
+#   podman build --target efi -t initos-efi .           # efi.efi in a scratch image
+#   podman build --target rust-builder .                # cargo outputs under /ws/initos/target
+#   podman build --target disks-initos \
+#        --build-arg KERNEL_BZIMAGE=/ws/initos/kernel/bzImage .
+#        # DEV ONLY: build_boot needs a kernel bzImage; the kernel lives in
+#        # the nix linux flake (or the initos-kernel-artifacts OCI image).
+#        # Drop a built bzImage at the path above (COPY it in or extend this
+#        # stage) before using this target.
+#        # The boot VFAT below is signed with the CHECKED-IN TEST KEYS -
+#        # never trust the result; production signing is the OCI signer's
+#        # job (docs/usage.md) with mounted keys.
+#
+# For the supported no-Nix artifacts flow use the published image:
+# ghcr.io/costinm/initos-signer:latest (docs/usage.md). GPU/NVIDIA hosts are
+# a Nix-only flow (gpu-kernel.yml / KERNEL_HOST_ATTR) - no :gpu image.
 
 ARG BASE=debian:trixie-slim
 ARG NAME=deb-host
@@ -43,14 +58,23 @@ COPY --from=rust-builder /ws/initos/target/x86_64-unknown-uefi/release/efi.efi /
 
 ### Disks Builder - prepares the artifacts for initos and boot images
 FROM sidecar AS disks-builder
-#RUN apt-get update && apt-get install -y erofs-utils cpio gzip findutils gawk curl coreutils xxd
+ARG KERNEL_BZIMAGE=""
+# scripts/build.sh resolves the kernel image from the environment: mount or
+# COPY a bzImage (plus modules-*/config for sign.sh later) at this path.
+ENV KERNEL_BZIMAGE=${KERNEL_BZIMAGE}
 WORKDIR /ws/initos
 COPY . .
 COPY --from=rust-builder /ws/initos/target/x86_64-unknown-linux-musl/release/initos /ws/initos/target/x86_64-unknown-linux-musl/release/initos
 COPY --from=rust-builder /ws/initos/target/x86_64-unknown-uefi/release/efi.efi /ws/initos/target/x86_64-unknown-uefi/release/efi.efi
 RUN ./scripts/build.sh build_initos
 RUN ./scripts/build.sh build_boot
+# Signed boot VFAT with the checked-in TEST keys so the output stage has
+# content. Test keys only - production signing uses the OCI signer image.
+RUN SECRETS=/ws/initos/prebuilt/testdata/uefi-keys \
+    /ws/initos/sidecar/bin/sign.sh build_boot_initos_signed \
+      /ws/initos/target/artifacts/boot /ws/initos/target/disks \
+      /ws/initos/prebuilt/testdata/uefi-keys
 
-### Package a docker image containing disks/initos
+### Package a docker image containing the signed boot VFAT (test keys)
 FROM scratch AS disks-initos
-COPY --from=disks-builder /ws/initos/target/disks/initos /
+COPY --from=disks-builder /ws/initos/target/disks/img/boot-initos-signed.vfat /

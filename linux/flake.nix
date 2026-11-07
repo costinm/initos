@@ -317,6 +317,14 @@
 
           cp ${firmwareImages}/firmware-light.composefs "$imageOut/"
           cp ${firmwareImages}/firmware-light.basedir "$imageOut/"
+          # Digest objects backing the light view. Without them the
+          # composefs metadata still mounts, but every file READ fails at
+          # runtime ("overlayfs: lazy lowerdata lookup failed") - e.g.
+          # iwlwifi reporting "no suitable firmware" though the ucodes
+          # are visible. Ship them with the payload; hosts merge them
+          # content-addressed into /z/img/composefs/objects.
+          mkdir -p "$imageOut/composefs-objects"
+          cp -aL "${firmwareImages}/objects/." "$imageOut/composefs-objects/"
 
           echo "${packageName}:"
           ls -lh "$imageOut"

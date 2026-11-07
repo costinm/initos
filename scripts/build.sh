@@ -205,6 +205,74 @@ build_rust() {
 }
 
 
+# Stage the optional mesh stack into a root staging dir (called from
+# _populate_staging). All binaries must be musl static-pie - this root has
+# no loader. Resolution order: explicit MESH_PKG/DMESH_PKG env (nix builds
+# set these), then flake inputs, then a sibling /ws/dmesh checkout (carries
+# the musl fix before the github pin does). Without nix at all (debian
+# sidecar container) the whole stack is skipped silently.
+_stage_mesh_stack() {
+    local staging_dir="$1"
+    local cand
+    # Optional mesh stack (flake paths passed via env; the minimal system
+    # can boot with mesh-init as PID1 + ssh-mesh server - no systemd).
+    # MESH_PKG and DMESH_PKG binaries must be musl static-pie; staging
+    # refuses dynamic ones (no loader exists in this root).
+    # Without env (plain scripts/build.sh on a nix machine) resolve from
+    # the flake; without nix at all (debian sidecar container) skip silently.
+    if [ -z "${MESH_PKG:-}" ] && command -v nix >/dev/null 2>&1; then
+        MESH_PKG=$(nix build "${src}#initosDeps.x86_64-linux.ssh-mesh.packages.x86_64-linux.default" \
+            --no-link --print-out-paths 2>/dev/null || true)
+        # dmesh: prefer a sibling checkout (carries the musl fix before the
+        # github pin does); fall back to the locked input.
+        if [ -z "${DMESH_PKG:-}" ]; then
+            for cand in "${DMESH_LOCAL:-${src}/../dmesh}" "$src/../3p/dmesh"; do
+                if [ -d "${cand}/crates/lmesh" ]; then
+                    DMESH_PKG=$(nix build --no-write-lock-file "path:${cand}#packages.x86_64-linux.dmesh" \
+                        --no-link --print-out-paths 2>/dev/null || true)
+                    [ -n "${DMESH_PKG}" ] && break
+                fi
+            done
+        fi
+        if [ -z "${DMESH_PKG:-}" ]; then
+            DMESH_PKG=$(nix build "${src}#initosDeps.x86_64-linux.dmesh.packages.x86_64-linux.dmesh" \
+                --no-link --print-out-paths 2>/dev/null || true)
+            DMESH_PKG_IS_INPUT=1
+        fi
+    fi
+    if [ -n "${MESH_PKG:-}" ] && [ -d "${MESH_PKG}/bin" ]; then
+        mkdir -p "${staging_dir}"/opt/ssh-mesh/bin "${staging_dir}"/opt/ssh-mesh/defaults
+        for f in mesh-init ssh-mesh mesh meshkeys mesh9p h2t mesh-api-gen sftp-server ssh-config; do
+            [ -f "${MESH_PKG}/bin/${f}" ] && cp "${MESH_PKG}/bin/${f}" "${staging_dir}"/opt/ssh-mesh/bin/
+        done
+        chmod 755 "${staging_dir}"/opt/ssh-mesh/bin/*
+        cp -r "${MESH_PKG}"/share/mesh-init/defaults/. "${staging_dir}"/opt/ssh-mesh/defaults/
+        # store perms are 0555 dirs / 0444 files; staging trees must stay
+        # rm-able by later rebuilds (build_qemu_initos does rm -rf).
+        chmod -R u+w "${staging_dir}"/opt/ssh-mesh
+    fi
+    if [ -n "${DMESH_PKG:-}" ] && [ -d "${DMESH_PKG}/bin" ]; then
+        mkdir -p "${staging_dir}"/opt/dmesh/bin
+        for f in lmesh mesh-tun; do
+            [ -f "${DMESH_PKG}/bin/${f}" ] || continue
+            # The root image has no loader and no glibc - a dynamic dmesh
+            # binary is a packaging bug (see /ws/dmesh flake: musl static-pie).
+            # Explicit DMESH_PKG must be static; the auto-resolved github
+            # pin may predate the fix, so warn + skip only in that case.
+            if ldd "${DMESH_PKG}/bin/${f}" 2>/dev/null | grep -q " => /"; then
+                if [ -n "${DMESH_PKG_IS_INPUT:-}" ]; then
+                    echo "WARNING: ${DMESH_PKG}/bin/${f} dynamic (pinned dmesh predates musl fix) - skipping dmesh" >&2
+                    continue
+                fi
+                echo "ERROR: ${DMESH_PKG}/bin/${f} is dynamically linked; dmesh must ship musl static-pie" >&2
+                exit 1
+            fi
+            cp -L "${DMESH_PKG}/bin/${f}" "${staging_dir}"/opt/dmesh/bin/
+        done
+        chmod 755 "${staging_dir}"/opt/dmesh/bin/*
+    fi
+}
+
 # 2. Build the read-only rootfs erofs image.
 # Outputs: artifacts/img/initos.erofs
 # Populate a staging directory with the initos layout (busybox, sidecar scripts, initos binary).
@@ -242,6 +310,18 @@ _populate_staging() {
 
     cp "${src}"/sidecar/bin/* "${staging_dir}"/opt/initos/bin/
     chmod 755 "${staging_dir}"/opt/initos/bin/*
+
+    _stage_mesh_stack "${staging_dir}"
+
+    # Checked-in boot units, laid out like the nix package they mirror
+    # (lib/systemd/system). The sidecar erofs is mounted at /mnt/initos on
+    # every boot and its /opt subtrees are bound into distro roots that
+    # don't provide their own (src/boot.rs mount_sidecar) - so a Debian
+    # host sees the unit at /opt/initos/lib/systemd/system/ and enables it
+    # with a symlink into /etc/systemd/system/sysinit.target.wants/; NixOS
+    # ships the same tree through the initos-sidecar package instead.
+    mkdir -p "${staging_dir}"/opt/initos/lib/systemd/system
+    cp "${src}"/sidecar/lib/systemd/system/* "${staging_dir}"/opt/initos/lib/systemd/system/
 
     # Include unified initos binary
     cp "${initos_bin}" "${staging_dir}/opt/initos/bin/initos"
@@ -306,10 +386,14 @@ build_boot() {
     # Copy custom loader as initos.EFI - unsigned
     local efi_bin
     efi_bin=$(_resolve_efi_bin)
+    # Stale destinations from Nix store copies are read-only regular files;
+    # cp cannot replace them.  Drop them first so rebuilds never stall.
+    rm -f "${boot_path}/EFI/BOOT/initos.EFI"
     cp "${efi_bin}" "${boot_path}/EFI/BOOT/initos.EFI"
 
     local kernel_bzimage
     kernel_bzimage=$(_resolve_kernel_bzimage)
+    rm -f "${boot_path}/EFI/BOOT/bzImage"
     cp "${kernel_bzimage}" "${boot_path}/EFI/BOOT/bzImage"
 }
 
@@ -318,8 +402,9 @@ build_bin() {
     local initos_bin
     initos_bin=$(_resolve_initos_bin)
 
-    mkdir -p "${ARTIFACTS}/bin"
+    mkdir -p "${ARTIFACTS}/bin" "${ARTIFACTS}/lib/systemd/system"
     cp "${src}"/sidecar/bin/* "${ARTIFACTS}/bin/"
+    cp "${src}"/sidecar/lib/systemd/system/* "${ARTIFACTS}/lib/systemd/system/"
     cp "${initos_bin}" "${ARTIFACTS}/bin/initos"
     chmod 755 "${ARTIFACTS}/bin/"*
 }
@@ -354,6 +439,10 @@ build_qemu_mount_fixtures() {
 
     mkdir -p "${fixture_root}/firmware/test"
     printf 'initos qemu firmware fixture\n' > "${fixture_root}/firmware/test/fixture.txt"
+    # companion file >64B: fixture.txt alone would be inlined by
+    # mkcomposefs and the digest store would end up with no objects
+    printf 'initos qemu composefs backing object padded past the inline threshold aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' \
+        > "${fixture_root}/firmware/test/fixture_pad.txt"
     mkfs.erofs --all-root --force-uid=0 -T0 -zlz4 \
         "${ARTIFACTS}/img/firmware.erofs" \
         "${fixture_root}/firmware"
@@ -372,11 +461,35 @@ build_qemu_mount_fixtures() {
     # objects stay in the QEMU 9p share, exercising composefs without making
     # fs-verity part of this transport/mount smoke test.
     mkdir -p "${out}/qemu/composefs-source/test" "${out}/qemu/composefs-objects"
-    printf 'initos qemu composefs fixture\n' \
+    # >64 bytes so the digest store gets a real object (<=64B is inlined).
+    printf 'initos qemu composefs fixture - padded past the inline threshold so a digest-store object exists aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' \
         > "${out}/qemu/composefs-source/test/fixture.txt"
-    mkcomposefs --use-epoch --threads=1 \
-        --digest-store="${out}/qemu/composefs-objects" \
-        "${out}/qemu/composefs-source" "${out}/qemu/composefs.erofs"
+    if command -v mkcomposefs >/dev/null 2>&1; then
+        mkcomposefs --use-epoch --threads=1 \
+            --digest-store="${out}/qemu/composefs-objects" \
+            "${out}/qemu/composefs-source" "${out}/qemu/composefs.erofs"
+        # STATE-side composefs firmware: metadata image + shared digest
+        # objects, exactly the layout sign.sh artifacts produces
+        # (img/firmware-light.composefs + img/composefs/objects). Without
+        # this the verified boot path fails "light image ... missing".
+        rm -rf "${ARTIFACTS}/img/composefs" "${ARTIFACTS}/img/firmware-light.composefs"*
+        mkcomposefs --use-epoch --threads=1 \
+            --digest-store="${ARTIFACTS}/img/composefs/objects" \
+            "${fixture_root}/firmware" "${ARTIFACTS}/img/firmware-light.composefs"
+    else
+        # Same fallback as tests/run_qemu.sh: pull composefs from the flake deps.
+        nix shell "${src}/.#deps" --command \
+            mkcomposefs --use-epoch --threads=1 \
+            --digest-store="${out}/qemu/composefs-objects" \
+            "${out}/qemu/composefs-source" "${out}/qemu/composefs.erofs"
+        nix shell "${src}/.#deps" --command \
+            mkcomposefs --use-epoch --threads=1 \
+            --digest-store="${ARTIFACTS}/img/composefs/objects" \
+            "${fixture_root}/firmware" "${ARTIFACTS}/img/firmware-light.composefs"
+    fi
+    printf '%s\n' '../../composefs/objects' > "${ARTIFACTS}/img/firmware-light.basedir"
+    SECRETS="${keys}" "${src}/sidecar/bin/sign.sh" image \
+        "${ARTIFACTS}/img" "firmware-light.composefs"
 }
 
 # 4.1 Pack a STATE rootfs containing all image artifacts.
@@ -395,9 +508,14 @@ build_qemu_state() {
 
     # Also copy signed artifacts if they exist (modules, firmware, sigs)
     for f in "${ARTIFACTS}"/img/modules-*.erofs "${ARTIFACTS}"/img/firmware.erofs \
+             "${ARTIFACTS}"/img/firmware-light.composefs "${ARTIFACTS}"/img/firmware-light.basedir \
              "${ARTIFACTS}"/img/*.sig; do
         [ -f "$f" ] && cp "$f" "${state_staging}/img/"
     done
+    # Shared composefs digest store (img/composefs/objects) - the backing
+    # data for firmware-light.composefs at boot.
+    [ -d "${ARTIFACTS}/img/composefs" ] && \
+        cp -a "${ARTIFACTS}/img/composefs" "${state_staging}/img/"
 
     img_size_bytes=$(du -sb "${state_staging}" | cut -f1)
     img_size_mb=$(( (img_size_bytes + 1048575) / 1048576 ))
@@ -407,8 +525,12 @@ build_qemu_state() {
     mkdir -p "${qemu_dir}"
     dd if=/dev/zero of="${qemu_dir}/${data_img}" bs=1M count="${state_size_mb}" status=none
 
+    # NO inline_data: ext4 inline tail bytes are not zeroed, so the
+    # kernel's fs-verity Merkle digest of a small object differs from the
+    # userspace `fsverity digest` its filename claims -> verity=require
+    # mounts fail digest validation. Create STATE with encrypt+verity only.
     mkfs.ext4 -q -F -b 4096 \
-        -O inline_data,extents,uninit_bg,dir_index,has_journal,verity,encrypt \
+        -O extents,uninit_bg,dir_index,has_journal,verity,encrypt \
         -L "STATE" -d "${state_staging}" \
         "${qemu_dir}/${data_img}"
 }
