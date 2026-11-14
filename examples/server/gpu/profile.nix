@@ -1,9 +1,14 @@
-# CUDA llama.cpp profile plus matching NVIDIA userspace, usable from the
-# server NixOS configuration (examples/server) or through the wrapper flake:
+# CUDA llama.cpp profile plus matching NVIDIA userspace, kept as an OPTIONAL
+# user-level profile: install it under a regular account (for example the
+# llama user) with `nix profile install`, or build it directly:
 #   nix build ./examples/server/gpu --out-link target/llama-cuda-profile
-# About 5 GB unpacked; build it only on GPU hosts.
+# It is deliberately NOT wired into any system closure - the server image no
+# longer builds llama.cpp (the default inference stack is strata, installed
+# by the llama user). About 5 GB unpacked; build it only on GPU hosts.
 # The NVIDIA kernel modules are separate: built by linux#kernel-host-nvidia
-# and shipped in the signed server slot payload.
+# and shipped in the signed server slot payload. The driver userspace
+# (libcuda, nvidia-smi) is a normal package in the server image and is
+# exposed at /run/opengl-driver by systemd-tmpfiles at boot.
 # Binaries: llama-cpp suite, setenv, nvidia-smi, nvidia-cuda-mps-control.
 
 {

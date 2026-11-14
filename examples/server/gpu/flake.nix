@@ -1,5 +1,5 @@
 {
-  description = "llama.cpp CUDA profile with matching NVIDIA userspace libraries";
+  description = "llama.cpp CUDA profile with matching NVIDIA userspace libraries; optional user-level profile, not part of any system image";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
