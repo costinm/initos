@@ -406,6 +406,18 @@ build_bin() {
     cp "${src}"/sidecar/bin/* "${ARTIFACTS}/bin/"
     cp "${src}"/sidecar/lib/systemd/system/* "${ARTIFACTS}/lib/systemd/system/"
     cp "${initos_bin}" "${ARTIFACTS}/bin/initos"
+    # cfsctl - composefs-rs CLI (static): repository management (images, gc,
+    # fsck) on hosts. Built from .#cfsctl (crates.io); ships in the sidecar
+    # image next to initos.
+    if [ ! -f "${ARTIFACTS}/bin/cfsctl" ]; then
+        cfsctl_out=$(nix build "${src}/.#cfsctl" --no-link --print-out-paths 2>/dev/null | tail -1 || true)
+        if [ -n "${cfsctl_out}" ] && [ -x "${cfsctl_out}/bin/cfsctl" ]; then
+            cp "${cfsctl_out}/bin/cfsctl" "${ARTIFACTS}/bin/cfsctl"
+            echo "  Added: ${ARTIFACTS}/bin/cfsctl"
+        else
+            echo "WARN: cfsctl build failed - CAS gc/images management unavailable on hosts" >&2
+        fi
+    fi
     chmod 755 "${ARTIFACTS}/bin/"*
 }
 
@@ -487,7 +499,6 @@ build_qemu_mount_fixtures() {
             --digest-store="${ARTIFACTS}/img/composefs/objects" \
             "${fixture_root}/firmware" "${ARTIFACTS}/img/firmware-light.composefs"
     fi
-    printf '%s\n' '../../composefs/objects' > "${ARTIFACTS}/img/firmware-light.basedir"
     SECRETS="${keys}" "${src}/sidecar/bin/sign.sh" image \
         "${ARTIFACTS}/img" "firmware-light.composefs"
 }
@@ -508,7 +519,7 @@ build_qemu_state() {
 
     # Also copy signed artifacts if they exist (modules, firmware, sigs)
     for f in "${ARTIFACTS}"/img/modules-*.erofs "${ARTIFACTS}"/img/firmware.erofs \
-             "${ARTIFACTS}"/img/firmware-light.composefs "${ARTIFACTS}"/img/firmware-light.basedir \
+             "${ARTIFACTS}"/img/firmware-light.composefs \
              "${ARTIFACTS}"/img/*.sig; do
         [ -f "$f" ] && cp "$f" "${state_staging}/img/"
     done

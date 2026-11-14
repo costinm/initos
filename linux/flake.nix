@@ -157,9 +157,6 @@
               ln -s "$firmwareFile" "$objectDir/$objectName"
             fi
           done
-          # Documentation marker only. Runtime always resolves this relative to
-          # the selected slot; never embed a build-host /nix/store path.
-          printf '%s\n' '../../composefs/objects' > "$out/firmware-light.basedir"
         '';
 
       # Default firmware trees contain no NVIDIA-specific firmware; the
@@ -316,7 +313,6 @@
           ''}
 
           cp ${firmwareImages}/firmware-light.composefs "$imageOut/"
-          cp ${firmwareImages}/firmware-light.basedir "$imageOut/"
           # Digest objects backing the light view. Without them the
           # composefs metadata still mounts, but every file READ fails at
           # runtime ("overlayfs: lazy lowerdata lookup failed") - e.g.
