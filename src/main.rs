@@ -5,6 +5,7 @@
 //!   unseal [--dev|--secure] [--handle HANDLE]
 //!                          Unseal TPM2 key via PCR SHA256:7 policy
 //!   lock_tpm               Extend PCR 7 to prevent further unsealing
+//!   tpm_clear [--lockout]  Re-provision the TPM, destroying owner/endorsement data
 //!   primary                Create a TPM2 primary key and persist it, required for seal.
 //!   seal [--dev|--secure] [--handle HANDLE] [--secret-file PATH]
 //!                          Seal a key to TPM2 with PCR SHA256:7 policy.
@@ -52,6 +53,7 @@ fn main() {
                 }
             },
             "lock_tpm" => cmd_lock_tpm(),
+            "tpm_clear" => cmd_tpm_clear(&args[2..]),
             "primary" => cmd_primary(),
             "seal" => {
                 let (mode, handle, secret_file) = match parse_seal_args(&args[2..]) {
@@ -157,6 +159,26 @@ fn main() {
 }
 
 // ─── Subcommands ────────────────────────────────────────────────────────────
+
+/// Clear the TPM using platform authorization, or lockout authorization.
+fn cmd_tpm_clear(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut auth_handle = 0x4000_000C; // TPM_RH_PLATFORM
+    for arg in args {
+        match arg.as_str() {
+            "--lockout" => auth_handle = 0x4000_000A, // TPM_RH_LOCKOUT
+            _ => {
+                eprintln!("Unknown argument: {}", arg);
+                eprintln!("Usage: initos tpm_clear [--lockout]");
+                process::exit(1);
+            }
+        }
+    }
+    eprintln!("initos: warning: clearing the TPM destroys owner/endorsement auths, NV indices and sealed objects");
+    let mut dev = initos::tpm2::open()?;
+    initos::tpm2::clear_tpm(&mut dev, auth_handle)?;
+    eprintln!("initos: TPM cleared");
+    Ok(())
+}
 
 /// Extend PCR 7 with random data to prevent other applications from unsealing
 /// the key in the same boot session.

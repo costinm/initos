@@ -1231,13 +1231,7 @@ fn mount_slot_composefs_firmware(
         None => Path::new(state_mount).join("img"),
     };
     let image = slot_dir.join("firmware-light.composefs");
-    let shared_objects = Path::new(state_mount).join("img/composefs/objects");
-    let legacy_objects = slot_dir.join("firmware-objects/objects");
-    let objects = if shared_objects.is_dir() {
-        shared_objects
-    } else {
-        legacy_objects
-    };
+    let objects = Path::new(state_mount).join("img/composefs/objects");
     if !image.is_file() || !objects.is_dir() {
         return Err(format!("slot {:?} light image or object directory is missing", slot).into());
     }

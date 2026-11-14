@@ -22,6 +22,7 @@ const TPM2_CC_POLICY_GET_DIGEST: u32 = 0x0000_0189;
 const TPM2_CC_FLUSH_CONTEXT: u32 = 0x0000_0165;
 const TPM2_CC_PCR_EXTEND: u32 = 0x0000_0182;
 const TPM2_CC_DA_LOCK_RESET: u32 = 0x0000_0139;
+const TPM2_CC_CLEAR: u32 = 0x0000_0126;
 
 // ─── TPM2 constants ─────────────────────────────────────────────────────────
 
@@ -30,6 +31,7 @@ const TPM_ST_SESSIONS: u16 = 0x8002;
 const TPM_RH_NULL: u32 = 0x4000_0007;
 const TPM_RH_OWNER: u32 = 0x4000_0001;
 const TPM_RH_LOCKOUT: u32 = 0x4000_000A;
+const TPM_RH_PLATFORM: u32 = 0x4000_000C;
 const TPM_RS_PW: u32 = 0x4000_0009;
 const TPM_SE_POLICY: u8 = 0x01;
 const TPM_SE_TRIAL: u8 = 0x03;
@@ -318,6 +320,28 @@ pub fn try_evict_persistent(dev: &mut (impl Read + Write), persistent_handle: u3
         // DA failure counter, eventually triggering TPM_RC_LOCKOUT. Clear it.
         let _ = dictionary_attack_lock_reset(dev);
     }
+}
+
+/// Re-provision the TPM with TPM2_Clear: destroys all owner/endorsement
+/// hierarchy objects, NV indices and hierarchy auths. Platform-persistent
+/// objects are not affected. Uses an empty password auth.
+/// `auth_handle` must be TPM_RH_PLATFORM or TPM_RH_LOCKOUT.
+pub fn clear_tpm(
+    dev: &mut (impl Read + Write),
+    auth_handle: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if auth_handle != TPM_RH_PLATFORM && auth_handle != TPM_RH_LOCKOUT {
+        return Err("Clear requires platform or lockout authorization".into());
+    }
+    let cmd_size: u32 = 10 + 4 + 4 + PW_AUTH_SIZE;
+    let mut cmd = vec![0u8; cmd_size as usize];
+    let mut off = write_header(&mut cmd, TPM_ST_SESSIONS, cmd_size, TPM2_CC_CLEAR);
+    off = put_u32(&mut cmd, off, auth_handle);
+    off = put_u32(&mut cmd, off, PW_AUTH_SIZE);
+    write_pw_auth(&mut cmd, off);
+
+    let rsp = tpm_transact(dev, &cmd)?;
+    check_response(&rsp, "Clear")
 }
 
 /// Reset the Dictionary Attack lockout counter.

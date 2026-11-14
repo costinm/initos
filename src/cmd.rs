@@ -400,6 +400,7 @@ pub fn print_help() {
     eprintln!("                                 Seal a key to TPM2 with PCR SHA256:7 policy (secret via file/env/stdin)");
     eprintln!("  primary                       Create a TPM2 primary key and persist it");
     eprintln!("  lock_tpm                      Extend PCR 7 to prevent further unsealing");
+    eprintln!("  tpm_clear [--lockout]         Re-provision TPM (tpm2_clear): wipe owner/endorsement auths, NV and sealed keys");
     eprintln!("  fscrypt <PATH>                Add encryption key to filesystem keyring (unlock)");
     eprintln!("  fscrypt-setup <DIR>           Add key to keyring + set encryption policy");
     eprintln!("  encrypt [RECIPIENT...]        Encrypt stdin using age to x25519 recipients");
