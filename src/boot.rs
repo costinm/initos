@@ -175,6 +175,79 @@ fn stage_root_image(
     }
 }
 
+/// Best-effort: mount any signed composefs image from the OS store's refs
+/// (/z/composefs/images/refs/*.composefs) read-only at /mnt/<stem>. The OS
+/// store is provisioned and signed at staging time (initos-host-update /
+/// setup-nixos); boot never mutates it. Non-fatal: a missing, unverified or
+/// unmountable image only warns. Images already exposed by stage_root_image
+/// (same stem) are skipped.
+fn mount_os_store_images(state_mount: &str, root_mount: &str, verified_boot: bool) {
+    let refs = Path::new(state_mount).join("composefs/images/refs");
+    let Ok(entries) = fs::read_dir(&refs) else {
+        return; // no OS store on this host - nothing to mount
+    };
+    let objects = Path::new(state_mount).join("composefs/objects");
+    if !objects.is_dir() {
+        eprintln!(
+            "initos: OS store has no objects dir ({}) - skipping image mounts",
+            objects.display()
+        );
+        return;
+    }
+    let objects_str = match objects.to_str() {
+        Some(s) => s.to_string(),
+        None => return,
+    };
+    let _ = objects_str;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".composefs") {
+            continue; // signature sidecars live next to the images
+        }
+        let stem = name.trim_end_matches(".composefs").to_string();
+        let image = entry.path();
+        let image_str = match image.to_str() {
+            Some(s) => s.to_string(),
+            None => continue,
+        };
+        let target = format!("{}/mnt/{}", root_mount, stem);
+        if Path::new(&target).exists() {
+            continue; // already staged under this name
+        }
+        let meta = format!("{}/mnt/.os-meta/{}", root_mount, stem);
+        let res = (|| -> Result<(), Box<dyn std::error::Error>> {
+            if let Err(e) = verify_image_trusted(&image_str, "", verified_boot) {
+                return Err(format!("not verified: {}", e).into());
+            }
+            crate::mount::mount_loop(&image_str, &meta)?;
+            let options = format!(
+                "metacopy=on,redirect_dir=on,xino=auto,lowerdir={}::{}{}",
+                meta,
+                objects_str,
+                if verified_boot { ",verity=require" } else { "" }
+            );
+            crate::mount::mount_filesystem_with_options(
+                "composefs",
+                &target,
+                "overlay",
+                true,
+                &options,
+            )
+            .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })
+        })();
+        match res {
+            Ok(()) => eprintln!(
+                "initos: mounted OS store image {} at {} (best effort)",
+                name, target
+            ),
+            Err(e) => eprintln!(
+                "initos: OS store image {} not mounted ({}): {}",
+                name, target, e
+            ),
+        }
+    }
+}
+
 /// loop-mount, preserve host images under /mnt, and switch_root.
 pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
     // None  = EFI SecureBoot state could not be read (hard fail, no dev fallback)
@@ -341,6 +414,7 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
             verified_boot,
             boot_partition_id,
         );
+        mount_os_store_images(state_mount, root_mount, verified_boot);
         if let Err(e) = bind_encrypted_state_paths(state_mount, root_mount) {
             eprintln!("initos: state path binds incomplete (continuing): {}", e);
         }

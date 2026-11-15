@@ -26,19 +26,20 @@ NIX_PROFILE=${NIX_PROFILE:-${PWD}/target/nix/profile}
 # --- Key generation ---
 
 require_signing_keys() {
-    local missing=0
-    local key
-    for key in \
-        PK.crt PK.cer PK.esl PK.auth \
-        KEK.crt KEK.cer KEK.esl KEK.auth \
-        db.key db.crt db.cer db.esl db.auth \
-        root.pem; do
-        if [ ! -s "${SECRETS}/${key}" ]; then
-            echo "ERROR: missing signing key material: ${SECRETS}/${key}" >&2
-            missing=1
-        fi
-    done
-    [ "${missing}" -eq 0 ]
+    # Artifact signing needs ONLY db.key (db.crt beside it supplies the
+    # key id). PK/KEK/root.material matters solely when the UEFI key
+    # database itself is (re)generated - deliberately NOT checked here:
+    # a release signing host carries nothing else.
+    if [ ! -s "${SECRETS}/db.key" ]; then
+        echo "ERROR: missing signing key: ${SECRETS}/db.key" >&2
+        return 1
+    fi
+    if [ ! -s "${SECRETS}/db.crt" ]; then
+        echo "ERROR: ${SECRETS}/db.crt missing - required to compute the signature's key id" >&2
+        return 1
+    fi
+    echo "Signing key: ${SECRETS}/db.key"
+    return 0
 }
 
 # Generate the key pairs for signing the kernel and the disk image.
@@ -243,27 +244,52 @@ image() {
         fi
     fi
 
-    if [ -f "${SECRETS}/db.key" ]; then
-        local key_id
-        if ! key_id=$(db_key_id "${SECRETS}/db.crt"); then
-            echo "ERROR: Failed to compute db key ID from ${SECRETS}/db.crt" >&2
-            rm -f "${digest_bin}"
+    local rc=0
+    _sign_digest_with_db_keys "${digest_bin}" "${img_name}" || rc=1
+    rm -f "${digest_bin}"
+    return "${rc}"
+}
+
+# Sign an fs-verity digest with EVERY available db key: the primary
+# (${SECRETS}/db.key) plus any ${SECRETS}/<key-id>/{db.key,db.crt}
+# subdirectories (see target/signing for the layout). Produces
+# <img>.<key_id>.db.sig per key; the boot verifier (verify.rs) accepts a
+# signature matching ANY certificate enrolled in the UEFI db, so extra
+# signatures enable rotation without re-signing old payloads.
+_sign_digest_with_db_keys() {
+    local digest_bin="${1:?Usage: _sign_digest_with_db_keys <digest-file> <img-name>}"
+    local img_name="${2:?Usage: _sign_digest_with_db_keys <digest-file> <img-name>}"
+    local keydir key_id signed_keys="" rc=1
+
+    # Candidates: primary key directly in SECRETS, then hash-named
+    # subdirectories (dual-signing).
+    local -a keydirs=()
+    keydirs+=("${SECRETS}/")
+    local d
+    for d in "${SECRETS}"/*/; do
+        [ -s "${d}db.key" ] && keydirs+=("${d}")
+    done
+
+    for keydir in "${keydirs[@]}"; do
+        [ -s "${keydir}db.key" ] || continue
+        if ! key_id=$(db_key_id "${keydir}db.crt"); then
+            echo "ERROR: Failed to compute db key ID from ${keydir}db.crt" >&2
             return 1
         fi
-        if ! openssl dgst -sha256 -sign "${SECRETS}/db.key" \
+        # Same key reached via the primary dir? Skip the duplicate.
+        case " ${signed_keys} " in *" ${key_id} "*) continue ;; esac
+        if ! openssl dgst -sha256 -sign "${keydir}db.key" \
             -out "${img_name}.${key_id}.db.sig" \
             "${digest_bin}"; then
-            echo "ERROR: Failed to sign digest with db.key for ${img_name}" >&2
-            rm -f "${digest_bin}"
+            echo "ERROR: Failed to sign digest with ${keydir}db.key for ${img_name}" >&2
             return 1
         fi
         echo "  DB signature: ${img_name}.${key_id}.db.sig"
-    else
-        echo "ERROR: db.key not found in ${SECRETS}" >&2
-        rm -f "${digest_bin}"
-        return 1
-    fi
-    rm -f "${digest_bin}"
+        signed_keys+=" ${key_id}"
+        rc=0
+    done
+    [ "${rc}" -eq 0 ] || echo "ERROR: no db.key found in ${SECRETS} (or its key-id subdirectories)" >&2
+    return "${rc}"
 }
 
 _build_fat_image() {
@@ -579,7 +605,17 @@ artifacts() {
             chmod u+w "${output_dir}/img/firmware-light.composefs"
         fi
         cp "${kernel_dir}/firmware-light.composefs" "${output_dir}/img/"
-        cp "${kernel_dir}/firmware-light.basedir" "${output_dir}/img/"
+        # The light metadata is useless without its backing digest store.
+        # New kernel payloads ship composefs/ objects; merge them into the
+        # release so imports can seed /z/img/composefs/objects in one step.
+        if [ -d "${kernel_dir}/composefs-objects" ]; then
+            mkdir -p "${output_dir}/img/composefs/objects"
+            rsync -a --ignore-existing "${kernel_dir}/composefs-objects/" \
+                "${output_dir}/img/composefs/objects/"
+            echo "  staged firmware digest objects: $(find "${output_dir}/img/composefs/objects" -type f | wc -l) files"
+        else
+            echo "  WARN: kernel payload lacks composefs-objects - firmware reads will fail on fresh hosts (rebuild with linux flake >= objects shipping)" >&2
+        fi
     fi
 
     # Sign modules and composefs firmware metadata if they exist.
@@ -591,6 +627,28 @@ artifacts() {
     if [ -f "${output_dir}/img/firmware-light.composefs" ]; then
         image "${output_dir}/img" "firmware-light.composefs"
     fi
+
+    # Every payload tree staged under kernel_dir (the flake-controlled
+    # input dir; modules-*/build excluded) is packed as <name>.erofs and
+    # signed like everything else; initos mount_slot verifies + mounts them.
+    shopt -s nullglob
+    local payload_tree payload_name
+    for payload_tree in "${kernel_dir}"/*/; do
+        payload_name=$(basename "${payload_tree}")
+        # composefs-objects travels as loose digest-named files (per-digest
+        # rsync delta into /z/img/composefs/objects) - packing it as a
+        # monolithic erofs would defeat the point of the CAS.
+        case "${payload_name}" in modules-*|build|composefs-objects) continue ;; esac
+        rm -f "${output_dir}/img/${payload_name}.erofs" \
+              "${output_dir}/img/${payload_name}.erofs."*.db.sig \
+              "${output_dir}/img/${payload_name}.erofs.sig"
+        mkfs.erofs -zlz4 "${output_dir}/img/${payload_name}.erofs" "${payload_tree%/}"
+        [ -f "${kernel_dir}/${payload_name}-version" ] && \
+            cp "${kernel_dir}/${payload_name}-version" "${output_dir}/img/"
+        image "${output_dir}/img" "${payload_name}.erofs"
+        echo "  Staged signed ${payload_name}.erofs"
+    done
+    shopt -u nullglob
 
     # Assemble the kernel-independent signer inputs with the kernel bzImage.
     # This stage is temporary and is never retained in the signer package or
@@ -618,7 +676,8 @@ _host_runtime_nix() {
         return 1
     fi
     if [ ! -f /result-closure/registration ] || [ ! -f /result-path ]; then
-        echo "ERROR: host runtime closure metadata is missing; use the host-runtime or combined image" >&2
+        echo "ERROR: host runtime closure metadata is missing - the core initos-signer image no longer ships /result;" >&2
+        echo "       run init_nix/copy_nix from the locally built docker-nix-sync-image (nix build .#docker-nix-sync-image; docs/oci-nix-bootstrap.md)" >&2
         return 1
     fi
     printf '%s\n' "${nix_bin}"
@@ -770,8 +829,9 @@ _copy_uefi_public_keys() {
         if [ -f "${SECRETS}/${f}" ]; then
             cp "${SECRETS}/${f}" "${dst_dir}/"
         else
-             echo "ERROR: Missing required key ${SECRETS}/${f}" >&2
-             exit 1
+             # keys/ on the ESP is informational (no boot code reads it);
+             # key directories from older generations may lack some files.
+             echo "  warn: optional key file missing: ${SECRETS}/${f}"
         fi
     done
     for f in image_key_pub.pem image_key.pub.b64; do
@@ -955,8 +1015,8 @@ show_help() {
     echo "  image <dir> <file>                     Sign an fsverity digest for an image"
     echo "  artifacts <out_dir> [kernel_dir] [artifact_dir]"
     echo "                                         Sign a Nix artifact tree"
-    echo "  copy_nix [daemon-socket]               Copy /result to an existing Nix daemon"
-    echo "  init_nix [host-store-parent]           Initialize mounted host /nix from /result"
+    echo "  copy_nix [daemon-socket]               Copy /result to an existing Nix daemon (needs docker-nix-sync-image, built locally)"
+    echo "  init_nix [host-store-parent]           Initialize mounted host /nix from /result (needs docker-nix-sync-image, built locally)"
     echo "  build_boot_limine_unsigned <artifact_dir> <output_dir> [keys]"
     echo "  build_boot_limine_signed <artifact_dir> <output_dir> [keys]"
     echo "  build_boot_initos_signed <artifact_dir> <output_dir> [keys]"
