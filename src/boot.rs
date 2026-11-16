@@ -14,6 +14,62 @@ use std::time::{Duration, Instant};
 const DEV_TPM_PREFIX: &[u8] = b"devc:";
 const SECURE_TPM_PREFIX: &[u8] = b"secc:";
 
+// TODO: remove legacy img paths after all hosts have migrated.
+fn boot_objects(state_mount: &str) -> PathBuf {
+    let current = Path::new(state_mount).join("initos/boot-cfs/objects");
+    if current.is_dir() {
+        current
+    } else {
+        Path::new(state_mount).join("img/composefs/objects")
+    }
+}
+
+fn boot_image_candidates(state_mount: &str, name: &str, slot: Option<u32>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    // TODO: remove legacy img paths after all hosts have migrated.
+    for base in ["initos", "img"] {
+        let base = Path::new(state_mount).join(base);
+        if let Some(slot) = slot {
+            candidates.push(base.join(slot.to_string()).join(name));
+        }
+        candidates.push(base.join(name));
+    }
+    candidates
+}
+
+fn root_image_path(
+    state_mount: &str,
+    img: &str,
+    slot: Option<u32>,
+    verified_boot: bool,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let requested = Path::new(state_mount).join(img.trim_start_matches('/'));
+    let name = requested.file_name().ok_or("root image has no file name")?;
+    if let Some(slot) = slot {
+        // TODO: remove the legacy img lookup after all hosts migrate.
+        let mut bases = vec![Path::new(state_mount).join("initos").join(name)];
+        if img.starts_with("/img/") || img.starts_with("/initos/") {
+            bases.push(Path::new(state_mount).join("img").join(name));
+        } else {
+            bases.push(requested.clone());
+        }
+        for base in bases {
+            if let Some(path) = check_partitioned_image(&base, slot, verified_boot)? {
+                return Ok(path);
+            }
+        }
+    }
+    if img.starts_with("/img/") || img.starts_with("/initos/") {
+        if let Some(path) = boot_image_candidates(state_mount, &name.to_string_lossy(), None)
+            .into_iter()
+            .find(|p| p.is_file())
+        {
+            return Ok(path);
+        }
+    }
+    Ok(requested)
+}
+
 /// Unseal the key from TPM and return raw bytes.
 pub fn unseal_key(secure_boot: bool) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let (handle, prefix, mode) = if secure_boot {
@@ -76,7 +132,7 @@ fn stage_root_image(
     slot: Option<u32>,
 ) {
     let img = match env::var("INITOS_IMG") {
-        Ok(v) if v != "/img/initos.erofs" => v,
+        Ok(v) if v != "/img/initos.erofs" && v != "/initos/initos.erofs" => v,
         _ => return,
     };
     let file_name = Path::new(img.trim_start_matches('/'))
@@ -86,18 +142,10 @@ fn stage_root_image(
     if file_name.is_empty() {
         return;
     }
-    // Slot payload first (the image delivered with this boot env), then
-    // the flat /z/img location used by imports and manual placement.
-    let candidates = [
-        slot.map(|s| {
-            Path::new(state_mount)
-                .join("img")
-                .join(s.to_string())
-                .join(&file_name)
-        }),
-        Some(Path::new(state_mount).join("img").join(&file_name)),
-    ];
-    let image = match candidates.into_iter().flatten().find(|p| p.is_file()) {
+    let image = match boot_image_candidates(state_mount, &file_name, slot)
+        .into_iter()
+        .find(|p| p.is_file())
+    {
         Some(p) => p,
         None => {
             eprintln!(
@@ -132,7 +180,7 @@ fn stage_root_image(
     };
 
     let result = if file_name.ends_with(".composefs") {
-        let objects = Path::new(state_mount).join("img/composefs/objects");
+        let objects = boot_objects(state_mount);
         let objects_str = match objects.to_str() {
             Some(s) if objects.is_dir() => s,
             _ => {
@@ -177,7 +225,7 @@ fn stage_root_image(
 
 /// Best-effort: mount any signed composefs image from the OS store's refs
 /// (/z/composefs/images/refs/*.composefs) read-only at /mnt/<stem>. The OS
-/// store is provisioned and signed at staging time (initos-host-update /
+/// store is provisioned and signed at staging time (initos-remote-recovery /
 /// setup-nixos); boot never mutates it. Non-fatal: a missing, unverified or
 /// unmountable image only warns. Images already exposed by stage_root_image
 /// (same stem) are skipped.
@@ -272,7 +320,7 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
         // exports unrecognized `NAME=value` boot args into init's
         // environment, and the loader's cmdline source is the
         // signature-checked config file.
-        let img = env::var("INITOS_IMG").unwrap_or_else(|_| "/img/initos.erofs".to_string());
+        let img = env::var("INITOS_IMG").unwrap_or_else(|_| "/initos/initos.erofs".to_string());
         let data = env::var("INITOS_DATA").unwrap_or_else(|_| "STATE".to_string());
 
         let kernel = kernel_release().unwrap_or_else(|e| format!("unknown ({})", e));
@@ -364,7 +412,7 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
             && env::var("INITOS_TEST_MODE").as_deref() == Ok("1")
             && env::var("INITOS_TEST_PROVISION_VERITY").as_deref() == Ok("1")
         {
-            let objects = Path::new(state_mount).join("img/composefs/objects");
+            let objects = boot_objects(state_mount);
             enable_store_verity(&objects)?;
             eprintln!("initos: QEMU test fixture CAS provisioned before mount");
         }
@@ -579,7 +627,7 @@ fn mount_rootfs(
     // ROOTA remains the default root for distro hosts: a new boot env can
     // ship INITOS_IMG pointing at a composefs OS image without risking the
     // machine - the image is staged read-only under /mnt (see
-    // stage_root_image) and the machine-local init script (/z/c/initos/init)
+    // stage_root_image) and the machine-local init script (/z/c/home/system/etc/init)
     // decides whether to chroot or switch into it. Only hosts without a
     // ROOTA (stateless/QEMU boots) get INITOS_IMG as the actual root.
     let mut encrypted_root = None;
@@ -623,25 +671,7 @@ fn mount_rootfs(
         return Ok(None);
     }
 
-    let default_img_path = Path::new(state_mount).join(img.trim_start_matches('/'));
-    let img_path = if let Some(part_id) = boot_partition_id {
-        let slot_link_base = Path::new(state_mount).join("initos").join(
-            default_img_path
-                .file_name()
-                .ok_or("root image has no file name")?,
-        );
-        if let Some(part_path) = check_partitioned_image(&slot_link_base, part_id, verified_boot)? {
-            part_path
-        } else if let Some(part_path) =
-            check_partitioned_image(&default_img_path, part_id, verified_boot)?
-        {
-            part_path
-        } else {
-            default_img_path
-        }
-    } else {
-        default_img_path
-    };
+    let img_path = root_image_path(state_mount, img, boot_partition_id, verified_boot)?;
 
     let img_path_str = img_path
         .to_str()
@@ -649,7 +679,7 @@ fn mount_rootfs(
 
     // Composefs-backed root (e.g. a Debian/NixOS tree packed by
     // mkcomposefs/cfsctl): the metadata image + the shared digest store
-    // under /z/img/composefs/objects form a read-only composefs view; a
+    // under /z/initos/boot-cfs/objects form a read-only composefs view; a
     // writable via overlay upper - persistent under
     // /z/c/roots/<image-stem>/rw when state is unlocked, volatile tmpfs
     // otherwise (see mount_composefs_root below).
@@ -737,7 +767,7 @@ fn mount_composefs_root(
     state_mount: &str,
     verified_boot: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let objects = Path::new(state_mount).join("img/composefs/objects");
+    let objects = boot_objects(state_mount);
     if !objects.is_dir() {
         return Err(format!(
             "composefs root: digest store missing at {}",
@@ -950,21 +980,24 @@ fn select_init(
         });
     }
 
-    let encrypted_init = Path::new(state_mount).join("c/initos/init");
-    if encrypted_init.is_file() {
-        if is_executable(&encrypted_init) {
-            return Ok(SelectedInit {
-                path: "/z/c/initos/init".to_string(),
-                args: Vec::new(),
-            });
+    // TODO: remove c/initos/init after all hosts have migrated.
+    for relative in ["c/home/system/etc/init", "c/initos/init"] {
+        let encrypted_init = Path::new(state_mount).join(relative);
+        if encrypted_init.is_file() {
+            if is_executable(&encrypted_init) {
+                return Ok(SelectedInit {
+                    path: format!("/z/{}", relative),
+                    args: Vec::new(),
+                });
+            }
+            // Hand-copied overrides land without the exec bit surprisingly
+            // often; executing them later would wedge every slot at once
+            // because the file is shared STATE-side. Skip and say why.
+            eprintln!(
+                "initos: WARNING {} is not executable (chmod 755 it) - ignoring override",
+                encrypted_init.display()
+            );
         }
-        // Hand-copied overrides land without the exec bit surprisingly
-        // often; executing them later would wedge every slot at once
-        // because the file is shared STATE-side. Skip and say why.
-        eprintln!(
-            "initos: WARNING {} is not executable (chmod 755 it) - ignoring override",
-            encrypted_init.display()
-        );
     }
 
     for candidate in ["/nix/var/nix/profiles/system/bin/init", "/sbin/init"] {
@@ -1006,7 +1039,7 @@ fn select_init(
         }
     }
 
-    Err("no init found: checked /z/c/initos/init, /opt/initos/bin/initos-init, /sbin/init, /lib/systemd/systemd, /mnt/initos/opt/initos/bin/initos-init".into())
+    Err("no init found: checked /z/c/home/system/etc/init, /z/c/initos/init (legacy), /opt/initos/bin/initos-init, /sbin/init, /lib/systemd/systemd, /mnt/initos/opt/initos/bin/initos-init".into())
 }
 
 fn unlock_state_c(
@@ -1252,18 +1285,13 @@ fn mount_host_images(
         if verified_boot {
             return Err(composefs_error);
         }
-        let development_tree = match slot {
-            Some(s) => Path::new(state_mount)
-                .join("img")
-                .join(s.to_string())
-                .join("firmware-objects/current"),
-            None => Path::new(state_mount)
-                .join("img")
-                .join("firmware-objects/current"),
-        };
-        if !development_tree.is_dir() {
+        let Some(development_tree) =
+            boot_image_candidates(state_mount, "firmware-objects/current", slot)
+                .into_iter()
+                .find(|p| p.is_dir())
+        else {
             return Err(composefs_error);
-        }
+        };
         let target = Path::new(root_mount).join("mnt/firmware");
         let source_str = development_tree
             .to_str()
@@ -1300,12 +1328,11 @@ fn mount_slot_composefs_firmware(
     slot: Option<u32>,
     verified_boot: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let slot_dir = match slot {
-        Some(s) => Path::new(state_mount).join("img").join(s.to_string()),
-        None => Path::new(state_mount).join("img"),
-    };
-    let image = slot_dir.join("firmware-light.composefs");
-    let objects = Path::new(state_mount).join("img/composefs/objects");
+    let image = boot_image_candidates(state_mount, "firmware-light.composefs", slot)
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| format!("slot {:?} light image is missing", slot))?;
+    let objects = boot_objects(state_mount);
     if !image.is_file() || !objects.is_dir() {
         return Err(format!("slot {:?} light image or object directory is missing", slot).into());
     }
@@ -1657,6 +1684,7 @@ fn find_host_image(
     verified_boot: bool,
 ) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
     if let Some(part_id) = boot_partition_id {
+        // TODO: remove legacy img paths after all hosts have migrated.
         let candidates = [
             Path::new(state_mount).join("initos").join(image_name),
             Path::new(state_mount).join("img").join(image_name),
@@ -1671,6 +1699,7 @@ fn find_host_image(
     }
 
     Ok([
+        Path::new(state_mount).join("initos").join(image_name),
         Path::new(state_mount).join("img").join(image_name),
         Path::new("/img").join(image_name),
         Path::new("/data/img").join(image_name),
@@ -1743,6 +1772,127 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn migration_boot_store_prefers_new_and_falls_back() {
+        let dir = tempdir().unwrap();
+        let state = dir.path().to_str().unwrap();
+        let legacy = dir.path().join("img/composefs/objects");
+        let current = dir.path().join("initos/boot-cfs/objects");
+        fs::create_dir_all(&legacy).unwrap();
+        assert_eq!(boot_objects(state), legacy);
+        fs::create_dir_all(&current).unwrap();
+        assert_eq!(boot_objects(state), current);
+        // The OS store is intentionally not a boot-store fallback.
+        fs::remove_dir(&current).unwrap();
+        fs::remove_dir(&legacy).unwrap();
+        fs::create_dir_all(dir.path().join("composefs/objects")).unwrap();
+        assert_eq!(boot_objects(state), legacy);
+    }
+
+    #[test]
+    fn migration_images_prefer_new_slot_and_fall_back_to_legacy() {
+        let dir = tempdir().unwrap();
+        let state = dir.path().to_str().unwrap();
+        let name = "initos.erofs";
+        let legacy = dir.path().join("img/101");
+        let current = dir.path().join("initos/101");
+        for slot in [&legacy, &current] {
+            fs::create_dir_all(slot).unwrap();
+            fs::write(slot.join(name), b"image").unwrap();
+            fs::write(slot.join("initos.erofs.sig"), b"signature").unwrap();
+        }
+        for requested in ["/img/initos.erofs", "/initos/initos.erofs"] {
+            assert_eq!(
+                root_image_path(state, requested, Some(101), true).unwrap(),
+                current.join(name)
+            );
+        }
+        assert_eq!(
+            find_host_image(state, name, Some(101), true).unwrap(),
+            Some(current.join(name))
+        );
+        let candidates = boot_image_candidates(state, name, Some(101));
+        assert_eq!(
+            candidates.into_iter().find(|p| p.is_file()),
+            Some(current.join(name))
+        );
+
+        fs::remove_file(current.join("initos.erofs.sig")).unwrap();
+        // A broken new slot must not silently downgrade to a legacy slot.
+        assert!(root_image_path(state, "/img/initos.erofs", Some(101), true).is_err());
+        fs::remove_file(current.join(name)).unwrap();
+        assert_eq!(
+            root_image_path(state, "/initos/initos.erofs", Some(101), true).unwrap(),
+            legacy.join(name)
+        );
+        assert_eq!(
+            find_host_image(state, name, Some(101), true).unwrap(),
+            Some(legacy.join(name))
+        );
+        fs::write(dir.path().join("initos").join(name), b"flat").unwrap();
+        assert_eq!(
+            root_image_path(state, "/img/initos.erofs", None, false).unwrap(),
+            dir.path().join("initos").join(name)
+        );
+        assert_eq!(
+            find_host_image(state, name, None, false).unwrap(),
+            Some(dir.path().join("initos").join(name))
+        );
+        fs::remove_file(dir.path().join("initos").join(name)).unwrap();
+        fs::write(dir.path().join("img").join(name), b"legacy flat").unwrap();
+        assert_eq!(
+            root_image_path(state, "/initos/initos.erofs", None, false).unwrap(),
+            dir.path().join("img").join(name)
+        );
+        assert_eq!(
+            find_host_image(state, name, None, false).unwrap(),
+            Some(dir.path().join("img").join(name))
+        );
+    }
+
+    #[test]
+    fn migration_does_not_rewrite_custom_root_image_paths() {
+        let dir = tempdir().unwrap();
+        let state = dir.path().to_str().unwrap();
+        let custom = dir.path().join("custom/root.erofs");
+        fs::create_dir_all(custom.parent().unwrap()).unwrap();
+        fs::write(&custom, b"custom").unwrap();
+        assert_eq!(
+            root_image_path(state, "/custom/root.erofs", None, false).unwrap(),
+            custom
+        );
+        let slot = dir.path().join("custom/102");
+        fs::create_dir_all(&slot).unwrap();
+        fs::write(slot.join("root.erofs"), b"custom slot").unwrap();
+        fs::write(slot.join("root.erofs.sig"), b"signature").unwrap();
+        assert_eq!(
+            root_image_path(state, "/custom/root.erofs", Some(102), true).unwrap(),
+            slot.join("root.erofs")
+        );
+    }
+
+    #[test]
+    fn migration_init_override_prefers_new_and_falls_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let state = dir.path().to_str().unwrap();
+        let current = dir.path().join("c/home/system/etc/init");
+        let legacy = dir.path().join("c/initos/init");
+        for path in [&current, &legacy] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"#!/bin/sh\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(
+            select_init(state, state).unwrap().path,
+            "/z/c/home/system/etc/init"
+        );
+        fs::set_permissions(&current, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(select_init(state, state).unwrap().path, "/z/c/initos/init");
+        fs::remove_file(&current).unwrap();
+        assert_eq!(select_init(state, state).unwrap().path, "/z/c/initos/init");
+    }
 
     #[test]
     fn test_partitioned_image_path() {

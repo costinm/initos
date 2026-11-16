@@ -24,7 +24,7 @@
 //!                          Secret read from --secret-file PATH, INITOS_SECRET env, or stdin.
 //!
 //! Environment for initrd boot:
-//!   INITOS_IMG       image path (default: /img/initos.erofs, boot mode)
+//!   INITOS_IMG       image path (default: /initos/initos.erofs, boot mode)
 //!   INITOS_DATA      partition label (default: STATE, boot mode)
 //!   INITOS_BOOT_DISK       boot disk device (set during boot, e.g. /dev/nvme0n1)
 //!   INITOS_BOOT_PARTITION  boot partition device (set during boot, e.g. /dev/nvme0n1p101)

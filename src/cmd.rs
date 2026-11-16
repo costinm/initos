@@ -416,7 +416,7 @@ pub fn print_help() {
     eprintln!();
     eprintln!("Environment:");
     eprintln!("  INITOS_PUB_KEY   base64 ed25519 public key (set = use Ed25519 verification)");
-    eprintln!("  INITOS_IMG       image path (default: /img/initos.erofs, boot mode)");
+    eprintln!("  INITOS_IMG       image path (default: /initos/initos.erofs, boot mode)");
     eprintln!("  INITOS_DATA      partition label (default: STATE, boot mode)");
     eprintln!("  INITOS_INIT      init path (default: /opt/initos/bin/initos-init)");
     eprintln!("  INITOS_BOOT_DISK       boot disk device (set during boot, e.g. /dev/nvme0n1)");
