@@ -9,6 +9,12 @@ CONFIG_TCG_TIS_I2C_INFINEON=y
 
 CONFIG_SPI_PXA2XX=y
 
+# Intel LPSS PCI<->SPI bridge: required early on Chrome/Cr50 hosts (host17
+# 00:1e.2); =y here wins over the later-load =m in host-lenovo.fragment.
+# Without it the SPI controller only appears after userspace module load.
+CONFIG_MFD_INTEL_LPSS=y
+CONFIG_MFD_INTEL_LPSS_PCI=y
+
 # 3. Interface: Choose based on your Laptop CPU
 CONFIG_TCG_CRB=y
 CONFIG_TCG_TIS_SPI=y

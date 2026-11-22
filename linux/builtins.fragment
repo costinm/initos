@@ -58,6 +58,8 @@ CONFIG_UNIX98_PTS=y
 
 # Intel specific
 CONFIG_I2C_I801=y
-CONFIG_INTEL_LPSS_PCI=y
+# CONFIG_INTEL_LPSS_PCI (stale pre-7.x symbol, was inert) replaced by
+# CONFIG_MFD_INTEL_LPSS[_PCI]=y in tpm2.fragment (merged after host-lenovo,
+# where the =m for the LPSS bridge lives).
 CONFIG_MEI_ME=y
 CONFIG_X86_INTEL_PSTATE=y

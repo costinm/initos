@@ -115,7 +115,9 @@
       '') firmwarePackages;
 
       mkFirmwareTree = { nvidiaFirmware ? null }:
-        pkgs.runCommand "initos-firmware-tree" { } ''
+        pkgs.runCommand "initos-firmware-tree" {
+          nativeBuildInputs = [ pkgs.python3 pkgs.zstd ];
+        } ''
           firmwareRoot="$out/lib/firmware"
           mkdir -p "$firmwareRoot"
           ${firmwareCopyCommands}
@@ -134,6 +136,11 @@
           # AFTER the chmod: the cp -a copies above restore source modes,
           # leaving $firmwareRoot read-only until u+w is reapplied.
           cp ${pkgs.wireless-regdb}/lib/firmware/regulatory.db* "$firmwareRoot/"
+          # Compress before metadata and fs-verity digest generation, so the
+          # installed CAS (not only its OCI transport) stores compressed bytes.
+          # nixpkgs.compressFirmwareZstd compresses ancillary/direct-open files
+          # too; use the conservative policy shared with our fixture tests.
+          python3 ${./compress-firmware.py} "$firmwareRoot"
         '';
 
       mkFirmwareImages = firmwareTree:
