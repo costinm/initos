@@ -2,11 +2,19 @@
 name = "initos"
 version = "0.1.0"
 edition = "2021"
-description = "Unified initrd binary: verified boot, TPM2 unseal, fscrypt"
+description = "Verified boot, console authentication and administration tools"
 
 [[bin]]
 name = "initos"
 path = "src/main.rs"
+
+[[bin]]
+name = "initos-initrd"
+path = "src/bin/initrd.rs"
+
+[[bin]]
+name = "initos-login"
+path = "src/bin/login.rs"
 
 [[bin]]
 name = "efi"
