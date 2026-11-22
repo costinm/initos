@@ -133,6 +133,31 @@
           ls -lh "$kernel_dir"
         '';
 
+        # Independent host-side payload for headless KVM guests. Copy only
+        # the bootable kernel and matching modules, not vmlinux or vm-tools.
+        staticVmm = pkgs.pkgsStatic.cloud-hypervisor.overrideAttrs {
+          separateDebugInfo = false;
+          doCheck = false; # Guest launch tests run outside the Nix sandbox.
+        };
+        vm-image = pkgs.runCommand "initos-vm-image" {
+          nativeBuildInputs = [ pkgs.binutils pkgs.erofs-utils ];
+          allowedReferences = [];
+        } ''
+          kernelDir=${kernel-cloud}/opt/ssh-mesh-kernel
+          install -Dm755 ${staticVmm}/bin/cloud-hypervisor root/bin/cloud-hypervisor
+          strip --strip-all root/bin/cloud-hypervisor
+          headers=$(readelf -lW -dW root/bin/cloud-hypervisor)
+          if grep -Eq 'INTERP|[(]NEEDED[)]' <<< "$headers"; then
+            echo "ERROR: cloud-hypervisor must be statically linked" >&2
+            exit 1
+          fi
+          root/bin/cloud-hypervisor --version
+          install -Dm644 "$kernelDir/bzImage" root/opt/ssh-mesh-kernel/bzImage
+          install -Dm644 "$kernelDir/modules-cloud.erofs" root/opt/ssh-mesh-kernel/modules-cloud.erofs
+          mkdir -p "$out"
+          mkfs.erofs --all-root -T0 -zlz4 "$out/vm.erofs" root
+        '';
+
         # VM hypervisor toolchain: qemu, cloud-hypervisor, crosvm, virtiofsd, crun
         vm-tools = pkgs.runCommand "initos-vm-tools" { } ''
           mkdir -p "$out/bin"
@@ -177,7 +202,7 @@
       in
       {
         packages = {
-          inherit kernel-cloud vm-tools vm-scripts docker-image;
+          inherit kernel-cloud vm-image vm-tools vm-scripts docker-image;
           default = kernel-cloud;
         };
       }

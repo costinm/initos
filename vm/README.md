@@ -17,9 +17,36 @@ Build with `nix build ./vm#<output>`:
 | Output | Contents |
 |--------|----------|
 | `kernel-cloud` *(default)* | Kernel image (`bzImage`/`vmlinux`), merged config, `modules-cloud.erofs`, static BusyBox — all under `/opt/ssh-mesh-kernel/` |
+| `vm-image` | `vm.erofs`: static Cloud Hypervisor, bootable VM kernel and matching modules |
 | `vm-tools` | Symlinks to hypervisors: `cloud-hypervisor`, `ch-remote`, `virtiofsd`, `qemu-system-x86_64`, `crosvm`, `crun` |
 | `vm-scripts` | `initos-init-vm` (VM PID-1 init, installed under `/opt/initos/bin/`), `vrun` multi-hypervisor launcher, `run_bwrap.sh` |
-| `docker-image` | OCI image containing all of the above plus `iproute2` and `erofs-utils`; published to `ghcr.io/costinm/initos-vm:latest` on main |
+| `docker-image` | OCI image containing `kernel-cloud`, `vm-tools`, `vm-scripts`, `iproute2` and `erofs-utils`; published to `ghcr.io/costinm/initos-vm:latest` on main |
+
+## Standalone VM image
+
+`vm.erofs` is a host-side payload, not a guest root disk. It can be built
+and replaced independently of `initos.erofs`. It is not part of the boot slot
+or mounted automatically. Build it from the repository root:
+
+```sh
+nix build path:.#vm-image -o target/nix/vm-image
+sudo mkdir -p /mnt/initos-vm
+sudo mount -o loop,ro target/nix/vm-image/vm.erofs /mnt/initos-vm
+```
+
+With access to `/dev/kvm`, boot a separate raw EROFS guest disk:
+
+```sh
+/mnt/initos-vm/bin/cloud-hypervisor \
+  --kernel /mnt/initos-vm/opt/ssh-mesh-kernel/bzImage \
+  --disk path=./guest.erofs,image_type=raw,readonly=on \
+  --cmdline 'console=ttyS0 root=/dev/vda rootfstype=erofs ro' \
+  --serial tty --console off
+```
+
+The kernel has built-in virtio-blk and EROFS support, so this launch does not
+need `virtiofsd` or an initrd. The matching `modules-cloud.erofs` is available
+under `/opt/ssh-mesh-kernel` inside the payload if the guest needs modules.
 
 ## Directory layout
 
@@ -64,12 +91,17 @@ localhost connections.
 
 VMs that need to test `ssh-mesh` network integration use:
 - **vsock** (`AF_VSOCK`): the VM guest connects to the host-side `ssh-mesh` over vsock.
-- **nftables / Istio-style capture**: outbound TCP is redirected in the VM by nftables,
-  matching Istio's iptables capture approach; `mesh-init` manages the rules.
-- **mesh-init**: owns the network namespace setup and service lifecycle inside the VM.
+- **mesh-init**: starts `ssh-mesh` and can activate a guest listener over vsock.
+  Set `initos_mesh=1` to seed that listener on port 15022 with the sidecar
+  defaults. This does not provide guest IP egress.
 
-The `tun`/`passt` approach (pasta/passt userspace networking) was evaluated and
-dropped — tests showed it to be slower and more complex.
+Transparent egress is a follow-up: wire guest iptables/nftables `REDIRECT`
+to the mesh listener, exclude the proxy's own connections, and validate
+original-destination forwarding over vsock without a tap, bridge, or veth.
+The guest kernel includes the redirect and owner-match support; it does not
+install rules at boot. `mesh-init` already has per-service
+`[Network].egress_redirect_port` and `egress_redirect_uid` settings for
+its `mesh-tun` backend; they are not wired to the VM's vsock transport.
 
 ## Hypervisors
 
@@ -81,15 +113,45 @@ The `vm-tools` package and `docker-image` output bundle all three hypervisors. T
 kernel `kernel-cloud` package is intentionally kept separate so it can be copied to
 another machine without pulling hypervisor closures along.
 
-## Script Origins and Test Location
+## Boot tests and composefs exports
 
-`bin/initos-init-vm`, `bin/vrun`, and `bin/run_bwrap.sh` were originally developed in
-`github.com/costinm/ssh-mesh`. They have been moved here to keep VM-specific tooling
-co-located with the kernel it targets and to reduce the scope of `ssh-mesh` to SSH /
-mesh-init and associated mesh binaries.
+See [VM startup and mesh phases](../docs/vm-startup.md) for the foreground
+mounted-tree launcher, per-VM writable state, and the socket activation plan.
 
-VM test scripts (`test_vm_qemu_echo.sh`, `test_vm_vrun_cloud_hypervisor_echo.sh`,
-`test_vm_vrun_crosvm_echo.sh`, `test_vm_microvm_echo.sh`, `test_vm_echo_latency.sh`,
-`test_vm_mesh_init_root_hardening.sh`) and the `microvm-echo/` Nix flake have also
-been moved from `ssh-mesh/tests/` to `initos/tests/`. The `ssh-mesh` repo no longer
-contains VM execution tests or build targets for EROFS rootfs images.
+The VM workflow builds the checked-in lock on push/PR and refreshes the VM
+flake inputs before its weekly build. To refresh the local pin, run
+`nix flake update --flake ./vm`.
+
+```sh
+nix build ./vm#kernel-cloud -o target/nix/vm-kernel
+nix build ./vm#vm-tools -o target/nix/vm-tools
+SIDECAR=/path/to/initos.erofs CFS_DIR=/path/to/cas CFS_REF=my.composefs \
+  vm/tests/vmrun_composefs.sh cloud-hypervisor
+```
+
+This smoke test replaces the old echo launchers. It boots the sidecar over
+virtio-blk, composes the metadata disk with shared CAS objects, and asserts that
+the guest reads a file. This mode does **not** enforce verity. The test also
+supports `crosvm` (virtiofs) and `qemu9p` (9p); `fsck.erofs` and `mkfs.erofs`
+must be on `PATH` or in `EROFS_BIN`. Set `CFS_META_FILE=1` to exercise the
+guest loop driver with metadata taken from the same share as the objects.
+The old mesh-init hardening runner was also retired: it exercised a removed
+supervisor CLI. This composefs smoke test does not replace those policy checks.
+
+For host verification, mount the trusted metadata with `mount.composefs`
+using `verity,digest=<trusted-image-digest>,basedir=<sealed-objects>`, then
+export the **resulting mount**, not its lower directory:
+
+```sh
+SIDECAR=/path/to/initos.erofs CFS_MOUNT=/mnt/verified-tree CFS_PROBE=path/to/file \
+  vm/tests/vmrun_composefs.sh cloud-hypervisor
+```
+
+The guest sees the tree read-only at `/run/cfs/root`. Its kernel does not verify
+the data: the host enforces verity on the composefs lower. A host-side overlay
+can add or replace files, but those upper-layer bytes are **not** covered by
+the lower's verity guarantees. Prefer a read-only verified view when the guest
+must see only verified files. Run `bash vm/tests/test_host_verity_share.sh`
+as root in a private mount namespace for the disposable ext4/verity test,
+which checks the lower and a host-local upper. It additionally needs the C
+composefs tools, `fsverity`, and e2fsprogs.

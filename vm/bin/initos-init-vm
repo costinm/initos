@@ -106,6 +106,103 @@ mount_disks() {
 
 }
 
+# Mount a host-composed tree as-is, or compose it inside the VM:
+# (mount_composefs_root): metadata-only EROFS lower + data-only objects lower
+# + overlay with metacopy. Inputs (kernel cmdline -> env):
+#   initos_cfs_meta   metadata image: block device (/dev/vdb) or a file path
+#                     (file needs CONFIG_BLK_DEV_LOOP or file-backed erofs)
+#   initos_cfs_tag    virtio-fs / 9p tag exporting the host composefs store
+#                     (contains objects/); mounted on /run/cfs/store (the
+#                     sidecar root is read-only - everything lives in /run)
+#   initos_cfs_proto  virtiofs (default) | 9p
+#   initos_cfs_dir    objects dir if already mounted (skips tag mount)
+#   initos_cfs_mounted=1  share contains a mounted tree, not raw CAS files;
+#                         the host is responsible for verifying the backing data
+# Guest-side composition does not enforce verity over shared CAS files.
+# Result: /run/cfs/root (host export, or guest overlay with a tmpfs upper).
+mount_composefs() {
+  [ -n "${initos_cfs_meta:-}" ] || [ "${initos_cfs_mounted:-0}" = 1 ] || return 0
+  local objects="${initos_cfs_dir:-/run/cfs/store/objects}"
+  local share=/run/cfs/store export_mode=ro
+  if [ "${initos_cfs_mounted:-0}" = 1 ]; then
+    share=/run/cfs/root
+    [ "${initos_cfs_writable:-0}" != 1 ] || export_mode=rw
+  fi
+  mkdir -p "${share}" /run/cfs/root || return 1
+  if [ "${initos_cfs_mounted:-0}" = 1 ] || [ -z "${initos_cfs_dir:-}" ]; then
+    case "${initos_cfs_proto:-virtiofs}" in
+      9p) mount -t 9p -o "trans=virtio,version=9p2000.L,${export_mode}" "${initos_cfs_tag:-cfs}" "${share}" ;;
+      virtiofs) mount -t virtiofs -o "${export_mode}" "${initos_cfs_tag:-cfs}" "${share}" ;;
+      *) echo "INITOS-VM: unknown share protocol: ${initos_cfs_proto}"; return 1 ;;
+    esac || { echo "INITOS-VM: composefs store mount failed"; return 1; }
+  fi
+  if [ "${initos_cfs_mounted:-0}" = 1 ]; then
+    echo "INITOS-VM: mounted host tree on ${share}"
+    return 0
+  fi
+  mkdir -p /run/cfs/meta /run/cfs/rw || return 1
+  local meta_opts=ro
+  [ -b "${initos_cfs_meta}" ] || meta_opts=loop,ro
+  mount -t erofs -o "${meta_opts}" "${initos_cfs_meta}" /run/cfs/meta ||
+    { echo "INITOS-VM: composefs metadata mount failed"; return 1; }
+  mount -t tmpfs tmpfs /run/cfs/rw || return 1
+  mkdir -p /run/cfs/rw/upper /run/cfs/rw/work || return 1
+  local verity=off
+  [ "${initos_cfs_test_require_verity:-0}" != 1 ] || verity=require
+  if mount -t overlay initos-composefs-vm -o \
+    "metacopy=on,redirect_dir=on,xino=auto,lowerdir=/run/cfs/meta::${objects},upperdir=/run/cfs/rw/upper,workdir=/run/cfs/rw/work,verity=${verity}" \
+    /run/cfs/root; then
+    echo "INITOS-VM: composefs mounted on /run/cfs/root (objects ${objects})"
+  else
+    echo "INITOS-VM: composefs overlay mount failed"
+    return 1
+  fi
+}
+
+mount_vm_state() {
+  [ "${initos_vm_state:-0}" = 1 ] || return 0
+  case "${initos_cfs_proto:-virtiofs}" in
+    virtiofs) mount -t virtiofs -o rw,nodev,nosuid state /x ;;
+    9p) mount -t 9p -o trans=virtio,version=9p2000.L,rw,nodev,nosuid state /x ;;
+    *) return 1 ;;
+  esac
+}
+
+# initos_selftest=1: prove the composefs root is usable, report uptime at
+# each stage, then power off (used by vm/tests/vmrun_composefs.sh).
+initos_selftest() {
+  [ "${initos_selftest:-0}" = 1 ] || return 0
+  echo "INITOS-VM-TEST: uptime $(cut -d' ' -f1 /proc/uptime)s at selftest"
+  if [ -n "${initos_cfs_measure:-}" ]; then
+    if output=$(/opt/initos/bin/fsverity measure "/run/cfs/store/objects/${initos_cfs_measure}" 2>&1); then
+      echo "INITOS-VM-TEST: CAS measure succeeded: ${output}"
+    else
+      echo "INITOS-VM-TEST: CAS measure failed: ${output}"
+    fi
+  fi
+  local root=/run/cfs/root
+  if mountpoint -q "${root}" && [ -x /opt/initos/bin/initos ]; then
+    # Read real file content through overlay metacopy -> objects lower.
+    local file
+    if [ -n "${initos_cfs_probe:-}" ]; then
+      file="${root}/${initos_cfs_probe}"
+    else
+      file=$(find "${root}" -maxdepth 5 -type f -size +4k -print -quit)
+    fi
+    if [ -n "${file}" ] && sha=$(sha256sum < "${file}"); then
+      echo "INITOS-VM-TEST: sha256 ${sha%% *}"
+      echo "INITOS-VM-TEST: composefs PASS"
+    else
+      echo "INITOS-VM-TEST: composefs FAIL (read)"
+    fi
+  else
+    echo "INITOS-VM-TEST: composefs FAIL (not mounted)"
+  fi
+  echo "INITOS-VM-TEST: uptime $(cut -d' ' -f1 /proc/uptime)s done"
+  sync
+  poweroff -f
+}
+
 # Main function after mounting proc and dealing with busybox.
 # For VMs with custom kernel, virtiofs is compiled in along with
 # all required drviers - and virtofs is already mounted as root.
@@ -116,6 +213,31 @@ mount_disks() {
 initramfs_init_vm() {
   net_cfg
   mount_disks
+  if ! mount_vm_state || { ! mount_composefs && [ "${initos_selftest:-0}" != 1 ]; }; then
+    echo "INITOS-VM: required mount failed; powering off"
+    poweroff -f
+    return 1
+  fi
+  initos_selftest
+
+  # Only execute operator-managed writable startup scripts when explicitly
+  # enabled. They run as guest root, after state and workload mounts.
+  if [ "${initos_vm_state:-0}" = 1 ] && [ "${initos_vm_hooks:-0}" = 1 ]; then
+    export INITOS_VM_STATE=/x INITOS_VM_TREE=/run/cfs/root
+    if [ -x /x/init ] && ! /x/init; then
+      echo "INITOS-VM: /x/init failed; powering off"
+      poweroff -f
+      return 1
+    fi
+    if [ -x /x/run ]; then
+      /x/run
+      status=$?
+      echo "INITOS-VM: /x/run exited with status ${status}; powering off"
+      sync
+      poweroff -f
+      return "${status}"
+    fi
+  fi
 
   # Simplest case: run a startup script directly, using virtiofs 
   # as root.
@@ -134,6 +256,29 @@ initramfs_init_vm() {
   if [ -x /src/initos/init ]; then
     echo "INITOS-VM: executing /src/initos/init"
     exec /src/initos/init
+  fi
+
+  # Mesh: mesh-init supervises ssh-mesh (listeners incl. vsock, no bridge
+  # required). initos-mesh pid1 execs mesh-init as PID 1.
+  if [ "${initos_mesh:-0}" = 1 ] && [ -x /opt/initos/bin/initos-mesh ]; then
+    # VM variant of the packaged ssh-mesh service: same defaults plus a vsock
+    # SSH listener, so the host reaches the guest over AF_VSOCK (virtio) with
+    # no bridge/veth/tap - the host-side mesh acts as the connector. Seeded
+    # only if absent (initos-mesh never overwrites machine-local manifests).
+    d=/home/ssh-mesh/etc/mesh-init
+    mkdir -p "${d}"
+    if [ ! -e "${d}/ssh-mesh.toml" ]; then
+      cat /opt/ssh-mesh/share/mesh-init/defaults/ssh-mesh.toml > "${d}/ssh-mesh.toml"
+      cat >> "${d}/ssh-mesh.toml" <<EOF
+
+[[Socket.Listen]]
+Type = "stream"
+Address = "vsock::${initos_vsock_port:-15022}"
+Name = "vsock"
+EOF
+    fi
+    echo "INITOS-VM: starting mesh-init (initos-mesh pid1) uptime $(cut -d' ' -f1 /proc/uptime)s"
+    exec /opt/initos/bin/initos-mesh pid1
   fi
 
   if [ -f /initos/initos-pod ]; then
@@ -186,7 +331,7 @@ initramfs_1st() {
     /tmp \
     /etc \
     /dev/shm \
-    /run /proc /sys /out \
+    /run /proc /sys \
     /sysroot /x /z /boot/efi /lib/modules \
     /lib/firmware /var/cache /var/log /home /initos
 
@@ -211,7 +356,9 @@ initramfs_1st() {
   mount -t tmpfs tmpfs /run
   mount -t tmpfs tmpfs /tmp
   mount -t tmpfs tmpfs /home
-  mount -t tmpfs tmpfs /out
+  if [ -d /out ] || mkdir /out 2>/dev/null; then
+    mount -t tmpfs tmpfs /out
+  fi
 }
 
 

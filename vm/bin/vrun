@@ -408,7 +408,11 @@ virt_resolve_layout() {
     VIRT_OPT=${VIRT_OPT:-${VIRT_ROOT}/opt}
   else
     VIRT_ROOT=${VIRT_ROOT:-${VIRT}}
-    VIRT_BIN=${VIRT_BIN:-${VIRT}}
+    if [ -d "${VIRT}/bin" ]; then
+      VIRT_BIN=${VIRT_BIN:-${VIRT}/bin}
+    else
+      VIRT_BIN=${VIRT_BIN:-${VIRT}}
+    fi
     VIRT_IMG=${VIRT_IMG:-${VIRT}}
     VIRT_BOOT=${VIRT_BOOT:-${VIRT}}
     VIRT_OPT=${VIRT_OPT:-${VIRT}}
@@ -460,7 +464,7 @@ virt_resolve_layout() {
     echo "Missing VM kernel. Set VIRT to a Nix VM profile or set VIRT_KERNEL." >&2
     exit 1
   }
-  [ -n "${VIRT_BUSYBOX}" ] || {
+  [ "${CMD:-}" = start_mounted ] || [ -n "${VIRT_BUSYBOX}" ] || {
     echo "Missing busybox. Set VIRT to a Nix VM profile or set VIRT_BUSYBOX." >&2
     exit 1
   }
@@ -794,6 +798,91 @@ chvirt() {
 
   mesh_record_vm_pid
   exec ${VIRT_CLOUD_HYPERVISOR} $OPTS --cmdline "${CMD_OPTS}"
+}
+
+# Boot an already mounted workload and a dedicated persistent state share.
+# The host must verify the workload before launch; this never exports its CAS.
+start_mounted() {
+  set -eu
+  : "${VM_TREE:?set VM_TREE to the host mountpoint}"
+  : "${VM_STATE_DIR:?set VM_STATE_DIR to a dedicated per-VM directory}"
+  virt_resolve_layout
+  : "${VIRT_ROOTFS:?set VIRT_ROOTFS to the InitOS sidecar}"
+  : "${VIRT_VIRTIOFSD:?virtiofsd is required}"
+  umask 077
+  mkdir -p "$WORK" "$VM_STATE_DIR"
+  tree=$(realpath "$VM_TREE")
+  state=$(realpath "$VM_STATE_DIR")
+  work=$(realpath "$WORK")
+  mountpoint -q "$tree" || { echo "Not a host mountpoint: $tree" >&2; exit 1; }
+  # Never make the workload or launcher sockets reachable via the RW share.
+  for pair in "$tree/" "$work/"; do
+    case "$pair" in "$state/"*) echo "State overlaps workload or launcher directory" >&2; exit 1;; esac
+    case "$state/" in "$pair"*) echo "State overlaps workload or launcher directory" >&2; exit 1;; esac
+  done
+  exec 8>"$work/mounted.lock" 9<"$state"
+  flock -n 8 && flock -n 9 || exit 1
+  tree_pid= state_pid= vm_pid=
+  cleanup_mounted() {
+    for pid in "$vm_pid" "$tree_pid" "$state_pid"; do
+      [ -n "$pid" ] || continue
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    done
+    rm -f "$work/tree.sock" "$work/state.sock" "$work/vsock.sock"
+  }
+  trap cleanup_mounted EXIT
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
+  rm -f "$work/tree.sock" "$work/state.sock" "$work/vsock.sock"
+  set -- --readonly
+  case "${VM_TREE_WRITABLE:-0}" in
+    0) ;;
+    1)
+      [ "$(findmnt -n -o FSTYPE --mountpoint "$tree")" = overlay ] ||
+        { echo "Writable workload requires a dedicated host overlay" >&2; exit 1; }
+      set -- ;;
+    *) exit 2 ;;
+  esac
+  "$VIRT_VIRTIOFSD" --socket-path="$work/tree.sock" --shared-dir="$tree" --tag=cfs \
+    --sandbox "${VM_FS_SANDBOX:-namespace}" "$@" 8>&- 9>&- >"$work/tree.log" 2>&1 &
+  tree_pid=$!
+  "$VIRT_VIRTIOFSD" --socket-path="$work/state.sock" --shared-dir="$state" --tag=state \
+    --sandbox "${VM_FS_SANDBOX:-namespace}" 8>&- 9>&- >"$work/state.log" 2>&1 &
+  state_pid=$!
+  for tag in tree state; do
+    n=0
+    until [ -S "$work/$tag.sock" ]; do
+      n=$((n + 1))
+      if [ "$n" -ge 100 ]; then cat "$work/$tag.log" >&2; exit 1; fi
+      sleep 0.05
+    done
+  done
+  cmd="root=/dev/vda rootfstype=erofs rootwait ro console=ttyS0 quiet init=/opt/initos/bin/initos-init-vm"
+  cmd="$cmd initos_cfs_mounted=1 initos_vm_state=1 initos_cfs_writable=${VM_TREE_WRITABLE:-0}"
+  cmd="$cmd initos_vm_hooks=${VM_HOOKS:-0} initos_mesh=${VM_MESH:-1}"
+  set --
+  case "${virt:-ch}" in
+    ch|cloud-hypervisor)
+      if [ -n "$VSOCK_CID" ]; then set -- --vsock "cid=$VSOCK_CID,socket=$work/vsock.sock"; fi
+      "$VIRT_CLOUD_HYPERVISOR" --kernel "$VIRT_KERNEL" --cmdline "$cmd" \
+        --memory "size=${vm_mem:-512M},shared=on" --cpus "boot=${vm_cpu:-1}" \
+        --disk "path=$VIRT_ROOTFS,image_type=raw,readonly=on" \
+        --fs "tag=cfs,socket=$work/tree.sock" "tag=state,socket=$work/state.sock" \
+        --serial tty --console off "$@" 8>&- 9>&- &
+      ;;
+    crosvm)
+      if [ -n "$VSOCK_CID" ]; then set -- --vsock "cid=$VSOCK_CID"; fi
+      if [ "${VM_CROSVM_SANDBOX:-1}" = 0 ]; then set -- --disable-sandbox "$@"; fi
+      "$VIRT_CROSVM" run --mem "${vm_mem_mb:-512}" --cpus "${vm_cpu:-1}" \
+        --block "$VIRT_ROOTFS,ro=true" --vhost-user "type=fs,socket=$work/tree.sock" \
+        --vhost-user "type=fs,socket=$work/state.sock" \
+        --serial type=stdout,hardware=serial,console=true -p "$cmd" "$@" "$VIRT_KERNEL" 8>&- 9>&- &
+      ;;
+    *) echo "start_mounted supports ch or crosvm" >&2; exit 2 ;;
+  esac
+  vm_pid=$!
+  wait "$vm_pid"
 }
 
 start() {
