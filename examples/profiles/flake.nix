@@ -28,10 +28,12 @@
         #   paths=$(nix build --no-link --print-out-paths \
         #     'path:/ws/initos/examples/profiles#browser' \
         #     'path:/ws/initos/examples/profiles#firefox')
-        #   sidecar/bin/initos-push-closure host17 $paths
+        #   sidecar/bin/setup-nixos push host17 $paths
         #   ssh host17 "nix profile install '<store-path>'"   # per app, as the user
         browser = import ./browser.nix { inherit pkgs; };
         firefox = pkgs.firefox;
+        # Optional tool for the user running the UI, not a system package.
+        way-secure = pkgs.way-secure or (pkgs.callPackage ./way-secure.nix { });
       };
     };
 }

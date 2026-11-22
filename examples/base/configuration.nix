@@ -23,7 +23,7 @@ let
   # THIS repo's flake.lock (initosDeps, see flake.nix). Moving any of
   # them to head is exactly `nix flake update <name>` - no literal revs
   # here that could drift from the lock.
-  initosSelf = builtins.getFlake ("git+file://" + toString initosRepo);
+  initosSelf = builtins.getFlake ("path:" + toString initosRepo);
   # NOTE: literal x86_64-linux, NOT pkgs.system. The mesh-init import below
   # is forced by filterModules BEFORE module arguments (pkgs) exist; going
   # through pkgs here would query _module.args -> require config -> infinite
@@ -108,21 +108,27 @@ let
       # The verifier/mount_slot binary travels with the sidecar so
       # /opt/initos/bin/initos exists identically on NixOS and Debian.
       install -m0755 ${initosBin}/bin/initos $out/bin/initos
+      install -m0755 ${initosBin}/bin/initos-login $out/bin/initos-login
       cp -r ${initosRepo}/examples $out/examples
       for f in $out/bin/*; do
         if head -n 1 "$f" | grep -q '^#!/usr/bin/env'; then
           patchShebangs "$f"
         fi
       done
-      wrapProgram $out/bin/initos-upgrade \
-        --prefix PATH : ${pkgs.lib.makeBinPath (with pkgs; [
-          nix
-          coreutils
-          gnugrep
-          gnused
-          findutils
-          efibootmgr
-        ])}
+      # The sidecar mirrors sidecar/bin as-is, and a trimmed working tree may
+      # legitimately ship without some tools (e.g. initos-upgrade); wrap only
+      # what exists so the package builds from any checkout state.
+      if [ -f $out/bin/initos-upgrade ]; then
+        wrapProgram $out/bin/initos-upgrade \
+          --prefix PATH : ${pkgs.lib.makeBinPath (with pkgs; [
+            nix
+            coreutils
+            gnugrep
+            gnused
+            findutils
+            efibootmgr
+          ])}
+      fi
     '';
   # Static busybox with the full applet set, laid out exactly like the InitOS
   # rootfs staging (scripts/build.sh): /bin/busybox plus one link per applet.
@@ -136,6 +142,11 @@ let
         ln -sf busybox $out/bin/"$applet"
       done
     '';
+  # Mirror upstream authorized_keys generation for the activation override below.
+  meshAuthorizedKeysFile = pkgs.writeText "mesh-init-authorized_keys" (
+    lib.strings.concatStringsSep "\n" config.services.mesh-init.authorizedKeys
+    + lib.optionalString (config.services.mesh-init.authorizedKeys != [ ]) "\n"
+  );
 in
 {
   # InitOS runtime layout: the active system exposes /opt/busybox,
@@ -145,19 +156,33 @@ in
   # maintained by the mesh-init module's activation script.
   system.activationScripts.initos-opt = lib.stringAfter [ "users" ] ''
     mkdir -p /opt
-    # Fixed locations owned by the active system. If a previous runtime
-    # layout (erofs slot, setup-initos-host install) left a real directory
-    # there, move it aside instead of linking inside it.
+    # Fixed locations owned by the active system. The signed initrd sidecar
+    # may already bind-mount verified runtime trees here before stage-2
+    # activation runs. A mounted path is read-only verified runtime the
+    # active system must not rename, delete or rewrite: moving a
+    # mountpoint fails with EBUSY and linking over it fails with EROFS.
+    # Snippet errors are collected (not fatal) by the activation runner,
+    # but the /opt entries stay broken and activation reports failure
+    # every boot. Rules, in order:
+    #   - mountpoint: leave it unchanged - the mounted (signed) runtime wins;
+    #   - anything that exists and is not a symlink: leave it and warn -
+    #     no .pre-nix-* backups, no rm, no move (operator/legacy files);
+    #   - missing or an existing symlink: point it at the Nix package.
     for o in busybox initos; do
-      if [ -d "/opt/$o" ] && [ ! -L "/opt/$o" ]; then
-        if [ -d "/opt/.pre-nix-$o" ]; then
-          rm -rf "/opt/.pre-nix-$o"
-        fi
-        mv "/opt/$o" "/opt/.pre-nix-$o"
+      if ${lib.getBin pkgs.util-linux}/bin/mountpoint -q "/opt/$o"; then
+        echo "initos-opt: /opt/$o is a mountpoint (sidecar runtime), leaving unchanged"
+        continue
       fi
+      if [ ! -L "/opt/$o" ] && [ -e "/opt/$o" ]; then
+        echo "initos-opt: WARNING /opt/$o exists and is not a symlink, leaving unchanged" >&2
+        continue
+      fi
+      case "$o" in
+        busybox) pkg="${initos-busybox}" ;;
+        initos)  pkg="${initos-sidecar}" ;;
+      esac
+      ln -sfnT "$pkg" "/opt/$o"
     done
-    ln -sfn ${initos-busybox} /opt/busybox
-    ln -sfn ${initos-sidecar} /opt/initos
   '';
   nix.settings.experimental-features = [
     "nix-command"
@@ -256,27 +281,75 @@ in
   hardware.graphics.enable = lib.mkIf ui true;
   fonts.enableDefaultPackages = lib.mkIf ui true;
 
-  # InitOS boot one-shots: the unit file is CHECKED IN under
-  # sidecar/lib/systemd/system (mirroring the package layout this reads
-  # through systemd.packages) and shipped by the sidecar package; nix here
-  # is glue only - install units from the package and opt this one into
-  # sysinit. The same tree travels inside the signed sidecar image
-  # (mounted at /mnt/initos on every boot); Debian hosts symlink it into
-  # /etc/systemd/system/sysinit.target.wants instead of copying, so the
-  # bytes stay in the verified image. Non-systemd roots (openrc,
-  # mesh-init) run the unit's script directly from initos-init's end_init.
-  # All logic lives in sidecar/bin/initos-systemd-oneshot
-  # (slot payload shadow + optional /z/c/initos/rc.local).
+  # Install sidecar units; mesh-init's ExecStartPre runs initos-systemd-oneshot
+  # for slot payload setup and the optional /z/c/home/system/etc/rc.local hook.
   systemd.packages = [ initos-sidecar ];
-  systemd.services.initos-oneshot.wantedBy = [ "sysinit.target" ];
+  systemd.services.initos-oneshot.wantedBy = lib.mkForce [ ];
+  # Match the sidecar unit's early ordering: this NixOS unit takes precedence.
+  # Do not wait for network-online; listeners must exist as networking comes up.
+  systemd.services.mesh-init = {
+    wantedBy = lib.mkForce [ "sysinit.target" ];
+    after = lib.mkForce [
+      "local-fs.target"
+      "systemd-tmpfiles-setup.service"
+    ];
+    before = [ "sysinit.target" "shutdown.target" "systemd-modules-load.service" "systemd-udev-trigger.service" ];
+    conflicts = [ "shutdown.target" ];
+    unitConfig.DefaultDependencies = false;
+    serviceConfig = {
+      # Clear the vendor ExecStart before replacing it to avoid duplicate commands.
+      ExecStart = lib.mkForce [ "" "/opt/ssh-mesh/bin/mesh-init" ];
+      ExecStartPre = [
+        "/opt/initos/bin/initos-systemd-oneshot"
+        "/opt/initos/bin/initos-mesh prepare"
+      ];
+      Delegate = true;
+    };
+    environment = {
+      MESH_INIT_DIR = "/home/ssh-mesh/etc/mesh-init";
+      MESH_INIT_DEFAULTS_DIR = "/opt/ssh-mesh/share/mesh-init/defaults";
+      MESH_LOG_DIR = "/home/ssh-mesh/logs";
+    };
+  };
+  # Delegate is valid on the supervisor service, not on its parent slice.
+  systemd.slices.mesh.sliceConfig = lib.mkForce { };
+
+  # The sidecar console unit uses the boot unlock password (/z/initos/c.age),
+  # not /etc/shadow. It must authenticate as root before dropping to UID 1000.
+  # initos-login opens /dev/console itself; do not set User= or bind a TTY here.
+  # PID1 rescue uses the mesh console manifest instead, avoiding duplicate consoles.
+  systemd.services.initos-console.wantedBy = [ "multi-user.target" ];
+  # Mask unauthenticated gettys to prevent competing console prompts.
+  # No agetty fallback: use mesh SSH or PID1 rescue if initos-console fails.
+  systemd.units."getty@.service".enable = lib.mkForce false;
+  systemd.units."serial-getty@.service".enable = lib.mkForce false;
+  systemd.units."console-getty.service".enable = lib.mkForce false;
+
+  # Preserve verified /opt/ssh-mesh mounts and existing non-symlinks, as above.
+  # Keep directories and authorized_keys in sync with upstream activation.
+  # Run after users so the ssh-mesh account exists before assigning ownership.
+  system.activationScripts.mesh-init.text = lib.mkForce ''
+    install -d -m 0755 -o root -g root /run/mesh
+    install -d -m 0750 -o ssh-mesh -g ssh-mesh /home/ssh-mesh/.ssh \
+      /home/ssh-mesh/etc /home/ssh-mesh/run/ssh-mesh /home/ssh-mesh/run/ssh-mesh/mux
+    install -m 0644 -o ssh-mesh -g ssh-mesh ${meshAuthorizedKeysFile} \
+      /home/ssh-mesh/.ssh/authorized_keys
+    mkdir -p /opt
+    if ${lib.getBin pkgs.util-linux}/bin/mountpoint -q /opt/ssh-mesh; then
+      echo "mesh-init: /opt/ssh-mesh is a mountpoint (sidecar runtime), leaving unchanged"
+    elif [ ! -L /opt/ssh-mesh ] && [ -e /opt/ssh-mesh ]; then
+      echo "mesh-init: WARNING /opt/ssh-mesh exists and is not a symlink, leaving unchanged" >&2
+    else
+      ln -sfnT ${config.services.mesh-init.package} /opt/ssh-mesh
+    fi
+  '';
+  system.activationScripts.mesh-init.deps = [ "users" ];
 
   services.logind.settings.Login = {
     HandleLidSwitch = "ignore";
-    # The session default of 1024 fds is exhausted by a browser + portals +
-    # waybar before lunch (chrome alone keeps ~30 open); EMFILE then shows
-    # up as waybar/pipewire spam, not as a chrome error.
-    DefaultLimitNOFILE = "524288:1048576";
   };
+  # Resource limits belong to systemd's manager, not logind's [Login].
+  systemd.settings.Manager.DefaultLimitNOFILE = "524288:1048576";
 
   # Opens a debug shell on tty8 - use if normal login fails
   #systemd.services.xdebug-shell = {
@@ -323,6 +396,8 @@ in
     {
       system = {
         isNormalUser = true;
+        # Pin the account targeted by the console unit's --user 1000.
+        uid = 1000;
         # input+seat replace the logind session ACLs on UI hosts (group seat
         # only exists when seatd runs, so both are ui-only).
         extraGroups = [ "wheel" "networkmanager" "video" "audio" ]
@@ -458,6 +533,7 @@ in
     iw
     ipmitool
     efitools
+    efibootmgr
     dmidecode
     dhcpcd
 
@@ -491,7 +567,7 @@ in
     # Bluetooth
     bluez blueman
     # Disk, firmware and host info tools
-    efibootmgr e2tools wirelesstools ethtool gptfdisk hdparm
+    e2tools wirelesstools ethtool gptfdisk hdparm
     dosfstools btrfs-progs erofs-utils e2fsprogs genext2fs
     pciutils usbutils i2c-tools sbsigntool
   ])
@@ -507,7 +583,7 @@ in
   };
 
   # mesh-init supervises the ssh-mesh service (SSH on 15022, HTTP on 8080).
-  # Service configuration lives in /home/system/etc/mesh-init and is seeded
+  # Service configuration lives in /home/ssh-mesh/etc/mesh-init and is seeded
   # from /opt/ssh-mesh/share/mesh-init/defaults on first start; the module
   # never rewrites operator-edited files there.
   services.mesh-init = {

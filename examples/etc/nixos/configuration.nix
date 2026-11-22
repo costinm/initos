@@ -3,7 +3,7 @@
 # <name>=ui or <name>=server) into the placeholders below.
 # Comment note: the renderer replaces placeholders everywhere, so this
 # header intentionally avoids spelling them with their dollar prefix.
-# Host-specific one-off overrides belong in /z/c/initos/rc.local or a
+# Host-specific one-off overrides belong in /z/c/home/system/etc/rc.local or a
 # user-level profile - keep this file uniform so any rootfs boots any slot.
 import <initos/examples/base/configuration.nix> {
   hostname = "$INITOS_HOSTNAME";
