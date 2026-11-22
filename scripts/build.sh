@@ -13,6 +13,8 @@
 #
 # Environment variables for Nix integration:
 #   INITOS_BIN    — path to pre-built initos binary
+#   INITOS_INITRD_BIN — fixed-entry boot ELF (installed directly as /init)
+#   INITOS_LOGIN_BIN  — post-mount authenticated console ELF
 #   EFI_BIN       — path to pre-built efi.efi binary
 #   USE_BUSYBOX   — path to static busybox binary
 #   KERNEL_BZIMAGE — path to a kernel bzImage
@@ -57,6 +59,22 @@ _resolve_initos_bin() {
         echo "${src}/target/${MUSL_TARGET}/${PROFILE}/initos"
     else
         echo "ERROR: initos binary not found. Set INITOS_BIN or run build_rust first." >&2
+        return 1
+    fi
+}
+
+# Resolve split binaries: explicit override > sibling of INITOS_BIN > cargo target.
+_resolve_runtime_bin() {
+    local name="${1:?binary name}" override="${2:-}"
+    if [ -n "$override" ]; then
+        [ -f "$override" ] || { echo "ERROR: missing $name: $override" >&2; return 1; }
+        echo "$override"
+    elif [ -n "${INITOS_BIN:-}" ] && [ -f "$(dirname "$INITOS_BIN")/$name" ]; then
+        echo "$(dirname "$INITOS_BIN")/$name"
+    elif [ -f "${src}/target/${MUSL_TARGET}/${PROFILE}/$name" ]; then
+        echo "${src}/target/${MUSL_TARGET}/${PROFILE}/$name"
+    else
+        echo "ERROR: $name not found; set its binary override or run build_rust." >&2
         return 1
     fi
 }
@@ -107,10 +125,13 @@ _resolve_busybox() {
         return 0
     fi
 
-    # Fallback to system busybox (may be dynamic - will fail in initrd)
-    if command -v busybox >/dev/null 2>&1; then
-        echo "WARNING: busybox $(command -v busybox) is not statically linked; initrd may fail" >&2
-        command -v busybox
+    # The development profile can contain glibc BusyBox. Acquire the same
+    # static runtime the signer uses instead of producing an unbootable root.
+    if command -v nix >/dev/null 2>&1; then
+        local package
+        package=$(nix build --no-link --print-out-paths --impure --expr \
+            "let f = builtins.getFlake \"${src}\"; p = import f.inputs.nixpkgs { system = \"x86_64-linux\"; }; in p.pkgsStatic.busybox") || return 1
+        echo "$package/bin/busybox"
         return 0
     fi
 
@@ -200,7 +221,7 @@ _resolve_qemu_kernel_release() {
 # 1. Rust binaries: EFI loader and the helper binary.
 # May run directly in a dev container.
 build_rust() {
-    cargo build --release --target "${MUSL_TARGET}" --bin initos
+    cargo build --release --target "${MUSL_TARGET}" --bin initos --bin initos-initrd --bin initos-login
     cargo build --release --target x86_64-unknown-uefi --bin efi
 }
 
@@ -208,12 +229,10 @@ build_rust() {
 # Stage the optional mesh stack into a root staging dir (called from
 # _populate_staging). All binaries must be musl static-pie - this root has
 # no loader. Resolution order: explicit MESH_PKG/DMESH_PKG env (nix builds
-# set these), then flake inputs, then a sibling /ws/dmesh checkout (carries
-# the musl fix before the github pin does). Without nix at all (debian
+# set these), then this flake's locked static packages. Without nix (debian
 # sidecar container) the whole stack is skipped silently.
 _stage_mesh_stack() {
     local staging_dir="$1"
-    local cand
     # Optional mesh stack (flake paths passed via env; the minimal system
     # can boot with mesh-init as PID1 + ssh-mesh server - no systemd).
     # MESH_PKG and DMESH_PKG binaries must be musl static-pie; staging
@@ -221,32 +240,24 @@ _stage_mesh_stack() {
     # Without env (plain scripts/build.sh on a nix machine) resolve from
     # the flake; without nix at all (debian sidecar container) skip silently.
     if [ -z "${MESH_PKG:-}" ] && command -v nix >/dev/null 2>&1; then
-        MESH_PKG=$(nix build "${src}#initosDeps.x86_64-linux.ssh-mesh.packages.x86_64-linux.default" \
+        MESH_PKG=$(nix build "path:${src}#initosDeps.x86_64-linux.ssh-mesh.packages.x86_64-linux.default" \
             --no-link --print-out-paths 2>/dev/null || true)
-        # dmesh: prefer a sibling checkout (carries the musl fix before the
-        # github pin does); fall back to the locked input.
-        if [ -z "${DMESH_PKG:-}" ]; then
-            for cand in "${DMESH_LOCAL:-${src}/../dmesh}" "$src/../3p/dmesh"; do
-                if [ -d "${cand}/crates/lmesh" ]; then
-                    DMESH_PKG=$(nix build --no-write-lock-file "path:${cand}#packages.x86_64-linux.dmesh" \
-                        --no-link --print-out-paths 2>/dev/null || true)
-                    [ -n "${DMESH_PKG}" ] && break
-                fi
-            done
-        fi
-        if [ -z "${DMESH_PKG:-}" ]; then
-            DMESH_PKG=$(nix build "${src}#initosDeps.x86_64-linux.dmesh.packages.x86_64-linux.dmesh" \
-                --no-link --print-out-paths 2>/dev/null || true)
-            DMESH_PKG_IS_INPUT=1
-        fi
+    fi
+    if [ -z "${DMESH_PKG:-}" ] && command -v nix >/dev/null 2>&1; then
+        # The raw upstream input is glibc. Use our musl derivation of the
+        # same locked source/vendor tree, also when MESH_PKG was supplied.
+        DMESH_PKG=$(nix build "path:${src}#dmeshPkg" --no-link --print-out-paths)
     fi
     if [ -n "${MESH_PKG:-}" ] && [ -d "${MESH_PKG}/bin" ]; then
-        mkdir -p "${staging_dir}"/opt/ssh-mesh/bin "${staging_dir}"/opt/ssh-mesh/defaults
+        mkdir -p "${staging_dir}"/opt/ssh-mesh/bin "${staging_dir}"/opt/ssh-mesh/share/mesh-init/defaults
         for f in mesh-init ssh-mesh mesh meshkeys mesh9p h2t mesh-api-gen sftp-server ssh-config; do
             [ -f "${MESH_PKG}/bin/${f}" ] && cp "${MESH_PKG}/bin/${f}" "${staging_dir}"/opt/ssh-mesh/bin/
         done
         chmod 755 "${staging_dir}"/opt/ssh-mesh/bin/*
-        cp -r "${MESH_PKG}"/share/mesh-init/defaults/. "${staging_dir}"/opt/ssh-mesh/defaults/
+        cp -r "${MESH_PKG}"/share/mesh-init/defaults/. "${staging_dir}"/opt/ssh-mesh/share/mesh-init/defaults/
+        # Retain the old lookup location for existing local callers.
+        rm -rf "${staging_dir}/opt/ssh-mesh/defaults"
+        ln -s share/mesh-init/defaults "${staging_dir}/opt/ssh-mesh/defaults"
         # store perms are 0555 dirs / 0444 files; staging trees must stay
         # rm-able by later rebuilds (build_qemu_initos does rm -rf).
         chmod -R u+w "${staging_dir}"/opt/ssh-mesh
@@ -254,16 +265,13 @@ _stage_mesh_stack() {
     if [ -n "${DMESH_PKG:-}" ] && [ -d "${DMESH_PKG}/bin" ]; then
         mkdir -p "${staging_dir}"/opt/dmesh/bin
         for f in lmesh mesh-tun; do
-            [ -f "${DMESH_PKG}/bin/${f}" ] || continue
-            # The root image has no loader and no glibc - a dynamic dmesh
-            # binary is a packaging bug (see /ws/dmesh flake: musl static-pie).
-            # Explicit DMESH_PKG must be static; the auto-resolved github
-            # pin may predate the fix, so warn + skip only in that case.
+            [ -x "${DMESH_PKG}/bin/${f}" ] || {
+                echo "ERROR: dmesh package missing $f" >&2
+                return 1
+            }
+            # No loader exists in this root: never hide a packaging error
+            # by silently omitting an automatically acquired runtime app.
             if ldd "${DMESH_PKG}/bin/${f}" 2>/dev/null | grep -q " => /"; then
-                if [ -n "${DMESH_PKG_IS_INPUT:-}" ]; then
-                    echo "WARNING: ${DMESH_PKG}/bin/${f} dynamic (pinned dmesh predates musl fix) - skipping dmesh" >&2
-                    continue
-                fi
                 echo "ERROR: ${DMESH_PKG}/bin/${f} is dynamically linked; dmesh must ship musl static-pie" >&2
                 exit 1
             fi
@@ -273,11 +281,119 @@ _stage_mesh_stack() {
     fi
 }
 
-# 2. Build the read-only rootfs erofs image.
-# Outputs: artifacts/img/initos.erofs
-# Populate a staging directory with the initos layout (busybox, sidecar scripts, initos binary).
+# Required host CAS tools belong in both the sidecar and artifacts/bin.
+# Never reuse a stale artifact or silently produce an incomplete sidecar.
+_stage_composefs_tools() {
+    local dest="${1:?Usage: _stage_composefs_tools <bin-dir>}"
+    local pkg tools tool output headers
+    command -v readelf >/dev/null 2>&1 || {
+        echo "ERROR: readelf is required to verify static composefs tools" >&2
+        return 1
+    }
+    mkdir -p "${dest}"
+    for pkg in composefsTools cfsctl; do
+        case "${pkg}" in
+            composefsTools) tools="composefs-info mount.composefs"; output="${COMPOSEFS_TOOLS_PKG:-}" ;;
+            cfsctl) tools="cfsctl"; output="${CFSCTL_PKG:-}" ;;
+        esac
+        if [ -z "${output}" ]; then
+            command -v nix >/dev/null 2>&1 || {
+                echo "ERROR: set COMPOSEFS_TOOLS_PKG/CFSCTL_PKG or install nix" >&2
+                return 1
+            }
+            output=$(nix build "path:${src}#${pkg}" --no-link --print-out-paths) || return 1
+        fi
+        for tool in ${tools}; do
+            [ -x "${output}/bin/${tool}" ] || {
+                echo "ERROR: ${pkg} is missing required tool ${tool}" >&2
+                return 1
+            }
+            headers=$(readelf -lW -dW "${output}/bin/${tool}") || return 1
+            if grep -Eq 'INTERP|[(]NEEDED[)]' <<< "${headers}"; then
+                echo "ERROR: ${tool} must be static (no interpreter or shared libraries)" >&2
+                return 1
+            fi
+            cp -L --remove-destination "${output}/bin/${tool}" "${dest}/${tool}"
+            chmod 755 "${dest}/${tool}"
+        done
+    done
+    # cfsctl's multicall entry point implements the tested C-compatible
+    # mkcomposefs CLI. Keep C inspection/mount helpers until separately tested.
+    ln -sf cfsctl "${dest}/mkcomposefs"
+}
+
+# The pinned input builds nix-composefs for musl with vendored OpenSSL.
+# Explicit store paths let the Nix signer stage it without nested nix builds.
+_stage_nix_composefs() {
+    local dest="${1:?Usage: _stage_nix_composefs <bin-dir>}"
+    local output="${NIX_COMPOSEFS_PKG:-}" headers
+    if [ -z "${output}" ]; then
+        command -v nix >/dev/null 2>&1 || {
+            echo "ERROR: set NIX_COMPOSEFS_PKG or install nix to build nix-composefs" >&2
+            return 1
+        }
+        output=$(nix build "path:${src}#nixComposefs" --no-write-lock-file --no-link --print-out-paths) || return 1
+    fi
+    [ -x "${output}/bin/nix-composefs" ] || {
+        echo "ERROR: ${output} is missing nix-composefs" >&2
+        return 1
+    }
+    headers=$(readelf -lW -dW "${output}/bin/nix-composefs") || return 1
+    if grep -Eq 'INTERP|[(]NEEDED[)]' <<< "${headers}"; then
+        echo "ERROR: nix-composefs must be static (no interpreter or shared libraries)" >&2
+        return 1
+    fi
+    mkdir -p "${dest}"
+    cp -L --remove-destination "${output}/bin/nix-composefs" "${dest}/nix-composefs"
+    chmod 755 "${dest}/nix-composefs"
+}
+
+# Ship the same standalone shell, applets and OCI dependencies in loose
+# artifacts and the verified root. Never copy Nix wrappers into either tree.
+_stage_oci_runtime() {
+    [ "${INITOS_NO_OCI_TOOLS:-0}" != 1 ] || return 0
+    local dest="$1" runtime="${OCI_RUNTIME_PKG:-}"
+    if [ -z "$runtime" ] && command -v nix >/dev/null 2>&1; then
+        runtime=$(nix build "path:${src}#initos-registry-tools" --no-link --print-out-paths) || return 1
+    fi
+    [ -x "$runtime/bin/bash" ] && [ -x "$runtime/bin/initos-oci" ] || {
+        echo "ERROR: portable OCI runtime missing; set OCI_RUNTIME_PKG" >&2
+        return 1
+    }
+    mkdir -p "$dest"
+    cp -a --remove-destination "$runtime/bin/." "$dest/"
+    chmod u+w "$dest"
+}
+
+# Optional for standalone staging; the Nix signer supplies BWRAP_BIN.
+_stage_bwrap() {
+    local root="$1" bin="${BWRAP_BIN:-}" headers
+    if [ -z "$bin" ]; then
+        rm -f "$root/opt/initos/bin/bwrap" || return 1
+        if [ "$(readlink "$root/usr/bin/bwrap")" = /opt/initos/bin/bwrap ]; then
+            rm -f "$root/usr/bin/bwrap" || return 1
+        fi
+        return 0
+    fi
+    if [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
+        echo "ERROR: BWRAP_BIN must point to an executable bwrap" >&2
+        return 1
+    fi
+    headers=$(readelf -lW -dW "$bin") || return 1
+    if grep -Eq 'INTERP|[(]NEEDED[)]' <<< "$headers"; then
+        echo "ERROR: bwrap must be static (no interpreter or shared libraries)" >&2
+        return 1
+    fi
+    install -m755 "$bin" "$root/opt/initos/bin/bwrap" || return 1
+    if [ ! -e "$root/usr/bin/bwrap" ] && [ ! -L "$root/usr/bin/bwrap" ]; then
+        ln -s /opt/initos/bin/bwrap "$root/usr/bin/bwrap" || return 1
+    fi
+}
+
+# Populate a staging directory with the initos layout.
 _populate_staging() {
     local staging_dir="${1:?Usage: _populate_staging <staging_dir>}"
+    local layout="${2:-sidecar}"
     local initos_bin
     initos_bin=$(_resolve_initos_bin)
     local busybox
@@ -308,7 +424,48 @@ _populate_staging() {
         )
     fi
 
+    # Delegated SSH terminals intentionally construct a standard system PATH
+    # rather than accepting the caller's PATH. Expose bundled applets there in
+    # the minimal signed root too; never replace a distro/tool-provided entry.
+    for applet in $("${busybox}" --list); do
+        if [ ! -e "${staging_dir}/usr/bin/$applet" ] && [ ! -L "${staging_dir}/usr/bin/$applet" ]; then
+            ln -s "/opt/busybox/bin/$applet" "${staging_dir}/usr/bin/$applet"
+        fi
+    done
+
+    # Early boot uses the static Rust binary for verification, TPM, fscrypt
+    # and mounts (including modules). Keep busybox and the dev-only recovery
+    # scripts, but load distribution/mesh/CAS tools from signed initos.erofs
+    # after verification, rather than duplicating the whole sidecar on ESP.
+    cp "${initos_bin}" "${staging_dir}/opt/initos/bin/initos"
+    chmod 755 "${staging_dir}/opt/initos/bin/initos"
+    if [ "${layout}" = initrd ]; then
+        # The dev fallback below still invokes initos-init, whose legacy
+        # unlock flow needs CLI decrypt/unseal/fscrypt. Retain the CLI until
+        # that flow is retired; normal Rust boot never self-execs it.
+        local initrd_bin
+        initrd_bin=$(_resolve_runtime_bin initos-initrd "${INITOS_INITRD_BIN:-}") || return 1
+        rm -f "${staging_dir}/init"
+        install -m755 "$initrd_bin" "${staging_dir}/init" || return 1
+        cp "${src}"/sidecar/bin/initos-init{,rd} "${staging_dir}/opt/initos/bin/"
+        chmod 755 "${staging_dir}"/opt/initos/bin/initos-init*
+        return
+    fi
+
+    # Remove the retired installer name when reusing an iterative staging tree.
+    rm -f "${staging_dir}/opt/initos/bin/initos-usb-install"
+    # The VMM now lives in vm.erofs, including for reused staging trees.
+    rm -f "${staging_dir}/opt/initos/bin/cloud-hypervisor"
+    if [ "$(readlink "${staging_dir}/usr/bin/cloud-hypervisor")" = /opt/initos/bin/cloud-hypervisor ]; then
+        rm -f "${staging_dir}/usr/bin/cloud-hypervisor"
+    fi
     cp "${src}"/sidecar/bin/* "${staging_dir}"/opt/initos/bin/
+    local login_bin
+    login_bin=$(_resolve_runtime_bin initos-login "${INITOS_LOGIN_BIN:-}") || return 1
+    install -m755 "$login_bin" "${staging_dir}/opt/initos/bin/initos-login" || return 1
+    # VM PID 1: the sidecar is the VM rootfs (root=/dev/vda), so the VM init
+    # ships in it (source of truth stays under vm/, next to the VM kernel).
+    cp "${src}/vm/bin/initos-init-vm" "${staging_dir}"/opt/initos/bin/
     chmod 755 "${staging_dir}"/opt/initos/bin/*
 
     _stage_mesh_stack "${staging_dir}"
@@ -322,10 +479,19 @@ _populate_staging() {
     # ships the same tree through the initos-sidecar package instead.
     mkdir -p "${staging_dir}"/opt/initos/lib/systemd/system
     cp "${src}"/sidecar/lib/systemd/system/* "${staging_dir}"/opt/initos/lib/systemd/system/
+    sh "${src}/sidecar/bin/initos-mesh-units" "${staging_dir}"
+    mkdir -p "${staging_dir}/opt/initos/share"
+    cp -r "${src}/sidecar/share/." "${staging_dir}/opt/initos/share/"
+    chmod -R u+w "${staging_dir}/opt/initos/share"
 
-    # Include unified initos binary
-    cp "${initos_bin}" "${staging_dir}/opt/initos/bin/initos"
-    chmod 755 "${staging_dir}/opt/initos/bin/initos"
+    _stage_composefs_tools "${staging_dir}/opt/initos/bin"
+    _stage_nix_composefs "${staging_dir}/opt/initos/bin"
+    _stage_oci_runtime "${staging_dir}/opt/initos/bin"
+    _stage_bwrap "${staging_dir}" || return 1
+    if [ -x "${staging_dir}/opt/initos/bin/bash" ] && [ ! -e "${staging_dir}/usr/bin/bash" ]; then
+        ln -s /opt/initos/bin/bash "${staging_dir}/usr/bin/bash"
+    fi
+
 }
 
 # 2. Build the read-only rootfs erofs image.
@@ -334,7 +500,7 @@ build_initos() {
     STAGING=${out}/staging/initos
     mkdir -p "${ARTIFACTS}/img"
 
-    _populate_staging "${STAGING}"
+    _populate_staging "${STAGING}" || return 1
 
     mkfs.erofs --all-root --force-uid=0 -T0 -zlz4 "${ARTIFACTS}/img/initos.erofs" "${STAGING}"
 
@@ -346,7 +512,7 @@ build_qemu_initos() {
     mkdir -p "${ARTIFACTS}/img"
     rm -rf "${STAGING}"
 
-    _populate_staging "${STAGING}"
+    _populate_staging "${STAGING}" || return 1
     cp "${STAGING}/opt/initos/bin/initos-init" "${STAGING}/opt/initos/bin/initos-init-base"
     cp "${src}/sidecar/bin/initos-init-qemu" "${STAGING}/opt/initos/bin/initos-init"
     chmod 755 "${STAGING}/opt/initos/bin/initos-init"
@@ -366,10 +532,15 @@ build_initrd() {
     STAGING=${out}/staging/initrd
     # Always clean and rebuild staging for initrd to avoid stale files
     rm -rf "${STAGING}"
-    _populate_staging "${STAGING}"
+    _populate_staging "${STAGING}" initrd
 
-    # Link /opt/initos/bin/initos to /init in initrd
-    ln -sf /opt/initos/bin/initos "${STAGING}/init"
+    # /init is the fixed-entry ELF; /opt/initos/bin/initos-initrd remains
+    # the distinct, development-only shell fallback.
+    if [ "${INITOS_BUILD_TEST_PROVISION:-0}" = 1 ]; then
+        # Non-secret test fixture, never copied to production initrd by default.
+        mkdir -p "${STAGING}/etc"
+        printf '%s\n' 'initos-qemu-recovery-fixture' > "${STAGING}/etc/initos-test-password"
+    fi
 
     (cd "${STAGING}" && find . | \
       sort | cpio --quiet --renumber-inodes -o -H newc | gzip \
@@ -405,19 +576,15 @@ build_bin() {
     mkdir -p "${ARTIFACTS}/bin" "${ARTIFACTS}/lib/systemd/system"
     cp "${src}"/sidecar/bin/* "${ARTIFACTS}/bin/"
     cp "${src}"/sidecar/lib/systemd/system/* "${ARTIFACTS}/lib/systemd/system/"
+    mkdir -p "${ARTIFACTS}/share"
+    cp -r "${src}/sidecar/share/." "${ARTIFACTS}/share/"
     cp "${initos_bin}" "${ARTIFACTS}/bin/initos"
-    # cfsctl - composefs-rs CLI (static): repository management (images, gc,
-    # fsck) on hosts. Built from .#cfsctl (crates.io); ships in the sidecar
-    # image next to initos.
-    if [ ! -f "${ARTIFACTS}/bin/cfsctl" ]; then
-        cfsctl_out=$(nix build "${src}/.#cfsctl" --no-link --print-out-paths 2>/dev/null | tail -1 || true)
-        if [ -n "${cfsctl_out}" ] && [ -x "${cfsctl_out}/bin/cfsctl" ]; then
-            cp "${cfsctl_out}/bin/cfsctl" "${ARTIFACTS}/bin/cfsctl"
-            echo "  Added: ${ARTIFACTS}/bin/cfsctl"
-        else
-            echo "WARN: cfsctl build failed - CAS gc/images management unavailable on hosts" >&2
-        fi
-    fi
+    local login_bin
+    login_bin=$(_resolve_runtime_bin initos-login "${INITOS_LOGIN_BIN:-}") || return 1
+    install -m755 "$login_bin" "${ARTIFACTS}/bin/initos-login" || return 1
+    _stage_composefs_tools "${ARTIFACTS}/bin"
+    _stage_nix_composefs "${ARTIFACTS}/bin"
+    _stage_oci_runtime "${ARTIFACTS}/bin"
     chmod 755 "${ARTIFACTS}/bin/"*
 }
 
@@ -426,6 +593,7 @@ build_bin() {
 # 4. Build a test env for qemu validation.
 build_qemu_test() {
     local keys="${src}/prebuilt/testdata/uefi-keys"
+    mkdir -p "${out}/disks"
 
     build_qemu_initos
 
@@ -485,11 +653,13 @@ build_qemu_mount_fixtures() {
         # (img/firmware-light.composefs + img/composefs/objects). Without
         # this the verified boot path fails "light image ... missing".
         rm -rf "${ARTIFACTS}/img/composefs" "${ARTIFACTS}/img/firmware-light.composefs"*
+        mkdir -p "${ARTIFACTS}/img/composefs/objects"
         mkcomposefs --use-epoch --threads=1 \
             --digest-store="${ARTIFACTS}/img/composefs/objects" \
             "${fixture_root}/firmware" "${ARTIFACTS}/img/firmware-light.composefs"
     else
         # Same fallback as tests/run_qemu.sh: pull composefs from the flake deps.
+        mkdir -p "${ARTIFACTS}/img/composefs/objects"
         nix shell "${src}/.#deps" --command \
             mkcomposefs --use-epoch --threads=1 \
             --digest-store="${out}/qemu/composefs-objects" \
@@ -504,29 +674,49 @@ build_qemu_mount_fixtures() {
 }
 
 # 4.1 Pack a STATE rootfs containing all image artifacts.
-# Creates target/qemu/state.ext4 with an img/ subdir.
+# Creates target/qemu/state.ext4 with initos/<slot> payloads and the shared
+# initos/boot-cfs/objects store. The FAT-exported QEMU ESP has no slot id,
+# so by default its payload lives directly under initos/.
 build_qemu_state() {
     local rootfs_img="${ARTIFACTS}/img/initos.erofs"
     local qemu_dir="${out}/qemu"
     local state_staging="${out}/staging/state"
+    local slot="${INITOS_QEMU_SLOT:-}"
+    local payload_dir="${state_staging}/initos"
     local data_img="state.ext4"
     local img_size_bytes img_size_mb state_size_mb
 
-    # Stage img/ contents for the STATE partition
+    if [[ -n "${slot}" ]]; then
+        [[ "${slot}" =~ ^[0-9]+$ ]] || {
+            echo "ERROR: INITOS_QEMU_SLOT must be a numeric slot id" >&2
+            return 1
+        }
+        payload_dir="${payload_dir}/${slot}"
+    fi
+
+    # Artifact img/ is a build layout, not the installed STATE layout.
     rm -rf "${state_staging}"
-    mkdir -p "${state_staging}/img"
-    cp "${rootfs_img}" "${state_staging}/img/initos.erofs"
+    mkdir -p "${payload_dir}"
+    cp "${rootfs_img}" "${payload_dir}/initos.erofs"
 
     # Also copy signed artifacts if they exist (modules, firmware, sigs)
     for f in "${ARTIFACTS}"/img/modules-*.erofs "${ARTIFACTS}"/img/firmware.erofs \
              "${ARTIFACTS}"/img/firmware-light.composefs \
              "${ARTIFACTS}"/img/*.sig; do
-        [ -f "$f" ] && cp "$f" "${state_staging}/img/"
+        [ -f "$f" ] && cp "$f" "${payload_dir}/"
     done
-    # Shared composefs digest store (img/composefs/objects) - the backing
-    # data for firmware-light.composefs at boot.
-    [ -d "${ARTIFACTS}/img/composefs" ] && \
-        cp -a "${ARTIFACTS}/img/composefs" "${state_staging}/img/"
+    if [ -f "${payload_dir}/firmware-light.composefs" ]; then
+        local basedir="boot-cfs/objects"
+        [ -z "${slot}" ] || basedir="../${basedir}"
+        printf '%s\n' "${basedir}" > "${payload_dir}/firmware-light.basedir"
+    fi
+    # Only the firmware closure belongs in the boot CAS. The OS CAS at
+    # /z/composefs is separate and is never staged here.
+    if [ -d "${ARTIFACTS}/img/composefs/objects" ]; then
+        mkdir -p "${state_staging}/initos/boot-cfs"
+        cp -a "${ARTIFACTS}/img/composefs/objects" \
+            "${state_staging}/initos/boot-cfs/objects"
+    fi
 
     img_size_bytes=$(du -sb "${state_staging}" | cut -f1)
     img_size_mb=$(( (img_size_bytes + 1048575) / 1048576 ))
@@ -607,6 +797,23 @@ align_flake_locks() {
     nix flake lock ./linux --reference-lock-file flake.lock
 }
 
+# Remove incremental packaging outputs only; retain signed releases and caches.
+# Signing keys belong outside the disposable output tree (see docs/BUILD.md).
+clean() {
+    rm -rf -- "${out}/artifacts" "${out}/staging" "${out}/qemu" "${out}/disks" "${out}/test_efi"
+}
+
+help() {
+    cat <<'EOF'
+Usage: scripts/build.sh [FUNCTION [ARGS...]]
+  clean
+      Remove incremental packaging outputs, not signed releases or caches.
+      Keep signing keys outside target, in $HOME/.config/initos/signing/<keyid>.
+  build_rust | build_initos | build_boot | build_bin | kernel
+Without arguments: iterative unsigned build and QEMU test images.
+EOF
+}
+
 nix_all() {
     # initos, efi, kernel-cloud, kernel-host, firmware-erofs
     # 
@@ -614,11 +821,12 @@ nix_all() {
     # vm-cloud-profile - pulls initos, kernel-cloud, crosvm, etc.
     # docker-image
     
-    nix build ./linux -o target/result-kernel-host
-    nix build  -o target/result
+    mkdir -p "${out}/nix"
+    nix build ./linux#kernel-host -o "${out}/nix/kernel"
+    nix build path:.#initos-signer -o "${out}/nix/signer"
 
 
-    nix build .#docker-image
+    nix build path:.#docker-image -o "${out}/nix/docker-image"
 
     # nix build .#initos -o target/result-initos
     # nix build .#efi -o target/result-efi
@@ -648,7 +856,7 @@ test() {
 }
 
 if [[ $# -gt 0 ]]; then
-    "$@"
+    case "$1" in --help|-h) help ;; *) "$@" ;; esac
 else
     build_rust
     build_initos

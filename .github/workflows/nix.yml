@@ -118,8 +118,11 @@ jobs:
       - name: Build firmware OCI baseline or bounded delta
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && env.release_signed == 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y jq skopeo umoci
+          for package in ociRegctl ociUmoci; do
+            tool=$(nix build ".#${package}" --no-link --print-out-paths)
+            export PATH="${tool}/bin:$PATH"
+            echo "${tool}/bin" >> "$GITHUB_PATH"
+          done
           owner_lc=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
           image="ghcr.io/${owner_lc}/initos-firmware"
           objects=$(nix build ./linux#firmwareImages --no-link --print-out-paths)/objects
@@ -130,17 +133,17 @@ jobs:
           if curl -fL --retry 3 \
                -o "$base_inventory" \
                https://github.com/${{ github.repository }}/releases/download/signed-rolling/firmware-oci-baseline.objects && \
-             skopeo copy "docker://${image}:baseline" "oci:${layout}:baseline"; then
-            sidecar/bin/initos-firmware-oci delta \
+             regctl image copy "${image}:baseline" "ocidir://${layout}:baseline"; then
+            sidecar/bin/initos-oci delta \
               "$objects" "$base_inventory" "$layout" baseline current "$current_inventory"
-            if sidecar/bin/initos-firmware-oci ratio "$layout" current 20; then
+            if sidecar/bin/initos-oci ratio "$layout" current 20; then
               echo "firmware_oci_rebased=false" >> "$GITHUB_ENV"
             else
               status=$?
               [ "$status" -eq 10 ] || exit "$status"
               chmod -R u+w "$layout" 2>/dev/null || true
               rm -rf "$layout"
-              sidecar/bin/initos-firmware-oci baseline \
+              sidecar/bin/initos-oci baseline \
                 "$objects" "$layout" current "$current_inventory"
               cp "$current_inventory" "$base_inventory"
               echo "firmware_oci_rebased=true" >> "$GITHUB_ENV"
@@ -148,7 +151,7 @@ jobs:
           else
             chmod -R u+w "$layout" 2>/dev/null || true
             rm -rf "$layout"
-            sidecar/bin/initos-firmware-oci baseline \
+            sidecar/bin/initos-oci baseline \
               "$objects" "$layout" current "$current_inventory"
             cp "$current_inventory" "$base_inventory"
             echo "firmware_oci_rebased=true" >> "$GITHUB_ENV"
@@ -160,23 +163,35 @@ jobs:
         run: |
           owner_lc=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
 
+          # Stable publication tags (no timestamp tags):
+          #   initos-signer:latest           - tools-only signer, no kernel
+          #   initos-kernel-artifacts:latest - CPU kernel payload (/opt/kernel-image)
+          # The combined docker-image / docker-signer-kernel-image stay
+          # optional local outputs; they are not published by default.
+          #
           # dockerTools must materialize its archive in the Nix store, but it
           # can be streamed into Docker without a result link or another copy.
-          docker_image=$(nix build .#docker-image --no-link --print-out-paths)
-          docker load < "$docker_image"
-          docker tag initos-signer:latest "ghcr.io/${owner_lc}/initos-signer:latest"
+          tools_image=$(nix build .#docker-signer-tools-image --no-link --print-out-paths)
+          docker load < "$tools_image"
+          docker tag initos-signer-tools:latest "ghcr.io/${owner_lc}/initos-signer:latest"
           docker push "ghcr.io/${owner_lc}/initos-signer:latest"
+
+          # Reuses the result-kernel-host store path built above.
+          kernel_image=$(nix build .#docker-kernel-artifacts-image --no-link --print-out-paths)
+          docker load < "$kernel_image"
+          docker tag initos-kernel-artifacts:latest "ghcr.io/${owner_lc}/initos-kernel-artifacts:latest"
+          docker push "ghcr.io/${owner_lc}/initos-kernel-artifacts:latest"
 
       - name: Push signed firmware OCI artifact
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && env.release_signed == 'true'
         run: |
-          skopeo copy "oci:target/firmware-oci:current" \
-            "docker://${firmware_oci_image}:${GITHUB_SHA}"
-          skopeo copy "oci:target/firmware-oci:current" \
-            "docker://${firmware_oci_image}:latest"
+          regctl image copy "ocidir://target/firmware-oci:current" \
+            "${firmware_oci_image}:${GITHUB_SHA}"
+          regctl image copy "ocidir://target/firmware-oci:current" \
+            "${firmware_oci_image}:latest"
           if [ "${firmware_oci_rebased}" = true ]; then
-            skopeo copy "oci:target/firmware-oci:current" \
-              "docker://${firmware_oci_image}:baseline"
+            regctl image copy "ocidir://target/firmware-oci:current" \
+              "${firmware_oci_image}:baseline"
           fi
 
       - name: Create Release
@@ -190,7 +205,7 @@ jobs:
           make_latest: true
           files: |
             initos-signer.tar.gz
-          body: "Rolling Release containing the InitOS signer for ${{ github.sha }}. Docker image: ghcr.io/costinm/initos-signer:latest"
+          body: "Rolling Release containing the InitOS signer for ${{ github.sha }}. Docker images: ghcr.io/costinm/initos-signer:latest (tools-only) and ghcr.io/costinm/initos-kernel-artifacts:latest (CPU kernel payload); GPU: initos-kernel-artifacts:latest-gpu."
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

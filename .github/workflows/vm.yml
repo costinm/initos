@@ -12,6 +12,8 @@ on:
       - 'vm/**'
       - '.github/workflows/vm.yml'
   workflow_dispatch:
+  schedule:
+    - cron: '23 5 * * 1'
 
 jobs:
   build:
@@ -28,6 +30,7 @@ jobs:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Restore VM kernel NAR cache
+        if: github.event_name != 'schedule'
         continue-on-error: true
         run: |
           curl -fL --retry 3 \
@@ -35,11 +38,18 @@ jobs:
             https://github.com/costinm/initos/releases/download/rolling-release/initos-kernel-cloud.nar
           nix-store --import < "$RUNNER_TEMP/initos-kernel-cloud.nar"
 
+      - name: Refresh VM inputs for weekly build
+        if: github.event_name == 'schedule'
+        run: nix flake update --flake ./vm
+
       - name: Build VM kernel (kernel-cloud)
         run: nix build ./vm#kernel-cloud -o result-kernel-cloud
 
       - name: Build VM tools (hypervisors)
         run: nix build ./vm#vm-tools -o result-vm-tools
+
+      - name: Validate built-in VM drivers
+        run: bash vm/tests/check_kernel_config.sh result-kernel-cloud/opt/ssh-mesh-kernel/config
 
       - name: Build VM scripts (initos-init-vm, vrun)
         run: nix build ./vm#vm-scripts -o result-vm-scripts

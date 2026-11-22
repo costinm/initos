@@ -2,10 +2,12 @@ name: GPU Kernel Build
 
 # NVIDIA is deliberately NOT part of the regular flows: the GPU closure is
 # very slow and large (kernel rebuild + driver modules + ~GB userspace),
-# and most testing uses the normal kernel. GPU keeps the "nix tax" - there
-# is no :gpu signer OCI image; slot payloads are produced here and signed
-# with the protected keys. Reuse or add the docker path back only if GPU
-# hosts become common.
+# and most testing uses the normal kernel. The GPU kernel payload is
+# published as a stable OCI tag - ghcr.io/<owner>/initos-kernel-artifacts:latest-gpu
+# (same /opt/kernel-image layout as the CPU image, with the NVIDIA modules
+# merged and the compute/firmware userspace included) - while the signer
+# image stays common and kernel-free: users sign with the tools-only
+# initos-signer:latest and the kernel payload from the artifacts image.
 
 on:
   schedule:
@@ -62,6 +64,25 @@ jobs:
           do
             grep -qx "$setting" "$kernel_config"
           done
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Stable GPU publication tag: unsigned kernel payload only (opaque,
+      # no dev keys, no signer tools). Reuses the kernel-host-nvidia store
+      # path built above; no separate kernel rebuild for the image.
+      - name: Push GPU kernel artifacts image
+        run: |
+          owner_lc=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          kernel_image=$(nix build .#docker-kernel-artifacts-gpu-image --no-link --print-out-paths)
+          docker load < "$kernel_image"
+          docker tag initos-kernel-artifacts:latest-gpu \
+            "ghcr.io/${owner_lc}/initos-kernel-artifacts:latest-gpu"
+          docker push "ghcr.io/${owner_lc}/initos-kernel-artifacts:latest-gpu"
 
       - name: Package GPU kernel artifacts
         run: |
@@ -144,6 +165,6 @@ jobs:
           files: |
             target/release-gpu/initos-signed-slot-gpu.tar.gz
             target/release-gpu/SHA256SUMS-gpu
-          body: "Signed GPU (kernel-host-nvidia) slot payload for ${{ github.sha }}. Nix-only flow: sign locally with KERNEL_HOST_ATTR=kernel-host-nvidia scripts/build-release.sh; no :gpu OCI signer is published."
+          body: "Signed GPU (kernel-host-nvidia) slot payload for ${{ github.sha }}. Unsigned GPU kernel payload: ghcr.io/${{ github.repository_owner }}/initos-kernel-artifacts:latest-gpu - sign with the tools-only ghcr.io/${{ github.repository_owner }}/initos-signer:latest plus that kernel image (docs/BUILD.md); no GPU signer image is published, the signer is common."
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

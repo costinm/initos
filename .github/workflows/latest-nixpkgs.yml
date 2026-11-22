@@ -32,7 +32,8 @@ jobs:
           # Build the same targets as presubmit, with output symlinks
           nix build .#initos-signer    -o result-signer
           nix build ./linux#kernel-host -o result-kernel-host
-          nix build .#docker-image     -o result-docker-image
+          nix build .#docker-signer-tools-image  -o result-docker-signer-tools
+          nix build .#docker-kernel-artifacts-image -o result-docker-kernel-artifacts
 
       - name: Show refreshed locks
         if: always()
@@ -75,12 +76,16 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Load and Push Docker/OCI image to GHCR
+      - name: Load and Push Docker/OCI images to GHCR
         run: |
           owner_lc=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          docker load -i "$(readlink -f result-docker-image)"
-          docker tag initos-signer:latest "ghcr.io/${owner_lc}/initos-signer:latest"
+          # Same stable split as nix.yml: tools-only signer and CPU kernel payload.
+          docker load -i "$(readlink -f result-docker-signer-tools)"
+          docker tag initos-signer-tools:latest "ghcr.io/${owner_lc}/initos-signer:latest"
           docker push "ghcr.io/${owner_lc}/initos-signer:latest"
+          docker load -i "$(readlink -f result-docker-kernel-artifacts)"
+          docker tag initos-kernel-artifacts:latest "ghcr.io/${owner_lc}/initos-kernel-artifacts:latest"
+          docker push "ghcr.io/${owner_lc}/initos-kernel-artifacts:latest"
 
       - name: Create Rolling Release
         uses: softprops/action-gh-release@v2
@@ -94,6 +99,6 @@ jobs:
             initos-signer.tar.gz
             initos-kernel-host.nar
             initos-kernel-host.tar.gz
-          body: "Rolling Release built against latest Nixpkgs. Docker image: ghcr.io/costinm/initos-signer:latest"
+          body: "Rolling Release built against latest Nixpkgs. Docker images: ghcr.io/costinm/initos-signer:latest (tools-only) and ghcr.io/costinm/initos-kernel-artifacts:latest (CPU kernel payload)."
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

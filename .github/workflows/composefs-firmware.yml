@@ -20,7 +20,19 @@ jobs:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install OCI tools
-        run: sudo apt-get update && sudo apt-get install -y jq skopeo umoci
+        run: |
+          for package in ociRegctl ociUmoci composefsTools; do
+            tool=$(nix build ".#${package}" --no-link --print-out-paths)
+            echo "${tool}/bin" >> "$GITHUB_PATH"
+          done
+
+      - name: Test firmware OCI transport
+        run: |
+          tool=$(nix build .#ociCrane --no-link --print-out-paths)
+          verity=$(nix build --impure --expr \
+            'let f = builtins.getFlake (toString ./.); p = import f.inputs.nixpkgs { system = "x86_64-linux"; }; in p.pkgsStatic.fsverity-utils' \
+            --no-link --print-out-paths)
+          PATH="${verity}/bin:${tool}/bin:$PATH" bash tests/test_oci.sh
 
       - name: Build composefs-rs firmware CAS OCI baseline or bounded delta
         run: |
@@ -38,17 +50,17 @@ jobs:
           current_inventory=target/firmware-cfs-current.objects
           if curl -fL --retry 3 -o "$base_inventory" \
                "https://github.com/${{ github.repository }}/releases/download/composefs-rolling/firmware-cfs-baseline.objects" && \
-             skopeo copy "docker://${image}:baseline" "oci:${layout}:baseline"; then
-            sidecar/bin/initos-firmware-oci delta \
+             regctl image copy "${image}:baseline" "ocidir://${layout}:baseline"; then
+            sidecar/bin/initos-oci delta \
               "$objects" "$base_inventory" "$layout" baseline current "$current_inventory"
-            if sidecar/bin/initos-firmware-oci ratio "$layout" current 20; then
+            if sidecar/bin/initos-oci ratio "$layout" current 20; then
               echo "rebased=false" >> "$GITHUB_ENV"
             else
               status=$?
               [ "$status" -eq 10 ] || exit "$status"
               chmod -R u+w "$layout" 2>/dev/null || true
               rm -rf "$layout"
-              sidecar/bin/initos-firmware-oci baseline \
+              sidecar/bin/initos-oci baseline \
                 "$objects" "$layout" current "$current_inventory"
               cp "$current_inventory" "$base_inventory"
               echo "rebased=true" >> "$GITHUB_ENV"
@@ -56,7 +68,7 @@ jobs:
           else
             chmod -R u+w "$layout" 2>/dev/null || true
             rm -rf "$layout"
-            sidecar/bin/initos-firmware-oci baseline \
+            sidecar/bin/initos-oci baseline \
               "$objects" "$layout" current "$current_inventory"
             cp "$current_inventory" "$base_inventory"
             echo "rebased=true" >> "$GITHUB_ENV"
@@ -72,10 +84,10 @@ jobs:
 
       - name: Push composefs CAS artifact
         run: |
-          skopeo copy "oci:target/firmware-cfs-oci:current" "docker://${image}:${GITHUB_SHA}"
-          skopeo copy "oci:target/firmware-cfs-oci:current" "docker://${image}:latest"
+          regctl image copy "ocidir://target/firmware-cfs-oci:current" "${image}:${GITHUB_SHA}"
+          regctl image copy "ocidir://target/firmware-cfs-oci:current" "${image}:latest"
           if [ "${rebased}" = true ]; then
-            skopeo copy "oci:target/firmware-cfs-oci:current" "docker://${image}:baseline"
+            regctl image copy "ocidir://target/firmware-cfs-oci:current" "${image}:baseline"
           fi
 
       - name: Publish composefs baseline inventory
