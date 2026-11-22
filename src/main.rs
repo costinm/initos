@@ -1,7 +1,12 @@
 //! initos — Unified init tool: TPM2 unseal, fscrypt, verified boot, image mount.
 //!
 //! Subcommands:
-//!   (no args)              As PID 1: full boot sequence. Otherwise: unseal.
+//!   (no args)              As PID 1: full boot sequence. Otherwise: help.
+//!   init-c [STATE]         Provision/resume fscrypt STATE, age recovery and
+//!                          TPM sealing (default STATE: /z)
+//!   console-login [--user NAME]  Password-authenticated /dev/console shell;
+//!                          default root recovery, --user drops to an
+//!                          existing account after authentication
 //!   unseal [--dev|--secure] [--handle HANDLE]
 //!                          Unseal TPM2 key via PCR SHA256:7 policy
 //!   lock_tpm               Extend PCR 7 to prevent further unsealing
@@ -15,6 +20,8 @@
 //!   boot                   Full initrd boot sequence (mount, verify, switch_root)
 //!   mount <IMG> <DIR>      Verify verity SHA matches the .sig, and loop-mount an image
 //!   verify <IMG>           Verify fsverity digest + .sig signature of an image
+//!   verity-enable <DIR>    Enable fs-verity on every digest-named object
+//!   verity-provision <DIR> Trusted install: enable only, without digest checks
 //!   efi                    Read EFI variables (SecureBoot, BootCurrent, db)
 //!   encrypt [ARGS]         Encrypt stdin using age to x25519 recipients (args).
 //!   decrypt [FILE] [-i KEY] [-o OUT]
@@ -36,14 +43,36 @@ use std::process;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let result = if args.len() < 2 {
-        // No args: PID 1 → boot, otherwise unseal
+        // No args: PID 1 → boot, otherwise help
         if process::id() == 1 {
             initos::boot::cmd_boot()
         } else {
-            cmd_unseal(detect_seal_mode(), None)
+            initos::cmd::print_help();
+            Ok(())
         }
     } else {
         match args[1].as_str() {
+            "init-c" => {
+                if args.len() > 3 {
+                    eprintln!("Usage: initos init-c [STATE]");
+                    process::exit(1);
+                }
+                initos::boot::detect_verified_boot_strict().and_then(|secure| {
+                    initos::state::init_c(
+                        std::path::Path::new(args.get(2).map(String::as_str).unwrap_or("/z")),
+                        secure,
+                    )
+                })
+            }
+            // Compatibility for operator/policy callers of the old CLI.
+            // Only initos-login implements authentication.
+            "console-login" => {
+                use std::os::unix::process::CommandExt;
+                Err(std::process::Command::new("/opt/initos/bin/initos-login")
+                    .args(&args[2..])
+                    .exec()
+                    .into())
+            }
             "unseal" => match parse_unseal_args(&args[2..]) {
                 Ok((mode, handle)) => cmd_unseal(mode, handle),
                 Err(e) => {
@@ -97,6 +126,13 @@ fn main() {
                     process::exit(1);
                 }
                 cmd_verify(&args[2])
+            }
+            "verity-provision" => {
+                if args.len() != 3 {
+                    eprintln!("Usage: initos verity-provision <OBJECTS_DIR>");
+                    process::exit(1);
+                }
+                initos::verity::provision_tree(std::path::Path::new(&args[2])).map_err(Into::into)
             }
             "verity-enable" => {
                 if args.len() < 3 {

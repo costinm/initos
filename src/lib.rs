@@ -11,6 +11,8 @@ pub mod fscrypt;
 #[cfg(not(target_os = "uefi"))]
 pub mod mount;
 #[cfg(not(target_os = "uefi"))]
+pub mod state;
+#[cfg(not(target_os = "uefi"))]
 pub mod tpm2;
 #[cfg(not(target_os = "uefi"))]
 pub mod verify;

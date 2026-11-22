@@ -75,6 +75,24 @@ pub fn open() -> Result<File, Box<dyn std::error::Error>> {
         .map_err(|e| format!("failed to open {}: {}", TPM_DEVICE, e).into())
 }
 
+/// Check a persistent object without evicting or modifying it.
+pub fn object_exists(
+    dev: &mut (impl Read + Write),
+    handle: u32,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let mut cmd = vec![0u8; 14];
+    write_header(&mut cmd, TPM_ST_NO_SESSIONS, 14, 0x0000_0173); // ReadPublic
+    put_u32(&mut cmd, 10, handle);
+    let rsp = tpm_transact(dev, &cmd)?;
+    let rc = get_u32(&rsp, 6);
+    // TPM_RC_HANDLE, first handle (format-one parameter/handle index).
+    if rc == 0x18b {
+        return Ok(false);
+    }
+    check_response(&rsp, "ReadPublic")?;
+    Ok(true)
+}
+
 /// Send TPM2_Startup(Clear). Needed for swtpm and some TPM initialization flows.
 pub fn startup(dev: &mut (impl Read + Write)) -> Result<(), Box<dyn std::error::Error>> {
     let cmd_size: u32 = 10 + 2;

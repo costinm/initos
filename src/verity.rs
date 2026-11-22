@@ -90,7 +90,67 @@ pub fn enable_verity_fd(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// Provision trusted installer objects without measuring or authenticating them.
+pub fn provision_tree(path: &Path) -> io::Result<()> {
+    provision_tree_with(path, &mut |file| match enable_verity_fd(file) {
+        // Linux reports EEXIST when this inode already has verity enabled.
+        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => Ok(()),
+        result => result,
+    })
+}
+
+fn provision_tree_with(
+    path: &Path,
+    enable: &mut impl FnMut(&File) -> io::Result<()>,
+) -> io::Result<()> {
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            provision_tree_with(&entry.path(), enable)?;
+        } else if kind.is_file() {
+            enable(&File::open(entry.path())?)?;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("not a regular object: {}", entry.path().display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Format a digest as a hex string (matches fsverity tooling output).
 pub fn digest_to_hex(digest: &[u8]) -> String {
     digest.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+#[cfg(test)]
+mod provision_tests {
+    use super::*;
+
+    #[test]
+    fn trusted_tree_does_not_require_digest_names_or_measurement() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("nested")).unwrap();
+        std::fs::write(dir.path().join("nested/arbitrary-name"), b"trusted").unwrap();
+        let mut count = 0;
+        provision_tree_with(dir.path(), &mut |_| {
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn provisioning_failure_is_not_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("object"), b"trusted").unwrap();
+        let error = provision_tree_with(dir.path(), &mut |_| {
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+    }
 }

@@ -10,6 +10,60 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateFeatures {
+    pub encrypt: bool,
+    pub verity: bool,
+}
+
+/// Inspect filesystem capabilities before mounting, without changing STATE.
+/// These flags are distinct from an inode's fscrypt policy/fs-verity state.
+pub fn read_state_features(device: &Path) -> io::Result<StateFeatures> {
+    let mut file = File::open(device)?;
+    let mut superblock = [0u8; 104];
+    file.seek(SeekFrom::Start(1024))?;
+    file.read_exact(&mut superblock)?;
+    if superblock[56..58] != [0x53, 0xef] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "STATE has no ext superblock",
+        ));
+    }
+    let incompat = u32::from_le_bytes(superblock[96..100].try_into().unwrap());
+    let ro_compat = u32::from_le_bytes(superblock[100..104].try_into().unwrap());
+    Ok(StateFeatures {
+        encrypt: incompat & 0x10000 != 0,
+        verity: ro_compat & 0x8000 != 0,
+    })
+}
+
+#[cfg(test)]
+mod state_feature_tests {
+    use super::*;
+
+    #[test]
+    fn feature_probe_is_read_only_and_does_not_confuse_missing_with_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("STATE");
+        for (encrypt, verity) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut bytes = vec![0u8; 2048];
+            bytes[1080..1082].copy_from_slice(&[0x53, 0xef]);
+            bytes[1120..1124]
+                .copy_from_slice(&(if encrypt { 0x10000u32 } else { 0 }).to_le_bytes());
+            bytes[1124..1128].copy_from_slice(&(if verity { 0x8000u32 } else { 0 }).to_le_bytes());
+            fs::write(&image, &bytes).unwrap();
+            assert_eq!(
+                read_state_features(&image).unwrap(),
+                StateFeatures { encrypt, verity }
+            );
+            assert_eq!(fs::read(&image).unwrap(), bytes);
+            assert!(!dir.path().join("c").exists());
+        }
+        fs::write(&image, vec![0; 2048]).unwrap();
+        assert!(read_state_features(&image).is_err());
+    }
+}
+
 /// Mount a pseudo-filesystem (proc, sysfs, devtmpfs).
 ///
 /// # Arguments

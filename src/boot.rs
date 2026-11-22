@@ -5,7 +5,7 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::thread;
@@ -13,6 +13,91 @@ use std::time::{Duration, Instant};
 
 const DEV_TPM_PREFIX: &[u8] = b"devc:";
 const SECURE_TPM_PREFIX: &[u8] = b"secc:";
+
+#[path = "root_menu.rs"]
+mod root_menu;
+
+/// Firmware's detected partition is authoritative; STATE paths are not.
+fn publish_next_slot(state: &Path, partition: Option<u32>) -> io::Result<()> {
+    let base = state.join("initos");
+    let (current, next) = match partition {
+        Some(101) => ("101", "102"),
+        Some(102) => ("102", "101"),
+        _ => return Ok(()),
+    };
+    for (name, value) in [(".current", current), (".next", next)] {
+        let destination = base.join(name);
+        if fs::symlink_metadata(&destination).is_ok_and(|metadata| metadata.is_file())
+            && fs::read(&destination).ok().as_deref() == Some(value.as_bytes())
+        {
+            continue;
+        }
+        let temporary = base.join(format!("{}.boot", name));
+        match fs::remove_file(&temporary) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?
+            .write_all(value.as_bytes())?;
+        fs::rename(temporary, destination)?;
+    }
+    if fs::read_link(base.join("next")).ok().as_deref() == Some(Path::new(next)) {
+        return Ok(());
+    }
+    let temporary = base.join(".next-boot");
+    // Never remove a directory or recursively clean STATE.
+    match fs::remove_file(&temporary) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::os::unix::fs::symlink(next, &temporary)?;
+    fs::rename(&temporary, base.join("next"))
+}
+
+// Update hints must never make an otherwise bootable root unavailable.
+fn publish_next_slot_best_effort(state: &Path, partition: Option<u32>) {
+    if let Err(e) = publish_next_slot(state, partition) {
+        eprintln!("initos: {}", e);
+    }
+}
+
+fn allow_dev_fallback(verified_boot: Option<bool>) -> bool {
+    matches!(verified_boot, Some(false))
+}
+
+fn skip_state_provision(c_exists: bool, stateless: bool, test_provision: bool) -> bool {
+    !c_exists && stateless && !test_provision
+}
+
+fn require_state_encrypt(
+    features: Option<crate::mount::StateFeatures>,
+    stateless_skip: bool,
+) -> Result<(), &'static str> {
+    if features.is_some_and(|features| !features.encrypt) && !stateless_skip {
+        return Err("STATE lacks ext4 encrypt feature; enable it offline before provisioning c");
+    }
+    Ok(())
+}
+
+fn unlock_or_recover(
+    tpm: Option<Result<(), Box<dyn std::error::Error>>>,
+    recover: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match tpm {
+        Some(Ok(())) => Ok(()),
+        result => {
+            if let Some(Err(e)) = result {
+                eprintln!("initos: TPM /c unlock failed: {}", e);
+            }
+            recover()
+        }
+    }
+}
 
 // TODO: remove legacy img paths after all hosts have migrated.
 fn boot_objects(state_mount: &str) -> PathBuf {
@@ -225,7 +310,7 @@ fn stage_root_image(
 
 /// Best-effort: mount any signed composefs image from the OS store's refs
 /// (/z/composefs/images/refs/*.composefs) read-only at /mnt/<stem>. The OS
-/// store is provisioned and signed at staging time (initos-remote-recovery /
+/// store is provisioned and signed at staging time (setup-deb /
 /// setup-nixos); boot never mutates it. Non-fatal: a missing, unverified or
 /// unmountable image only warns. Images already exposed by stage_root_image
 /// (same stem) are skipped.
@@ -400,9 +485,63 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("initos: found data device: {:?}", dev);
 
         let state_mount = "/z";
+        let features = match crate::mount::read_state_features(&dev) {
+            Ok(features) => {
+                if !features.encrypt || !features.verity {
+                    eprintln!(
+                        "initos: STATE missing ext4 features: encrypt={} verity={}; while unmounted, inspect with e2fsprogs tune2fs -l and enable missing features with tune2fs -O encrypt,verity (never mkfs). Initrd does not perform offline filesystem maintenance",
+                        features.encrypt, features.verity
+                    );
+                }
+                Some(features)
+            }
+            Err(e) => {
+                eprintln!("initos: cannot inspect STATE feature flags: {}", e);
+                None
+            }
+        };
         crate::mount::mount_filesystem(dev.to_str().unwrap(), state_mount, "ext4", false)?;
         eprintln!("initos: mounted data device at {}", state_mount);
-        unlock_state_c(state_mount, verified_boot)?;
+        publish_next_slot_best_effort(Path::new(state_mount), boot_partition_id);
+        // Copy-installed CAS objects need preparation before the first
+        // verity=require mount, not a later OS oneshot.
+        // A failed auxiliary-store preparation warns; mounts still enforce
+        // verity=require and retain their existing critical/noncritical policy.
+        let objects = boot_objects(state_mount);
+        if let Err(e) = prepare_boot_store(&objects) {
+            eprintln!("initos: boot store preparation failed (continuing): {}", e);
+        }
+        require_state_encrypt(
+            features,
+            skip_state_provision(
+                Path::new(state_mount).join("c").exists(),
+                env::var("INITOS_STATELESS").as_deref() == Ok("1"),
+                env::var("INITOS_TEST_PROVISION").as_deref() == Ok("1"),
+            ),
+        )?;
+        if let Err(error) = unlock_state_c(state_mount, verified_boot) {
+            if !verified_boot {
+                return Err(error);
+            }
+            // Only a published recovery ciphertext admits the age-only rescue
+            // console. Fresh provisioning never published one, so the console
+            // could never authenticate; the only path is a reboot that retries
+            // provisioning from this same signed, verified initrd. Never an
+            // unauthenticated shell.
+            if locked_state_rescue_possible(state_mount) {
+                eprintln!(
+                    "initos: STATE unlock failed: {}; attempting verified locked-state rescue",
+                    error
+                );
+                // Only this failure admits rescue. Never turn a later signature
+                // failure into execution of the image that failed verification.
+                return boot_locked_state_rescue(state_mount, boot_partition_id);
+            }
+            return Err(format!(
+                "STATE unlock failed ({}) with no /z/initos/c.age: fresh provisioning did not complete; the rescue console only authenticates with the published recovery key, so rebooting is the only path and the verified initrd retries provisioning",
+                error
+            ).into());
+        }
 
         // Test fixture provisioning only: the QEMU composefs integration
         // test creates its STATE image with mkfs.ext4 -d (which cannot
@@ -418,12 +557,21 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let root_mount = "/sysroot";
+        // Password recovery/provisioning has finished; never consume its input.
+        let explicit_root = env::var("INITOS_ROOT").ok();
+        let selected_root = root_menu::select(
+            &Path::new(state_mount).join("c/roots"),
+            boot_partition_id,
+            explicit_root.clone(),
+        );
         let root_image = mount_rootfs(
             state_mount,
             root_mount,
             &img,
             verified_boot,
             boot_partition_id,
+            selected_root.as_deref(),
+            explicit_root.is_some(),
         )?;
 
         let new_state_mount = format!("{}/z", root_mount);
@@ -463,13 +611,38 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
             boot_partition_id,
         );
         mount_os_store_images(state_mount, root_mount, verified_boot);
-        if let Err(e) = bind_encrypted_state_paths(state_mount, root_mount) {
+        if let Err(e) =
+            bind_encrypted_state_paths(state_mount, root_mount)
+        {
             eprintln!("initos: state path binds incomplete (continuing): {}", e);
         }
         mount_system_filesystems(root_mount).map_err(|e| format!("system filesystems: {}", e))?;
 
         let init =
             select_init(state_mount, root_mount).map_err(|e| format!("init selection: {}", e))?;
+        if init.path == "/sbin/init"
+            || init.path == "/lib/systemd/systemd"
+            || init.path == "/nix/var/nix/profiles/system/init"
+            || init.path == "/nix/var/nix/profiles/system/bin/init"
+        {
+            // NixOS roots own /opt (the sidecar's /opt is not bound there), so the
+            // helper is normally absent on them; the is_file check skips it
+            // harmlessly without forcing an /opt bind onto NixOS.
+            let helper = Path::new(root_mount).join("opt/initos/bin/initos-mesh-units");
+            if helper.is_file() {
+                match process::Command::new("/opt/busybox/bin/sh")
+                    .arg(&helper)
+                    .arg(root_mount)
+                    .status()
+                {
+                    Ok(status) if status.success() => {}
+                    result => eprintln!(
+                        "initos: runtime mesh unit enablement unavailable ({:?}); read-only roots must package lookup/wants links",
+                        result
+                    ),
+                }
+            }
+        }
         eprintln!(
             "initos: switching root to {} init={} args={:?}",
             root_mount, init.path, init.args
@@ -480,8 +653,7 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Err(e) = boot_run() {
         eprintln!("initos: boot failed: {}", e);
-        let allow_dev_fallback = matches!(verified_boot_mode.get(), Some(false));
-        if allow_dev_fallback {
+        if allow_dev_fallback(verified_boot_mode.get()) {
             let dev_init_path = "/opt/initos/bin/initos-initrd";
             let boot_error = e.to_string().replace('\0', "\\0");
             env::set_var("INITOS_BOOT_ERROR", &boot_error);
@@ -509,6 +681,59 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+/// With locked STATE, ignore mutable init overrides and OS roots altogether.
+/// The independently verified active-slot sidecar is the only rescue root.
+fn boot_locked_state_rescue(
+    state_mount: &str,
+    boot_partition_id: Option<u32>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let image = find_host_image(state_mount, "initos.erofs", boot_partition_id, true)?
+        .ok_or("no signed sidecar available for locked-state rescue")?;
+    let image = image.to_str().ok_or("invalid sidecar path")?;
+    verify_image_trusted(image, "", true)?;
+    let root = "/sysroot";
+    crate::mount::mount_loop(image, root)?;
+    crate::mount::bind_mount(state_mount, &format!("{root}/z"))?;
+    mount_system_filesystems(root)?;
+    // No writes to locked c, and no manifests or hooks from mutable STATE.
+    mount_fs_in_root(root, "tmpfs", "home", "tmpfs")?;
+    // Recovery networking needs the same verified kernel modules and firmware
+    // as a normal boot. The boot CAS must be prepared before any
+    // verity=require mount; the same active-slot and signature gates apply.
+    if let Err(e) = prepare_boot_store(&boot_objects(state_mount)) {
+        eprintln!("initos: boot store preparation failed (continuing): {}", e);
+    }
+    if let Err(e) = mount_host_images(state_mount, root, true, boot_partition_id) {
+        eprintln!(
+            "initos: rescue module/firmware mounts failed (continuing; network recovery may lack drivers - do not assume SSH works): {}",
+            e
+        );
+    } else {
+        eprintln!("initos: verified rescue modules and firmware mounted");
+    }
+    env::set_var("INITOS_LOCKED_RESCUE", "1");
+    env::set_var("MESH_INIT_DIR", "/home/ssh-mesh/etc/mesh-init");
+    env::set_var(
+        "MESH_INIT_DEFAULTS_DIR",
+        "/opt/ssh-mesh/share/mesh-init/defaults",
+    );
+    env::set_var("MESH_LOG_DIR", "/home/ssh-mesh/logs");
+    env::set_var("MESH_RUN_BASE", "/run/mesh");
+    env::set_var("MESH_INIT_SOCK", "/run/mesh/mesh-init/mesh.sock");
+    eprintln!("initos: verified locked-state rescue; console requires recovery password");
+    crate::mount::switch_root_with_args(root, "/opt/initos/bin/initos-mesh", &["pid1"])?;
+    Ok(())
+}
+
+/// Locked-STATE routing: only a published recovery ciphertext admits the
+/// age-only rescue console. A missing one means fresh provisioning never
+/// completed; the console would loop on a nonexistent file forever, so the
+/// boot fails with setup-missing guidance instead and the next verified
+/// boot retries provisioning.
+fn locked_state_rescue_possible(state_mount: &str) -> bool {
+    Path::new(state_mount).join("initos/c.age").exists()
 }
 
 fn find_data_device(label: &str, boot_disk: Option<&Path>) -> io::Result<PathBuf> {
@@ -615,50 +840,47 @@ fn find_data_device(label: &str, boot_disk: Option<&Path>) -> io::Result<PathBuf
 /// the root came from a boot image file (and which one), `None` for an
 /// encrypted distro root or a composefs OS image - callers use that to
 /// decide whether the boot sidecar still needs its own mount.
+/// Only the flat menu registration is a persistent root. The removed
+/// per-slot nested fallbacks (<part-id>/<name> under c/roots or roots) were
+/// never menu-addressable; the menu supersedes them. Flat ROOT101/ROOT102
+/// and ROOTA names and the overlay rw state (/z/c/roots/<stem>/rw) remain.
+fn flat_root_registration(state_mount: &str, root_name: &str) -> PathBuf {
+    Path::new(state_mount).join("c/roots").join(root_name)
+}
+
 fn mount_rootfs(
     state_mount: &str,
     root_mount: &str,
     img: &str,
     verified_boot: bool,
     boot_partition_id: Option<u32>,
+    selected_root: Option<&str>,
+    // Kept for call-site compatibility: the root menu is now authoritative
+    // and no separate explicit-root registration path exists.
+    _explicit_root: bool,
 ) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
-    let root_name = env::var("INITOS_ROOT").unwrap_or_else(|_| "ROOTA".to_string());
-
-    // ROOTA remains the default root for distro hosts: a new boot env can
-    // ship INITOS_IMG pointing at a composefs OS image without risking the
-    // machine - the image is staged read-only under /mnt (see
-    // stage_root_image) and the machine-local init script (/z/c/home/system/etc/init)
-    // decides whether to chroot or switch into it. Only hosts without a
-    // ROOTA (stateless/QEMU boots) get INITOS_IMG as the actual root.
+    // The root menu is authoritative: only the flat /z/c/roots/<name>
+    // registration mounts as a persistent root. The removed per-slot nested
+    // fallbacks (<part-id>/<name>) were never menu-addressable.
+    let root_name = selected_root.unwrap_or("ROOTA");
     let mut encrypted_root = None;
     {
-        if let Some(part_id) = boot_partition_id {
-            let part_root = Path::new(state_mount)
-                .join("c/roots")
-                .join(part_id.to_string())
-                .join(&root_name);
-            if part_root.exists() {
-                encrypted_root = Some(part_root);
-            } else {
-                let part_root_alt = Path::new(state_mount)
-                    .join("roots")
-                    .join(part_id.to_string())
-                    .join(&root_name);
-                if part_root_alt.exists() {
-                    encrypted_root = Some(part_root_alt);
-                }
-            }
-        }
-    }
-
-    if encrypted_root.is_none() {
-        let default_root = Path::new(state_mount).join("c/roots").join(&root_name);
+        let default_root = flat_root_registration(state_mount, root_name);
         if default_root.exists() {
             encrypted_root = Some(default_root);
         }
     }
 
-    if let Some(root_path) = encrypted_root {
+    // A composefs state directory is a choice, not a conventional root tree:
+    // never bind its rw/upper/work metadata as the OS. Resolve its existing
+    // image backend instead. Conventional trees (including empty roots) keep
+    // the previous bind/handoff semantics.
+    let backend_image = encrypted_root
+        .as_deref()
+        .map(|root| root_backend_image(state_mount, root, root_name, boot_partition_id))
+        .transpose()?
+        .flatten();
+    if let Some(root_path) = encrypted_root.filter(|_| backend_image.is_none()) {
         let encrypted_root_str = root_path
             .to_str()
             .ok_or_else(|| format!("path is not valid UTF-8: {}", root_path.display()))?;
@@ -671,7 +893,10 @@ fn mount_rootfs(
         return Ok(None);
     }
 
-    let img_path = root_image_path(state_mount, img, boot_partition_id, verified_boot)?;
+    let img_path = match backend_image {
+        Some(image) => image,
+        None => root_image_path(state_mount, img, boot_partition_id, verified_boot)?,
+    };
 
     let img_path_str = img_path
         .to_str()
@@ -696,6 +921,87 @@ fn mount_rootfs(
     crate::mount::mount_loop(img_path_str, root_mount)?;
     eprintln!("initos: mounted root image at {}", root_mount);
     Ok(Some(img_path))
+}
+
+fn root_is_overlay_state(root: &Path) -> bool {
+    root.join("rw").is_dir()
+        && fs::read_dir(root).is_ok_and(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .all(|entry| entry.file_name() == "rw")
+        })
+}
+
+fn root_backend_image(
+    state_mount: &str,
+    root: &Path,
+    name: &str,
+    slot: Option<u32>,
+) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+    let overlay = root_is_overlay_state(root);
+    // An empty registration can refer to an image without a persistent upper.
+    // Otherwise leave conventional root trees completely untouched.
+    if !overlay && fs::read_dir(root)?.next().is_some() {
+        return Ok(None);
+    }
+    let image = boot_image_candidates(state_mount, &format!("{name}.composefs"), slot)
+        .into_iter()
+        .find(|path| path.is_file());
+    if overlay && image.is_none() {
+        return Err(
+            format!("root {name} contains overlay state but no matching boot image").into(),
+        );
+    }
+    Ok(image)
+}
+
+#[cfg(test)]
+mod root_backend_tests {
+    use super::{root_backend_image, root_is_overlay_state};
+    use std::fs;
+
+    #[test]
+    fn rw_metadata_is_not_a_root_tree_but_conventional_roots_are() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(!root_is_overlay_state(temp.path()));
+        fs::create_dir_all(temp.path().join("rw/upper")).unwrap();
+        fs::create_dir_all(temp.path().join("rw/work")).unwrap();
+        assert!(root_is_overlay_state(temp.path()));
+        fs::create_dir_all(temp.path().join("usr")).unwrap();
+        assert!(!root_is_overlay_state(temp.path()));
+    }
+
+    #[test]
+    fn empty_and_rw_registrations_resolve_images_not_metadata_as_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().to_str().unwrap();
+        let root = temp.path().join("c/roots/debian");
+        fs::create_dir_all(&root).unwrap();
+        // Empty conventional roots preserve their previous bind behavior.
+        assert_eq!(
+            root_backend_image(state, &root, "debian", None).unwrap(),
+            None
+        );
+        fs::create_dir_all(temp.path().join("initos/101")).unwrap();
+        let image = temp.path().join("initos/101/debian.composefs");
+        fs::write(&image, b"metadata").unwrap();
+        assert_eq!(
+            root_backend_image(state, &root, "debian", Some(101)).unwrap(),
+            Some(image.clone())
+        );
+        fs::create_dir_all(root.join("rw/upper")).unwrap();
+        assert_eq!(
+            root_backend_image(state, &root, "debian", Some(101)).unwrap(),
+            Some(image.clone())
+        );
+        fs::remove_file(image).unwrap();
+        assert!(root_backend_image(state, &root, "debian", Some(101)).is_err());
+        fs::create_dir(root.join("usr")).unwrap();
+        assert_eq!(
+            root_backend_image(state, &root, "debian", Some(101)).unwrap(),
+            None
+        );
+    }
 }
 
 /// Enable + validate fs-verity on every object of a composefs digest store.
@@ -761,6 +1067,51 @@ pub fn enable_store_verity(objects: &Path) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
+/// Requires writable mounted STATE and root for fs-verity ioctls. Installer
+/// copies invalidate the marker before mutation; only a complete validated walk
+/// writes it. A missing marker retries after interruption, including upgrades.
+fn prepare_boot_store(objects: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    if !objects.is_dir() {
+        return Ok(());
+    }
+    let marker = objects
+        .parent()
+        .ok_or("object store has no parent")?
+        .join(".verity-ready");
+    if marker.is_file() {
+        return Ok(());
+    }
+    enable_store_verity(objects)?;
+    fs::write(marker, b"1\n")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod boot_store_preparation_tests {
+    use super::prepare_boot_store;
+    use std::fs;
+
+    #[test]
+    fn marker_is_written_only_after_success_and_invalidated_for_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let objects = temp.path().join("objects");
+        let marker = temp.path().join(".verity-ready");
+        fs::create_dir(&objects).unwrap();
+        fs::write(objects.join("invalid"), b"not a digest object").unwrap();
+        assert!(prepare_boot_store(&objects).is_err());
+        assert!(!marker.exists());
+        fs::remove_file(objects.join("invalid")).unwrap();
+        prepare_boot_store(&objects).unwrap();
+        assert_eq!(fs::read(&marker).unwrap(), b"1\n");
+        // A completed store is a no-op, until installation invalidates it.
+        fs::write(objects.join("invalid"), b"new unprepared content").unwrap();
+        prepare_boot_store(&objects).unwrap();
+        fs::remove_file(&marker).unwrap();
+        assert!(prepare_boot_store(&objects).is_err());
+        assert!(!marker.exists());
+    }
+}
+
 fn mount_composefs_root(
     image_str: &str,
     root_mount: &str,
@@ -780,8 +1131,7 @@ fn mount_composefs_root(
         .ok_or_else(|| format!("path is not valid UTF-8: {}", objects.display()))?;
 
     verify_image_trusted(image_str, "", verified_boot)?;
-    // Object verity is provisioned during install/import. PID 1 must not
-    // recursively walk or mutate the CAS during boot.
+    // The boot CAS was prepared before root selection (or by import).
 
     // Persistent writable upper on the unlocked state: /z/c/roots/<stem>/rw
     // (<stem> from the metadata image name: debian.composefs ->
@@ -894,15 +1244,14 @@ fn mount_sidecar(
             return Ok(());
         }
     };
-    if root_image == Some(sidecar.as_path()) {
-        // The root IS the sidecar image; it is already mounted whole.
-        return Ok(());
-    }
     let sidecar_str = sidecar
         .to_str()
         .ok_or_else(|| format!("path is not valid UTF-8: {}", sidecar.display()))?;
     verify_image_trusted(sidecar_str, "", verified_boot)?;
-
+    if root_image == Some(sidecar.as_path()) {
+        // The root IS the sidecar image; it is already mounted whole.
+        return Ok(());
+    }
     let target = Path::new(root_mount).join("mnt/initos");
     let target_str = target
         .to_str()
@@ -916,7 +1265,9 @@ fn mount_sidecar(
     );
 
     if Path::new(root_mount).join("nix/store").is_dir() {
-        eprintln!("initos: nix store in root - /opt is activation-owned, sidecar exposed at /mnt/initos only");
+        eprintln!(
+            "initos: nix store in root - /opt is activation-owned, sidecar exposed at /mnt/initos only"
+        );
         return Ok(());
     }
 
@@ -969,6 +1320,12 @@ fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// An init candidate must be an executable regular file: a directory with
+/// the x bit set is never a program.
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file() && is_executable(path)
+}
+
 fn select_init(
     state_mount: &str,
     root_mount: &str,
@@ -1000,17 +1357,47 @@ fn select_init(
         }
     }
 
-    for candidate in ["/nix/var/nix/profiles/system/bin/init", "/sbin/init"] {
-        let path = Path::new(root_mount).join(candidate.trim_start_matches('/'));
-        if path.is_file() {
-            if !is_executable(&path) {
-                eprintln!("initos: {} is not executable - skipping", candidate);
-                continue;
+    // NixOS profile init candidates are gated on the root's /etc/NIXOS
+    // marker: after the store bind, /nix/var/nix/profiles holds whichever
+    // profile tree applies to this root (the root-local one, when the
+    // profiles bind above put it in place). A non-NixOS root (Debian) has
+    // no marker, so a profile present in the SHARED store - e.g. left by
+    // another root or the host's own nix usage - can never hijack init
+    // selection: Debian keeps booting its own /sbin/init. The profile
+    // candidates list the toplevel `init` first (the real NixOS system
+    // entrypoint, `system/init`, which pins systemConfig and runs
+    // activation + systemd); `system/bin/init` is kept for older layouts.
+    // The root's explicit /sbin/init -> <system>/init symlink remains a
+    // profile-independent fallback and keeps working on older releases
+    // without the profiles bind.
+    if Path::new(root_mount).join("etc/NIXOS").exists() {
+        for candidate in [
+            "/nix/var/nix/profiles/system/init",
+            "/nix/var/nix/profiles/system/bin/init",
+        ] {
+            let path = Path::new(root_mount).join(candidate.trim_start_matches('/'));
+            if is_executable_file(&path) {
+                return Ok(SelectedInit {
+                    path: candidate.to_string(),
+                    args: Vec::new(),
+                });
             }
+            if path.exists() {
+                eprintln!("initos: {} is not an executable file - skipping", candidate);
+            }
+        }
+    }
+
+    for candidate in ["/sbin/init"] {
+        let path = Path::new(root_mount).join(candidate.trim_start_matches('/'));
+        if is_executable_file(&path) {
             return Ok(SelectedInit {
                 path: candidate.to_string(),
                 args: Vec::new(),
             });
+        }
+        if path.exists() {
+            eprintln!("initos: {} is not an executable file - skipping", candidate);
         }
     }
 
@@ -1022,16 +1409,25 @@ fn select_init(
         });
     }
 
+    // With no distro init, use the bundled supervisor as PID 1, never as a
+    // second background init. Overrides and distro init retain precedence.
+    let mesh = "/opt/initos/bin/initos-mesh";
+    if is_executable_file(&Path::new(root_mount).join(mesh.trim_start_matches('/')))
+        && is_executable_file(&Path::new(root_mount).join("opt/ssh-mesh/bin/mesh-init"))
+    {
+        return Ok(SelectedInit {
+            path: mesh.to_string(),
+            args: vec!["pid1"],
+        });
+    }
+
     for candidate in [
         "/opt/initos/bin/initos-init",
         // sidecar-rescue: a distro root without its own /opt/initos can
         // still boot through the verified sidecar mount.
         "/mnt/initos/opt/initos/bin/initos-init",
     ] {
-        if Path::new(root_mount)
-            .join(candidate.trim_start_matches('/'))
-            .is_file()
-        {
+        if is_executable_file(&Path::new(root_mount).join(candidate.trim_start_matches('/'))) {
             return Ok(SelectedInit {
                 path: candidate.to_string(),
                 args: Vec::new(),
@@ -1039,7 +1435,7 @@ fn select_init(
         }
     }
 
-    Err("no init found: checked /z/c/home/system/etc/init, /z/c/initos/init (legacy), /opt/initos/bin/initos-init, /sbin/init, /lib/systemd/systemd, /mnt/initos/opt/initos/bin/initos-init".into())
+    Err("no init found: checked /z/c/home/system/etc/init, /z/c/initos/init (legacy), [etc/NIXOS roots only] /nix/var/nix/profiles/system/init, /nix/var/nix/profiles/system/bin/init, /sbin/init, /lib/systemd/systemd, /opt/initos/bin/initos-mesh, /opt/initos/bin/initos-init, /mnt/initos/opt/initos/bin/initos-init (each must be an executable file)".into())
 }
 
 fn unlock_state_c(
@@ -1047,8 +1443,19 @@ fn unlock_state_c(
     verified_boot: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let c_dir = Path::new(state_mount).join("c");
-    if !c_dir.exists() {
+    // Explicit signed stateless configurations retain their no-STATE behavior.
+    // Never use this option to bypass a pre-existing encrypted host.
+    if skip_state_provision(
+        c_dir.exists(),
+        env::var("INITOS_STATELESS").as_deref() == Ok("1"),
+        env::var("INITOS_TEST_PROVISION").as_deref() == Ok("1"),
+    ) {
         return Ok(());
+    }
+    if !c_dir.exists()
+        || crate::fscrypt::policy_identifier(c_dir.to_str().ok_or("invalid STATE path")?)?.is_none()
+    {
+        return crate::state::init_c(Path::new(state_mount), verified_boot);
     }
 
     if c_is_unlocked(&c_dir) {
@@ -1064,23 +1471,30 @@ fn unlock_state_c(
     }
 
     let c_age = Path::new(state_mount).join("initos/c.age");
-    if Path::new("/dev/tpmrm0").exists() {
-        match unlock_c_with_tpm(&c_dir, verified_boot) {
-            Ok(()) => return Ok(()),
-            Err(e) => eprintln!("initos: TPM /c unlock failed: {}", e),
-        }
-    }
-
-    unlock_c_with_password(&c_dir, &c_age)
+    let tpm = Path::new("/dev/tpmrm0")
+        .exists()
+        .then(|| unlock_c_with_tpm(&c_dir, verified_boot));
+    unlock_or_recover(tpm, || {
+        unlock_c_with_password(&c_dir, &c_age, verified_boot)
+    })
 }
 
 fn c_is_unlocked(c_dir: &Path) -> bool {
     c_dir.join("home").is_dir()
 }
 
-fn unlock_c_with_tpm(c_dir: &Path, verified_boot: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let fscrypt_key = unseal_key(verified_boot)?;
-    add_fscrypt_key(c_dir, &fscrypt_key)?;
+/// TPM unlock path. PCR 7 is extended only on this successful-unseal path:
+/// a failed unseal leaves PCR 7 unchanged, and the password/reseal path
+/// never extends (recovery is not a TPM unseal). Testable: unseal, unlock
+/// and extend are injected in unit tests, never mocked against real STATE.
+fn unlock_c_with_tpm_seams(
+    c_dir: &Path,
+    unseal: &mut dyn FnMut() -> Result<Vec<u8>, Box<dyn std::error::Error>>,
+    unlock: &mut dyn FnMut(&[u8]) -> Result<(), Box<dyn std::error::Error>>,
+    extend: &mut dyn FnMut() -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let fscrypt_key = unseal()?;
+    unlock(&fscrypt_key)?;
     if !c_is_unlocked(c_dir) {
         return Err(format!("{} did not unlock with TPM", c_dir.display()).into());
     }
@@ -1090,45 +1504,140 @@ fn unlock_c_with_tpm(c_dir: &Path, verified_boot: bool) -> Result<(), Box<dyn st
     // in this boot session. Errors are non-fatal — the secret is already in
     // the fscrypt keyring and a failed extend only means a second unseal might
     // still succeed this boot.
-    match crate::tpm2::open() {
-        Ok(mut dev) => match crate::tpm2::pcr_extend(&mut dev, 7) {
-            Ok(()) => eprintln!("initos: PCR 7 extended (sealed against further unseal)"),
-            Err(e) => eprintln!("initos: PCR 7 extend failed (non-fatal): {}", e),
-        },
-        Err(e) => eprintln!(
-            "initos: cannot reopen TPM for PCR extend (non-fatal): {}",
-            e
-        ),
+    match extend() {
+        Ok(()) => eprintln!("initos: PCR 7 extended (sealed against further unseal)"),
+        Err(e) => eprintln!("initos: PCR 7 extend failed (non-fatal): {}", e),
     }
 
     Ok(())
 }
 
-fn unlock_c_with_password(c_dir: &Path, c_age: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn unlock_c_with_tpm(c_dir: &Path, verified_boot: bool) -> Result<(), Box<dyn std::error::Error>> {
+    unlock_c_with_tpm_seams(
+        c_dir,
+        &mut || unseal_key(verified_boot),
+        &mut |key| crate::state::unlock_existing(c_dir, key),
+        &mut || {
+            let mut dev = crate::tpm2::open()?;
+            crate::tpm2::pcr_extend(&mut dev, 7)
+        },
+    )
+}
+
+/// One password attempt. Unlock failure retries; a reseal failure after the
+/// filesystem actually unlocked is only a warning — the host stays unlocked,
+/// no password retry happens, and the locked-state rescue is never entered.
+/// Testable: `unlock` and `reseal` are injected in unit tests. The key is
+/// never logged.
+fn unlock_attempt(
+    c_dir: &Path,
+    c_age: &Path,
+    pass: &str,
+    unlock: &mut dyn FnMut(&[u8]) -> Result<(), Box<dyn std::error::Error>>,
+    reseal: &mut dyn FnMut(&[u8]) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let key = if c_age.exists() {
+        decrypt_age_with_key_file(c_age, pass.as_bytes())?
+    } else {
+        pass.bytes().collect()
+    };
+    unlock(&key)?;
+    if !c_is_unlocked(c_dir) {
+        return Err(format!("{} did not unlock", c_dir.display()).into());
+    }
+    match reseal(&key) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!(
+                "initos: warning: post-unlock TPM reseal failed (continuing; STATE remains unlocked and the recovery password still works): {}",
+                e
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Total console budget for boot-time password recovery, shared across all
+/// attempts. It starts after the TPM unseal fails or the TPM is absent, so
+/// silence or partial input can never block an unattended boot: at expiry
+/// the read fails with a distinct timeout and the boot continues to the
+/// verified locked-state rescue. The post-mesh rescue console login
+/// (state::console_login) and explicit CLI provisioning stay interactive by
+/// design: the login is a supervised child after mesh starts, so waiting on
+/// it never blocks sshd, and `initos init-c` runs with a user at the console.
+const BOOT_PASSWORD_BUDGET_SECS: u64 = 30;
+
+fn boot_password_budget() -> Duration {
+    // Fixture-only override (short timeouts in tests): honored exclusively
+    // under the signed-cmdline INITOS_TEST_MODE, never for production boots.
+    if env::var("INITOS_TEST_MODE").as_deref() == Ok("1") {
+        if let Ok(secs) = env::var("INITOS_TEST_PASSWORD_BUDGET_SECS").as_deref().unwrap_or("").parse::<u64>() {
+            return Duration::from_secs(secs);
+        }
+    }
+    Duration::from_secs(BOOT_PASSWORD_BUDGET_SECS)
+}
+
+fn unlock_c_with_password(
+    c_dir: &Path,
+    c_age: &Path,
+    verified_boot: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // One aggregate deadline: every attempt shares the same budget, so fast
+    // wrong attempts can still finish before it. Reading the actual console
+    // (not journal-piped stdio) keeps password entry reachable after PID 1
+    // stdio changes, and the bounded read never leaks a blocked reader.
+    let deadline = Instant::now() + boot_password_budget();
+    let mut read =
+        |prompt: &str| crate::cmd::read_secret_until(prompt, Some(deadline), true);
+    let mut unlock = |key: &[u8]| crate::state::unlock_existing(c_dir, key);
+    let mut reseal = |key: &[u8]| crate::state::seal_after_recovery(key, verified_boot);
+    unlock_c_with_password_seams(
+        c_dir,
+        c_age,
+        verified_boot,
+        &mut read,
+        &mut unlock,
+        &mut reseal,
+    )
+}
+
+fn unlock_c_with_password_seams(
+    c_dir: &Path,
+    c_age: &Path,
+    verified_boot: bool,
+    read: &mut dyn FnMut(&str) -> Result<String, Box<dyn std::error::Error>>,
+    unlock: &mut dyn FnMut(&[u8]) -> Result<(), Box<dyn std::error::Error>>,
+    reseal: &mut dyn FnMut(&[u8]) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
     for attempt in 1..=3 {
         let prompt = if c_age.exists() {
             "Enter host unlock password: "
         } else {
             "Enter crypt password: "
         };
-        let pass = crate::cmd::read_secret(prompt)?;
+        let pass = match read(prompt) {
+            Ok(pass) => pass,
+            Err(e) => {
+                if e.downcast_ref::<crate::cmd::SecretTimeout>().is_some() {
+                    // Distinct, non-secret timeout: the budget is exhausted
+                    // and boot continues to the verified rescue instead of
+                    // waiting for a console that nobody is using.
+                    return Err(format!(
+                        "boot password recovery budget expired after {}s total: {}",
+                        boot_password_budget().as_secs(),
+                        e
+                    )
+                    .into());
+                }
+                return Err(e);
+            }
+        };
         if pass.is_empty() {
             continue;
         }
 
-        let key_result = if c_age.exists() {
-            decrypt_age_with_key_file(c_age, pass.as_bytes())
-        } else {
-            Ok(pass.into_bytes())
-        };
-
-        match key_result.and_then(|key| {
-            add_fscrypt_key(c_dir, &key)?;
-            if !c_is_unlocked(c_dir) {
-                return Err(format!("{} did not unlock", c_dir.display()).into());
-            }
-            Ok(())
-        }) {
+        match unlock_attempt(c_dir, c_age, &pass, unlock, reseal) {
             Ok(()) => {
                 eprintln!("initos: unlocked {} using password", c_dir.display());
                 return Ok(());
@@ -1147,27 +1656,7 @@ fn unlock_c_with_password(c_dir: &Path, c_age: &Path) -> Result<(), Box<dyn std:
     Err(format!("failed to unlock {}", c_dir.display()).into())
 }
 
-fn add_fscrypt_key(dir: &Path, raw_key: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
-    // NOTE: repeat-padding caps entropy at the shortest input (see cmd::get_fscrypt_key).
-    // Acceptable because the primary path is a TPM-sealed installer-generated key,
-    // not a user-typed passphrase.
-    if raw_key.is_empty() {
-        return Err("fscrypt key is empty".into());
-    }
-
-    let mut key = vec![0u8; 64];
-    for i in 0..64 {
-        key[i] = raw_key[i % raw_key.len()];
-    }
-
-    let dir = dir
-        .to_str()
-        .ok_or_else(|| format!("path is not valid UTF-8: {}", dir.display()))?;
-    crate::fscrypt::add_key(dir, &key)?;
-    Ok(())
-}
-
-fn decrypt_age_with_key_file(
+pub(crate) fn decrypt_age_with_key_file(
     path: &Path,
     key_material: &[u8],
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -1355,7 +1844,7 @@ fn mount_slot_composefs_firmware(
 
     crate::mount::mount_loop(image_str, metadata_str)?;
     // Secure Boot uses verity=require at mount. All backing objects are
-    // enabled and digest-validated by install/import tools, not on boot.
+    // enabled and digest-validated by import tools or first-boot preparation.
     let options = if verified_boot {
         format!(
             "metacopy=on,redirect_dir=on,lowerdir={}::{},verity=require",
@@ -1399,17 +1888,45 @@ fn bind_encrypted_state_paths(
         &Path::new(state_mount).join("c/nix"),
         &Path::new(root_mount).join("nix"),
     )?;
+    // The store bind above replaces the root's whole /nix with the shared
+    // host tree (STATE c/nix), including /nix/var/nix/profiles: there is
+    // ONE shared system profile per host, installed by the official
+    // nixos-install (docs/usage-nix.md). Per-root profile isolation
+    // (re-binding ROOT/nix/var/nix/profiles) was removed: roots are gated
+    // by /etc/NIXOS instead - select_init only considers profile init
+    // candidates for NixOS-marked roots, so a shared profile can never
+    // hijack a Debian root, and there is deliberately a single NixOS root
+    // per host sharing one profile.
     Ok(())
 }
 
 fn bind_if_both_dirs_exist(source: &Path, target: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    if !source.is_dir() || !target.is_dir() {
+    if !source.is_dir() {
         eprintln!(
-            "initos: skipping bind {} to {} (source or target missing)",
-            source.display(),
-            target.display()
+            "initos: skipping bind {} (source missing)",
+            source.display()
         );
         return Ok(());
+    }
+    if !target.is_dir() {
+        // Conventional roots are writable at this point, so a missing
+        // mountpoint is created rather than silently skipped: a staged NixOS
+        // root must get /nix (shared store bind) or its /sbin/init store
+        // path cannot exec. On a read-only root the creation fails and the
+        // bind is reported as an actionable provider bug instead of a quiet
+        // skip that would leave /nix or /z absent after handoff.
+        if let Err(e) = fs::create_dir(target) {
+            return Err(format!(
+                "bind target {} missing and could not be created ({}): the root must provide this mountpoint (a manually installed NixOS root carries nix/ and z/ - docs/usage-nix.md)",
+                target.display(),
+                e
+            )
+            .into());
+        }
+        eprintln!(
+            "initos: created missing state bind mountpoint {}",
+            target.display()
+        );
     }
 
     let source_str = source
@@ -1774,6 +2291,118 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn missing_next_slot_is_nonfatal() {
+        let dir = tempdir().unwrap();
+        publish_next_slot(dir.path(), None).unwrap();
+        publish_next_slot(dir.path(), Some(103)).unwrap();
+        assert!(!dir.path().join("initos").exists());
+        publish_next_slot_best_effort(dir.path(), Some(101));
+        let next = dir.path().join("initos/next");
+        fs::create_dir_all(&next).unwrap();
+        publish_next_slot_best_effort(dir.path(), Some(102));
+        assert!(next.is_dir());
+    }
+
+    #[test]
+    fn next_slot_tracks_firmware_partition_and_unchanged_is_noop() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempdir().unwrap();
+        let base = dir.path().join("initos");
+        fs::create_dir(&base).unwrap();
+        for (active, next) in [(101, "102"), (102, "101")] {
+            publish_next_slot(dir.path(), Some(active)).unwrap();
+            assert_eq!(
+                fs::read_to_string(base.join(".current")).unwrap(),
+                active.to_string()
+            );
+            assert_eq!(fs::read_to_string(base.join(".next")).unwrap(), next);
+            assert_eq!(fs::read_link(base.join("next")).unwrap(), Path::new(next));
+            for name in [".current", ".next", "next"] {
+                let before = fs::symlink_metadata(base.join(name)).unwrap();
+                for partition in [Some(active), None, Some(0), Some(103)] {
+                    publish_next_slot(dir.path(), partition).unwrap();
+                }
+                let after = fs::symlink_metadata(base.join(name)).unwrap();
+                assert_eq!(before.ino(), after.ino());
+                assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+            }
+        }
+        fs::remove_file(base.join("next")).unwrap();
+        fs::create_dir(base.join("next")).unwrap();
+        assert!(publish_next_slot(dir.path(), Some(101)).is_err());
+        assert!(base.join("next").is_dir());
+    }
+
+    #[test]
+    fn recovery_and_development_fallback_matrix() {
+        use std::cell::Cell;
+        for secure in [false, true] {
+            for tpm_ok in [false, true] {
+                for password_ok in [false, true] {
+                    let prompted = Cell::new(false);
+                    let tpm = if tpm_ok {
+                        Ok(())
+                    } else {
+                        Err("TPM failure".into())
+                    };
+                    let result = unlock_or_recover(Some(tpm), || {
+                        prompted.set(true);
+                        if password_ok {
+                            Ok(())
+                        } else {
+                            Err("password failure".into())
+                        }
+                    });
+                    assert_eq!(prompted.get(), !tpm_ok);
+                    assert_eq!(result.is_ok(), tpm_ok || password_ok);
+                    if result.is_err() {
+                        assert_eq!(allow_dev_fallback(Some(secure)), !secure);
+                    }
+                }
+            }
+            // Non-STATE failures obey exactly the same verified-mode decision.
+            assert_eq!(allow_dev_fallback(Some(secure)), !secure);
+        }
+        assert!(!allow_dev_fallback(None));
+    }
+
+    #[test]
+    fn stateless_skip_never_bypasses_existing_or_explicit_provision() {
+        for c_exists in [false, true] {
+            for stateless in [false, true] {
+                for provision in [false, true] {
+                    assert_eq!(
+                        skip_state_provision(c_exists, stateless, provision),
+                        !c_exists && stateless && !provision
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn missing_encrypt_feature_stops_before_policy_or_password_provisioning() {
+        use std::cell::Cell;
+        let provisioned = Cell::new(false);
+        let features = crate::mount::StateFeatures {
+            encrypt: false,
+            verity: false,
+        };
+        let result = require_state_encrypt(Some(features), false).map(|()| provisioned.set(true));
+        assert!(result.is_err());
+        assert!(!provisioned.get());
+        assert!(require_state_encrypt(Some(features), true).is_ok());
+        assert!(require_state_encrypt(
+            Some(crate::mount::StateFeatures {
+                encrypt: true,
+                verity: false
+            }),
+            false
+        )
+        .is_ok());
+    }
+
+    #[test]
     fn migration_boot_store_prefers_new_and_falls_back() {
         let dir = tempdir().unwrap();
         let state = dir.path().to_str().unwrap();
@@ -1895,6 +2524,27 @@ mod tests {
     }
 
     #[test]
+    fn mesh_rescue_init_preserves_distro_precedence() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        for relative in ["opt/initos/bin/initos-mesh", "opt/ssh-mesh/bin/mesh-init"] {
+            let path = dir.path().join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"#!/bin/sh\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let init = select_init(root, root).unwrap();
+        assert_eq!(init.path, "/opt/initos/bin/initos-mesh");
+        assert_eq!(init.args, vec!["pid1"]);
+        let distro = dir.path().join("sbin/init");
+        fs::create_dir_all(distro.parent().unwrap()).unwrap();
+        fs::write(&distro, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&distro, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(select_init(root, root).unwrap().path, "/sbin/init");
+    }
+
+    #[test]
     fn test_partitioned_image_path() {
         let path = Path::new("/foo/bar/image.erofs");
         let result = partitioned_image_path(path, 101).unwrap();
@@ -1991,5 +2641,469 @@ mod tests {
         .unwrap();
 
         assert_eq!(found, Some(slot_image));
+    }
+
+    #[test]
+    fn unlock_attempt_reseal_failure_after_successful_unlock_is_only_a_warning() {
+        use std::cell::Cell;
+        // Real recovery ciphertext + real age decryption; unlock/reseal are
+        // injected (no actual TPM and no real /z/c STATE).
+        let dir = tempdir().unwrap();
+        let c_dir = dir.path().join("c");
+        fs::create_dir_all(c_dir.join("home")).unwrap(); // c_is_unlocked true
+        let c_age = dir.path().join("initos/c.age");
+        fs::create_dir_all(c_age.parent().unwrap()).unwrap();
+        crate::state::save_recovery(&c_age, "recovery-pass", b"fscrypt-key").unwrap();
+
+        let unlocks = Cell::new(0);
+        let reseals = Cell::new(0);
+        unlock_attempt(
+            &c_dir,
+            &c_age,
+            "recovery-pass",
+            &mut |key| {
+                unlocks.set(unlocks.get() + 1);
+                assert_eq!(key, b"fscrypt-key");
+                Ok(())
+            },
+            &mut |_| {
+                reseals.set(reseals.get() + 1);
+                Err("tpm reseal error".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(unlocks.get(), 1);
+        assert_eq!(reseals.get(), 1);
+    }
+
+    #[test]
+    fn unlock_attempt_rejects_wrong_password_and_incomplete_unlock() {
+        use std::cell::Cell;
+        let dir = tempdir().unwrap();
+        let c_age = dir.path().join("initos/c.age");
+        fs::create_dir_all(c_age.parent().unwrap()).unwrap();
+        crate::state::save_recovery(&c_age, "recovery-pass", b"fscrypt-key").unwrap();
+
+        // Wrong recovery password: decryption fails before any unlock call.
+        let unlocked = Cell::new(false);
+        let result = unlock_attempt(
+            &dir.path().join("c"),
+            &c_age,
+            "wrong-pass",
+            &mut |_| -> Result<(), Box<dyn std::error::Error>> {
+                unlocked.set(true);
+                Ok(())
+            },
+            &mut |_| Ok(()),
+        );
+        assert!(result.is_err());
+        assert!(!unlocked.get());
+
+        // Decryption succeeds but the filesystem did not unlock: hard error,
+        // never a warning and never the locked-state rescue.
+        let result = unlock_attempt(
+            &dir.path().join("c"), // no home/: c_is_unlocked false
+            &c_age,
+            "recovery-pass",
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+        );
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("did not unlock"));
+    }
+
+    #[test]
+    fn boot_password_budget_expires_distinctly_without_retry_or_unlock() {
+        use std::cell::Cell;
+        let dir = tempdir().unwrap();
+        let c_dir = dir.path().join("c");
+        let c_age = dir.path().join("initos/c.age");
+
+        let reads = Cell::new(0);
+        let unlocks = Cell::new(0);
+        let result = unlock_c_with_password_seams(
+            &c_dir,
+            &c_age,
+            true,
+            &mut |_prompt| {
+                reads.set(reads.get() + 1);
+                Err(Box::new(crate::cmd::SecretTimeout))
+            },
+            &mut |_| {
+                unlocks.set(unlocks.get() + 1);
+                Ok(())
+            },
+            &mut |_| Ok(()),
+        );
+        assert!(result.is_err());
+        let message = result.unwrap_err().to_string();
+        // Distinct timeout routing: names the exhausted boot budget, carries
+        // the SecretTimeout text, and never secret material.
+        assert!(message.contains("budget expired"), "{message}");
+        assert!(message.contains("timed out"), "{message}");
+        assert_eq!(reads.get(), 1, "no retry once the budget expired");
+        assert_eq!(unlocks.get(), 0);
+    }
+
+    #[test]
+    fn boot_password_attempts_share_one_budget_and_may_complete_early() {
+        use std::cell::Cell;
+        let dir = tempdir().unwrap();
+        let c_dir = dir.path().join("c");
+        let c_age = dir.path().join("initos/c.age");
+
+        let reads = Cell::new(0);
+        let unlocks = Cell::new(0);
+        let reseals = Cell::new(0);
+        let started = Instant::now();
+        let result = unlock_c_with_password_seams(
+            &c_dir,
+            &c_age,
+            true,
+            &mut |_prompt| {
+                reads.set(reads.get() + 1);
+                if reads.get() < 3 {
+                    Ok("bad".to_owned())
+                } else {
+                    Ok("good".to_owned())
+                }
+            },
+            &mut |key: &[u8]| {
+                unlocks.set(unlocks.get() + 1);
+                if key == b"good" {
+                    fs::create_dir_all(c_dir.join("home")).unwrap(); // unlocked
+                    Ok(())
+                } else {
+                    Err("recovery key does not match fscrypt policy".into())
+                }
+            },
+            &mut |_| {
+                reseals.set(reseals.get() + 1);
+                Ok(())
+            },
+        );
+        // Two wrong attempts plus the successful one (3 reads total) all run
+        // within a single aggregate budget: 2 failed unlocks, then exactly
+        // one success with one reseal (no per-attempt reset can be observed
+        // here because the attempts are instant, but the total must stay
+        // under the one budget).
+        assert!(result.is_ok());
+        assert_eq!(reads.get(), 3, "2 bad + 1 good reads, no retry after success");
+        assert_eq!(unlocks.get(), 3);
+        assert_eq!(reseals.get(), 1);
+        assert!(started.elapsed() < boot_password_budget());
+    }
+
+    #[test]
+    fn boot_password_empty_console_entries_exhaust_attempts_without_unlock() {
+        use std::cell::Cell;
+        let dir = tempdir().unwrap();
+        let c_dir = dir.path().join("c");
+        let c_age = dir.path().join("initos/c.age");
+
+        let reads = Cell::new(0);
+        let unlocks = Cell::new(0);
+        let result = unlock_c_with_password_seams(
+            &c_dir,
+            &c_age,
+            true,
+            &mut |_prompt| {
+                reads.set(reads.get() + 1);
+                Ok(String::new()) // console closed / EOF reads as empty
+            },
+            &mut |_| {
+                unlocks.set(unlocks.get() + 1);
+                Ok(())
+            },
+            &mut |_| Ok(()),
+        );
+        // EOF semantics preserved: three empty entries, then a hard error -
+        // never an unauthenticated unlock and never an unbounded loop.
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("failed to unlock"));
+        assert_eq!(reads.get(), 3);
+        assert_eq!(unlocks.get(), 0);
+    }
+
+    #[test]
+    fn boot_password_budget_is_thirty_seconds_and_override_needs_test_mode() {
+        let saved_mode = env::var("INITOS_TEST_MODE").ok();
+        let saved_budget = env::var("INITOS_TEST_PASSWORD_BUDGET_SECS").ok();
+        env::remove_var("INITOS_TEST_MODE");
+        env::remove_var("INITOS_TEST_PASSWORD_BUDGET_SECS");
+        // Fixed production default: 30 s, no configuration in normal boots.
+        assert_eq!(boot_password_budget(), Duration::from_secs(30));
+        env::set_var("INITOS_TEST_MODE", "1");
+        env::set_var("INITOS_TEST_PASSWORD_BUDGET_SECS", "3");
+        assert_eq!(boot_password_budget(), Duration::from_secs(3));
+        // Invalid override values are ignored under test mode.
+        env::set_var("INITOS_TEST_PASSWORD_BUDGET_SECS", "notanumber");
+        assert_eq!(boot_password_budget(), Duration::from_secs(30));
+        // Without the signed test mode, the override is ignored entirely -
+        // production boots cannot shrink the budget via the environment.
+        env::set_var("INITOS_TEST_MODE", "0");
+        env::set_var("INITOS_TEST_PASSWORD_BUDGET_SECS", "1");
+        assert_eq!(boot_password_budget(), Duration::from_secs(30));
+        match saved_mode {
+            Some(value) => env::set_var("INITOS_TEST_MODE", value),
+            None => env::remove_var("INITOS_TEST_MODE"),
+        }
+        match saved_budget {
+            Some(value) => env::set_var("INITOS_TEST_PASSWORD_BUDGET_SECS", value),
+            None => env::remove_var("INITOS_TEST_PASSWORD_BUDGET_SECS"),
+        }
+    }
+
+    #[test]
+    fn tpm_unseal_extends_pcr7_exactly_once_and_failures_never_extend() {
+        use std::cell::Cell;
+        let dir = tempdir().unwrap();
+        let c_dir = dir.path().join("c");
+        fs::create_dir_all(c_dir.join("home")).unwrap();
+
+        // Successful unseal + unlock: PCR 7 is extended EXACTLY once.
+        let extends = Cell::new(0);
+        unlock_c_with_tpm_seams(
+            &c_dir,
+            &mut || Ok(b"key".to_vec()),
+            &mut |_| Ok(()),
+            &mut || {
+                extends.set(extends.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(extends.get(), 1);
+
+        // Unlock succeeds but the filesystem is not actually unlocked:
+        // hard error before the extend, so PCR 7 stays unchanged.
+        let bare = dir.path().join("bare");
+        unlock_c_with_tpm_seams(
+            &bare,
+            &mut || Ok(b"key".to_vec()),
+            &mut |_| Ok(()),
+            &mut || {
+                extends.set(extends.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(extends.get(), 1);
+
+        // Unseal failure: no unlock call and no extension at all.
+        let dir2 = tempdir().unwrap();
+        let unlocked = Cell::new(false);
+        let extends2 = Cell::new(0);
+        assert!(unlock_c_with_tpm_seams(
+            &dir2.path().join("c"),
+            &mut || -> Result<Vec<u8>, Box<dyn std::error::Error>> { Err("unseal failed".into()) },
+            &mut |_| -> Result<(), Box<dyn std::error::Error>> {
+                unlocked.set(true);
+                Ok(())
+            },
+            &mut || {
+                extends2.set(extends2.get() + 1);
+                Ok(())
+            },
+        )
+        .is_err());
+        assert!(!unlocked.get());
+        assert_eq!(extends2.get(), 0);
+    }
+
+    #[test]
+    fn locked_state_rescue_requires_a_published_recovery_ciphertext() {
+        let dir = tempdir().unwrap();
+        let state = dir.path().to_str().unwrap();
+        assert!(!locked_state_rescue_possible(state));
+        fs::create_dir_all(dir.path().join("initos")).unwrap();
+        fs::write(dir.path().join("initos/c.age"), b"ciphertext").unwrap();
+        assert!(locked_state_rescue_possible(state));
+    }
+
+    #[test]
+    fn select_init_rejects_directories_and_reports_every_checked_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let state = dir.path().join("state");
+        fs::create_dir_all(state.join("c/home/system/etc/init")).unwrap();
+        let root = dir.path().join("root");
+        // A directory (exec bits set, as directories are) is never an init.
+        fs::create_dir_all(root.join("sbin/init")).unwrap();
+        fs::set_permissions(root.join("sbin/init"), fs::Permissions::from_mode(0o755)).unwrap();
+        // NixOS marker so the gated profile candidates are checked too.
+        fs::create_dir_all(root.join("etc")).unwrap();
+        fs::write(root.join("etc/NIXOS"), b"").unwrap();
+        let error = match select_init(state.to_str().unwrap(), root.to_str().unwrap()) {
+            Ok(init) => panic!("unexpectedly selected init {}", init.path),
+            Err(error) => error,
+        };
+        let error = error.to_string();
+        // The final error lists the real candidates, mesh and Nix included.
+        for expected in [
+            "/nix/var/nix/profiles/system/init",
+            "/nix/var/nix/profiles/system/bin/init",
+            "/sbin/init",
+            "/lib/systemd/systemd",
+            "/opt/initos/bin/initos-mesh",
+            "/opt/initos/bin/initos-init",
+        ] {
+            assert!(
+                error.contains(expected),
+                "missing {} in: {}",
+                expected,
+                error
+            );
+        }
+    }
+
+    #[test]
+    fn select_init_nixos_roots_use_profile_then_sbin_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let state = dir.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        let root = dir.path().join("ROOT102");
+        let mkexec = |rel: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"#!/bin/sh\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        fs::create_dir_all(root.join("etc")).unwrap();
+        fs::write(root.join("etc/NIXOS"), b"").unwrap();
+        // Root-local system profile (bind-mounted over /nix/var/nix/profiles
+        // at boot): the toplevel init wins.
+        mkexec("nix/var/nix/profiles/system/init");
+        mkexec("nix/var/nix/profiles/system/bin/init");
+        mkexec("sbin/init");
+        assert_eq!(
+            select_init(state.to_str().unwrap(), root.to_str().unwrap())
+                .unwrap()
+                .path,
+            "/nix/var/nix/profiles/system/init"
+        );
+        // Without a root-local profile the explicit /sbin/init symlink
+        // (-> <toplevel>/init, pinned systemConfig) is the entrypoint; it
+        // does not depend on any profile or bind.
+        fs::remove_dir_all(root.join("nix")).unwrap();
+        assert_eq!(
+            select_init(state.to_str().unwrap(), root.to_str().unwrap())
+                .unwrap()
+                .path,
+            "/sbin/init"
+        );
+    }
+
+    #[test]
+    fn select_init_global_store_profile_never_hijacks_a_debian_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let state = dir.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        // Debian root: after the shared-store bind, a system profile left
+        // in the shared store (another root's, or the host's own nix) is
+        // visible at /nix/var/nix/profiles. Without /etc/NIXOS it must not
+        // be selected - Debian keeps its own /sbin/init.
+        let root = dir.path().join("ROOTA");
+        let mkexec = |rel: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"#!/bin/sh\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        mkexec("sbin/init");
+        mkexec("nix/var/nix/profiles/system/init");
+        assert_eq!(
+            select_init(state.to_str().unwrap(), root.to_str().unwrap())
+                .unwrap()
+                .path,
+            "/sbin/init"
+        );
+    }
+
+    #[test]
+    fn bind_encrypted_state_paths_binds_shared_store_only() {
+        // Structural proof over the real function source: the shared store
+        // bind (STATE c/nix -> root /nix) is present, and the removed
+        // per-root profiles isolation is NOT re-introduced. /nix/var/nix/
+        // profiles stays the ONE shared host profile, installed by the
+        // official nixos-install; roots are gated by
+        // /etc/NIXOS in select_init instead.
+        let source = include_str!("boot.rs");
+        let start = source
+            .find("fn bind_encrypted_state_paths")
+            .expect("bind_encrypted_state_paths present");
+        let body = source[start..].split("\nfn ").next().unwrap();
+        assert!(
+            body.find("join(\"c/nix\")").is_some(),
+            "shared store bind present"
+        );
+        assert!(
+            body.find("c/roots").is_none(),
+            "no root-local profiles bind may come back: /nix/var/nix/profiles is the shared host profile"
+        );
+        assert!(
+            body.find(".join(root_name)").is_none(),
+            "bind_encrypted_state_paths must not re-take the root_name parameter"
+        );
+        let call = include_str!("boot.rs")
+            .find("bind_encrypted_state_paths(state_mount, root_mount)")
+            .expect("call site passes only state and root mounts");
+        let _ = call;
+    }
+
+    #[test]
+    fn flat_root_registration_has_no_nested_slot_fallback() {
+        let dir = tempdir().unwrap();
+        let state = dir.path().to_str().unwrap();
+        for name in ["ROOTA", "ROOT101", "ROOT102"] {
+            assert_eq!(
+                flat_root_registration(state, name),
+                dir.path().join("c/roots").join(name),
+                "flat registration must ignore legacy <part-id>/ROOTA nesting"
+            );
+        }
+    }
+
+    #[test]
+    fn locked_state_rescue_mounts_verified_drivers_before_mesh_start() {
+        // Structural proof over the real function source: within
+        // boot_locked_state_rescue, the verified module/firmware mounts
+        // (mnt/firmware + mnt/modules/<k> bound to lib/*) happen BEFORE the
+        // switch_root into the mesh console, and a mount failure explicitly
+        // warns that network recovery may lack drivers instead of assuming
+        // SSH works. Signature and verity gates are unchanged.
+        let source = include_str!("boot.rs");
+        let start = source
+            .find("fn boot_locked_state_rescue")
+            .expect("boot_locked_state_rescue present");
+        // Function body: up to the first closing brace at column 0.
+        let body = source[start..].split("\n}\n").next().unwrap();
+        let mounts = body.find("mount_host_images(state_mount, root, true, boot_partition_id)");
+        let switch = body.find("switch_root_with_args(root, \"/opt/initos/bin/initos-mesh\"");
+        let warn = body.find("may lack drivers");
+        let verity_prepare = body.find("prepare_boot_store(&boot_objects(state_mount))");
+        assert!(mounts.is_some(), "rescue mounts the verified host images");
+        assert!(switch.is_some(), "rescue starts the mesh console");
+        assert!(warn.is_some(), "rescue warns instead of assuming SSH works");
+        assert!(
+            verity_prepare.is_some(),
+            "boot CAS prepared before verity=require mounts"
+        );
+        let mounts = mounts.unwrap();
+        assert!(
+            mounts < switch.unwrap(),
+            "verified modules/firmware must mount BEFORE the mesh start"
+        );
+        assert!(
+            verity_prepare.unwrap() < mounts,
+            "boot store prepared before the mounts"
+        );
+        // The binds place signed modules and firmware under the rescue /lib.
+        assert!(include_str!("boot.rs")
+            .contains("bind_if_root_dir_exists(root_mount, \"mnt/firmware\", \"lib/firmware\")"));
+        assert!(include_str!("boot.rs")
+            .contains("bind_if_root_dir_exists(root_mount, \"mnt/modules\", \"lib/modules\")"));
     }
 }

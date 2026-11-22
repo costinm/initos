@@ -9,6 +9,174 @@ use std::io::{self, Write};
 
 // ─── Shared Utilities ───────────────────────────────────────────────────────
 
+/// Distinct error for a deadline expiring without a complete line. Never
+/// carries password material; callers route it separately from I/O errors.
+#[derive(Debug)]
+pub struct SecretTimeout;
+
+impl std::fmt::Display for SecretTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "password entry timed out before a complete line arrived")
+    }
+}
+
+impl std::error::Error for SecretTimeout {}
+
+/// Echo suppression on a tty fd, restored on every path (RAII). Non-tty fds
+/// (pipes, journal-piped stdio) are left untouched.
+struct EchoGuard {
+    fd: i32,
+    saved: Option<libc::termios>,
+}
+
+impl EchoGuard {
+    fn suppress(fd: i32) -> EchoGuard {
+        unsafe {
+            let mut termios: libc::termios = std::mem::zeroed();
+            if libc::isatty(fd) != 1 || libc::tcgetattr(fd, &mut termios) != 0 {
+                return EchoGuard { fd, saved: None };
+            }
+            let saved = termios;
+            termios.c_lflag &= !libc::ECHO;
+            if libc::tcsetattr(fd, libc::TCSADRAIN, &termios) != 0 {
+                return EchoGuard { fd, saved: None };
+            }
+            EchoGuard { fd, saved: Some(saved) }
+        }
+    }
+}
+
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        if let Some(saved) = self.saved.take() {
+            unsafe {
+                libc::tcsetattr(self.fd, libc::TCSADRAIN, &saved);
+            }
+        }
+    }
+}
+
+/// Best-effort discard of unread tty input (e.g. a partially typed line at
+/// deadline expiry). A no-op on non-tty fds; stale partial passwords must
+/// not leak into the next console reader's first attempt.
+fn flush_input(fd: i32) {
+    unsafe {
+        libc::tcflush(fd, libc::TCIFLUSH);
+    }
+}
+
+/// Read one newline-terminated line from `fd` under an absolute monotonic
+/// deadline. Byte-at-a-time poll reads: a timeout stops reading instead of
+/// leaving a blocked reader on the console, so later prompts (mesh console,
+/// rescue login) still receive input. EOF before any byte yields Ok("")
+/// and EOF after a partial line yields that partial line, matching
+/// `read_line` semantics callers already rely on (an empty password is the
+/// caller's signal for console close). A deadline expiry returns
+/// Err(SecretTimeout) without consuming the partial input.
+fn read_line_until(
+    fd: i32,
+    deadline: Option<std::time::Instant>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    use std::time::Instant;
+
+    let mut line: Vec<u8> = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let timeout_ms = match deadline {
+            None => -1,
+            Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
+                None => {
+                    flush_input(fd);
+                    return Err(Box::new(SecretTimeout));
+                }
+                Some(remaining) => remaining.as_millis().clamp(0, i32::MAX as u128) as i32,
+            },
+        };
+        let mut poll_fd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
+        if ready == 0 {
+            flush_input(fd);
+            return Err(Box::new(SecretTimeout));
+        }
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
+        }
+        let n = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
+        }
+        if n == 0 {
+            break; // EOF: partial or empty, same as read_line
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        line.push(byte[0]);
+    }
+
+    Ok(String::from_utf8_lossy(&line).trim().to_string())
+}
+
+/// `read_line_until` with echo suppressed on the fd for the duration of the
+/// read, restored afterwards on all paths (RAII).
+pub(crate) fn read_line_until_echo_off(
+    fd: i32,
+    deadline: Option<std::time::Instant>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let _echo = EchoGuard::suppress(fd);
+    read_line_until(fd, deadline)
+}
+
+/// Bounded secret read. Prompts on stderr, then reads one line from the
+/// boot console (/dev/console, falling back to stdin when unavailable) or
+/// from stdin when `console` is false. The deadline, when given, bounds the
+/// TOTAL wait for the whole line: silence or partial input past it returns
+/// Err(SecretTimeout) and never blocks the caller indefinitely.
+pub fn read_secret_until(
+    prompt: &str,
+    deadline: Option<std::time::Instant>,
+    console: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    use std::os::fd::AsRawFd;
+
+    eprint!("{}", prompt);
+    io::stderr().flush()?;
+
+    let opened = if console {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/console")
+            .ok()
+    } else {
+        None
+    };
+    let fd = opened.as_ref().map_or(libc::STDIN_FILENO, |f| f.as_raw_fd());
+    let result = read_line_until_echo_off(fd, deadline);
+    // Close the prompt line after a completed read or a timeout so later
+    // console output is not glued to the unanswered prompt.
+    let print_newline = match &result {
+        Ok(_) => true,
+        Err(e) => e.downcast_ref::<SecretTimeout>().is_some(),
+    };
+    if print_newline {
+        eprintln!();
+    }
+    result
+}
+
 /// Read a secret from stdin without echoing.
 pub fn read_secret(prompt: &str) -> Result<String, Box<dyn std::error::Error>> {
     eprint!("{}", prompt);
@@ -384,7 +552,13 @@ pub fn print_help() {
     eprintln!("Usage: initos [COMMAND] [ARGS...]");
     eprintln!();
     eprintln!("Commands:");
-    eprintln!("  (no args)                     As PID 1: full boot sequence. Otherwise: unseal.");
+    eprintln!("  (no args)                     As PID 1: full boot sequence. Otherwise: help.");
+    eprintln!("  init-c [STATE]                Provision/resume fscrypt, age recovery and TPM (default /z)");
+    eprintln!("  console-login [--user NAME|UID]  Compatibility exec of /opt/initos/bin/initos-login");
+    eprintln!("                                Password-authenticated /dev/console shell;");
+    eprintln!("                                default root recovery, --user drops to an");
+    eprintln!("                                existing account (name, or all-digits UID)");
+    eprintln!("                                after authentication");
     eprintln!(
         "  boot                          Full initrd boot sequence (mount, verify, switch_root)"
     );
@@ -393,6 +567,9 @@ pub fn print_help() {
         "  verify <IMG>                  Verify fsverity digest + .sig signature of an image"
     );
     eprintln!("  verity-enable <DIR>           Enable fs-verity on every digest-named object");
+    eprintln!(
+        "  verity-provision <DIR>        Trusted install: enable only, without digest checks"
+    );
     eprintln!("  efi                           Read EFI variables (SecureBoot, BootCurrent, db)");
     eprintln!("  unseal [--dev|--secure] [--handle HANDLE]");
     eprintln!("                                 Unseal TPM2 key via PCR SHA256:7 policy");
@@ -427,4 +604,134 @@ pub fn print_help() {
     eprintln!("  KEY              age scrypt passphrase for encrypt/decrypt");
     eprintln!("  ID               age x25519 identity for decrypt");
     eprintln!("  KEY_FILE         file containing an age identity for decrypt");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    struct Fd(i32);
+    impl Drop for Fd {
+        fn drop(&mut self) {
+            unsafe { libc::close(self.0) };
+        }
+    }
+
+    fn pipe_pair() -> (Fd, Fd) {
+        // [0] is the read end, [1] the write end.
+        let mut fds = [0 as libc::c_int; 2];
+        unsafe { assert_eq!(libc::pipe(fds.as_mut_ptr()), 0) };
+        (Fd(fds[0]), Fd(fds[1]))
+    }
+
+    fn write_fd(fd: i32, bytes: &[u8]) {
+        let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+        assert_eq!(written as usize, bytes.len());
+    }
+
+    #[test]
+    fn read_line_until_reads_complete_line_without_deadline() {
+        let (r, w) = pipe_pair();
+        write_fd(w.0, b"secret\n");
+        assert_eq!(read_line_until(r.0, None).unwrap(), "secret");
+    }
+
+    #[test]
+    fn read_line_until_eof_returns_empty_like_read_line() {
+        // Console close before any byte is the caller's empty-password
+        // signal (console_login maps it to "console closed"); read_line
+        // semantics are preserved.
+        let (r, w) = pipe_pair();
+        drop(w);
+        assert_eq!(read_line_until(r.0, None).unwrap(), "");
+    }
+
+    #[test]
+    fn read_line_until_partial_input_times_out_distinctly_and_leaves_no_reader() {
+        let (r, w) = pipe_pair();
+        write_fd(w.0, b"par"); // no newline: partial input only
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let started = Instant::now();
+        let error = read_line_until(r.0, Some(deadline)).unwrap_err();
+        // The timeout is a distinct error type, not an I/O or decrypt error,
+        // and carries no password material.
+        assert!(error.downcast_ref::<SecretTimeout>().is_some());
+        assert!(!error.to_string().contains("par"));
+        // The absolute deadline is honored: not instant, not unbounded.
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(150), "elapsed {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "elapsed {elapsed:?}");
+        // No orphan reader: reading stops at the deadline and the partial
+        // input is discarded, so a later full line is read cleanly instead
+        // of being swallowed by a leaked read.
+        write_fd(w.0, b"secret\n");
+        assert_eq!(read_line_until(r.0, None).unwrap(), "secret");
+    }
+
+    #[test]
+    fn read_line_until_times_out_at_absolute_deadline_without_input() {
+        let (r, w) = pipe_pair();
+        // Nothing is ever written: pure silence must also terminate.
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let started = Instant::now();
+        assert!(read_line_until(r.0, Some(deadline))
+            .unwrap_err()
+            .downcast_ref::<SecretTimeout>()
+            .is_some());
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        drop(w);
+        // The reader is gone; EOF is observable by a later bounded read.
+        assert_eq!(read_line_until(r.0, Some(deadline)).unwrap(), "");
+    }
+
+    #[test]
+    fn tty_echo_suppression_is_raii_and_timeout_flushes_stale_partial_input() {
+        let mut master: libc::c_int = 0;
+        let mut slave: libc::c_int = 0;
+        unsafe {
+            assert_eq!(
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                0
+            );
+        }
+        let _master = Fd(master);
+        let _slave = Fd(slave);
+
+        let mut original: libc::termios = unsafe { std::mem::zeroed() };
+        unsafe { assert_eq!(libc::tcgetattr(slave, &mut original), 0) };
+        assert_ne!(original.c_lflag & libc::ECHO, 0, "pty defaults echo on");
+
+        // Suppression is active while the guard lives and reverted after.
+        let guard = EchoGuard::suppress(slave);
+        let mut during: libc::termios = unsafe { std::mem::zeroed() };
+        unsafe { libc::tcgetattr(slave, &mut during) };
+        assert_eq!(during.c_lflag & libc::ECHO, 0);
+        drop(guard);
+        let mut restored: libc::termios = unsafe { std::mem::zeroed() };
+        unsafe { libc::tcgetattr(slave, &mut restored) };
+        assert_eq!(restored.c_lflag, original.c_lflag);
+
+        // Canonical mode: a partial line is never delivered, so the bounded
+        // read times out; the stale partial is flushed and cannot leak into
+        // the next reader's first password attempt.
+        write_fd(master, b"par");
+        let deadline = Instant::now() + Duration::from_millis(200);
+        assert!(read_line_until_echo_off(slave, Some(deadline))
+            .unwrap_err()
+            .downcast_ref::<SecretTimeout>()
+            .is_some());
+        write_fd(master, b"good\n");
+        assert_eq!(read_line_until_echo_off(slave, None).unwrap(), "good");
+        // Echo is restored after the successful read as well.
+        let mut after: libc::termios = unsafe { std::mem::zeroed() };
+        unsafe { libc::tcgetattr(slave, &mut after) };
+        assert_eq!(after.c_lflag, original.c_lflag);
+    }
 }

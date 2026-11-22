@@ -54,8 +54,6 @@ const EFI_CERT_X509_GUID: [u8; 16] = [
 pub struct EfiCert {
     /// First 16 lowercase hex chars of SHA-256(SubjectPublicKeyInfo DER).
     pub key_id: String,
-    /// Base64-encoded SubjectPublicKeyInfo (DER).
-    pub public_key_b64: String,
     /// Base64-encoded RSA public key (PKCS#1 DER) from SubjectPublicKeyInfo.
     pub rsa_public_key_b64: String,
     /// Subject Common Name.
@@ -66,7 +64,7 @@ pub struct EfiCert {
 
 impl fmt::Display for EfiCert {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} CN={}", self.public_key_b64, self.cn)?;
+        write!(f, "{} CN={}", self.key_id, self.cn)?;
         if !self.sans.is_empty() {
             write!(f, " SAN={}", self.sans.join(","))?;
         }
@@ -460,12 +458,11 @@ fn parse_x509_cert(der_bytes: &[u8]) -> io::Result<EfiCert> {
 
     let tbs = &cert.tbs_certificate;
 
-    // Extract SubjectPublicKeyInfo as DER and base64-encode it
+    // Extract SubjectPublicKeyInfo as DER
     let spki_der = tbs
         .subject_public_key_info
         .to_der()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("SPKI DER: {}", e)))?;
-    let public_key_b64 = base64::engine::general_purpose::STANDARD.encode(&spki_der);
     let key_id = public_key_id(&spki_der);
 
     // Extract Subject CN
@@ -483,7 +480,6 @@ fn parse_x509_cert(der_bytes: &[u8]) -> io::Result<EfiCert> {
 
     Ok(EfiCert {
         key_id,
-        public_key_b64,
         rsa_public_key_b64,
         cn,
         sans,
@@ -589,17 +585,14 @@ pub fn read_efi_info(base_path: &str) -> io::Result<String> {
     }
 
     match read_boot_current(base_path) {
-        Ok(val) => out.push_str(&format!("BootCurrent: {}\n", val)),
+        Ok(val) => out.push_str(&format!("BootCurrent: Boot{:04X}\n", val)),
         Err(e) => out.push_str(&format!("BootCurrent: error: {}\n", e)),
     }
 
     match read_db(base_path) {
         Ok(certs) => {
             for (i, cert) in certs.iter().enumerate() {
-                out.push_str(&format!(
-                    "db[{}]: {} CN={}\n",
-                    i, cert.public_key_b64, cert.cn
-                ));
+                out.push_str(&format!("db[{}]: {} CN={}\n", i, cert.key_id, cert.cn));
                 if !cert.sans.is_empty() {
                     out.push_str(&format!("db[{}] SAN: {}\n", i, cert.sans.join(", ")));
                 }
@@ -648,10 +641,7 @@ mod tests {
             "CN should contain webinf.info, got: {}",
             cert.cn
         );
-        assert!(
-            !cert.public_key_b64.is_empty(),
-            "public key should not be empty"
-        );
+        assert!(!cert.key_id.is_empty(), "key_id should not be empty");
         eprintln!("db cert: {}", cert);
     }
 

@@ -1,0 +1,445 @@
+//! Local, backend-independent root names. No persistent selector is written.
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+// Field reports: five seconds was too short to type a choice on a real
+// console, and choices typed on the local keyboard were missed when the
+// kernel's preferred console was a serial/hvc device. Twenty seconds and
+// polling every active console fix both.
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+fn candidates(roots: &Path) -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(roots)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        // Only direct directories, never files, symlink escapes or terminal
+        // control characters. Do not filter by root backend or bootability.
+        if entry.file_type()?.is_dir()
+            && !name.starts_with('.')
+            && !name.chars().any(char::is_control)
+        {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn default_index(names: &[String], partition: Option<u32>) -> Option<usize> {
+    let slot = match partition {
+        Some(101) => Some("ROOT101"),
+        Some(102) => Some("ROOT102"),
+        _ => None,
+    };
+    slot.and_then(|name| names.iter().position(|n| n == name))
+        .or_else(|| names.iter().position(|n| n == "ROOTA"))
+        .or_else(|| (!names.is_empty()).then_some(0))
+}
+
+fn parse_choice(input: &[u8], names: &[String]) -> Option<usize> {
+    let value = std::str::from_utf8(input).ok()?.trim();
+    // Exact names take precedence over numbers (a root may be called "101").
+    names.iter().position(|name| name == value).or_else(|| {
+        value
+            .parse::<usize>()
+            .ok()?
+            .checked_sub(1)
+            .filter(|i| *i < names.len())
+    })
+}
+
+// Nonblocking reads are essential even after poll: canonical terminal input,
+// hangup and a racing consumer must never turn the menu into getline.
+// `consoles` is every usable interactive input device; the prompt is written
+// to all of them (console= routing may hide the preferred one from the
+// keyboard), and a single shared input buffer is filled from whichever one
+// delivers bytes first. The deadline is global: invalid input never resets it.
+fn prompt(
+    consoles: &mut Vec<fs::File>,
+    names: &[String],
+    default: usize,
+    timeout: Duration,
+) -> io::Result<usize> {
+    let deadline = Instant::now() + timeout;
+    let mut banner = String::new();
+    banner.push_str("\ninitos: select OS root (number or exact name):\n");
+    for (index, name) in names.iter().enumerate() {
+        banner.push_str(&format!(
+            "  {}. {}{}\n",
+            index + 1,
+            name,
+            if index == default { " [default]" } else { "" }
+        ));
+    }
+    banner.push_str(&format!(
+        "Default {} in {} seconds; Enter accepts default.\n",
+        names[default],
+        timeout.as_secs()
+    ));
+    for console in consoles.iter_mut() {
+        // Best effort per console: one dead output device must not mute the
+        // others.
+        let _ = console.write_all(banner.as_bytes());
+        let _ = console.flush();
+    }
+    let mut input = Vec::new();
+    loop {
+        if consoles.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "root console EOF",
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            eprintln!("initos: root menu timeout; using {}", names[default]);
+            return Ok(default);
+        }
+        let mut fds: Vec<libc::pollfd> = consoles
+            .iter()
+            .map(|console| libc::pollfd {
+                fd: console.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        let millis = remaining
+            .as_millis()
+            .saturating_add(1)
+            .min(i32::MAX as u128) as i32;
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if ready == 0 {
+            continue;
+        }
+        // Drop every dead console first, then read at most one byte from the
+        // first readable one; two file descriptors aliasing one tty input
+        // queue both poll readable, and the loser's read is WouldBlock. A
+        // console with POLLIN keeps priority over POLLERR/POLLHUP: bytes may
+        // still be buffered (the writer may have exited right after writing).
+        let mut broken: Vec<usize> = Vec::new();
+        let mut readable: Option<usize> = None;
+        for (index, fd) in fds.iter().enumerate() {
+            if fd.revents & libc::POLLIN != 0 {
+                if readable.is_none() {
+                    readable = Some(index);
+                }
+            } else if fd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+                broken.push(index);
+            }
+        }
+        for index in broken.iter().rev() {
+            consoles.remove(*index);
+        }
+        let Some(index) = readable.filter(|index| !broken.contains(index)) else {
+            continue;
+        };
+        let mut byte = [0];
+        match consoles[index].read(&mut byte) {
+            Ok(0) => {
+                // This console is gone (hangup, closed peer); keep polling
+                // the rest rather than failing a choice that may be pending
+                // there.
+                eprintln!("initos: root console EOF on one input device");
+                consoles.remove(index);
+            }
+            Ok(_) if byte[0] == b'\n' || byte[0] == b'\r' => {
+                if input.is_empty() {
+                    return Ok(default);
+                }
+                if let Some(index) = parse_choice(&input, names) {
+                    return Ok(index);
+                }
+                for console in consoles.iter_mut() {
+                    let _ =
+                        writeln!(console, "Invalid root choice; enter a listed number or name.");
+                    let _ = console.flush();
+                }
+                input.clear();
+            }
+            Ok(_) => {
+                // Bound memory even for a malicious or broken console.
+                if input.len() >= 256 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "root choice too long",
+                    ));
+                }
+                input.push(byte[0]);
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn is_tty(file: &fs::File) -> bool {
+    // SAFETY: query-only; the fd is owned and valid.
+    unsafe { libc::isatty(file.as_raw_fd()) == 1 }
+}
+
+/// Open every console that can deliver interactive input: /dev/console (the
+/// kernel's preferred console) plus each console named by
+/// /sys/class/tty/console/active and the first virtual terminal, so a choice
+/// typed on the local keyboard is seen even when the console= list ends in a
+/// serial or hvc device. Devices that fail to open or are not ttys are
+/// skipped; aliases of one device are deduplicated by device id.
+fn console_inputs() -> Vec<fs::File> {
+    use std::collections::HashSet;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut opened: Vec<fs::File> = Vec::new();
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut try_open = |path: &str| {
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)
+        else {
+            return;
+        };
+        if !is_tty(&file) {
+            return;
+        }
+        if seen.insert(file.metadata().map(|m| m.rdev()).unwrap_or(u64::MAX)) {
+            opened.push(file);
+        }
+    };
+    try_open("/dev/console");
+    if let Ok(active) = fs::read_to_string("/sys/class/tty/console/active") {
+        for name in active.split_whitespace() {
+            try_open(&format!("/dev/{name}"));
+        }
+    }
+    // The visible virtual terminal is where a physical keyboard's input
+    // lands; console= lists frequently omit it on serial-first hosts.
+    try_open("/dev/tty1");
+    opened
+}
+
+pub(super) fn select(
+    roots: &Path,
+    partition: Option<u32>,
+    explicit: Option<String>,
+) -> Option<String> {
+    // Preserve signed/test selectors, including legacy partition-scoped lookup.
+    if explicit.is_some() {
+        return explicit;
+    }
+    let names = match candidates(roots) {
+        Ok(names) => names,
+        Err(e) => {
+            eprintln!("initos: root candidates unavailable (non-critical): {e}");
+            return None;
+        }
+    };
+    let default = default_index(&names, partition)?;
+    let mut selected = default;
+    if names.len() > 1 {
+        let mut consoles = console_inputs();
+        let result = if consoles.is_empty() {
+            Err(io::Error::other("no interactive console available"))
+        } else {
+            prompt(&mut consoles, &names, default, TIMEOUT)
+        };
+        match result {
+            Ok(index) => selected = index,
+            Err(e) => eprintln!(
+                "initos: root menu unavailable (non-critical): {e}; using {}",
+                names[default]
+            ),
+        }
+    }
+    eprintln!("initos: selected OS root {}", names[selected]);
+    Some(names[selected].clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::{FromRawFd, IntoRawFd};
+    use std::os::unix::net::UnixStream;
+
+    fn names(values: &[&str]) -> Vec<String> {
+        values.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn defaults_follow_actual_slot_then_roota_then_sorted_first() {
+        let all = names(&["Debian", "ROOT101", "ROOT102", "ROOTA"]);
+        assert_eq!(default_index(&all, Some(101)), Some(1));
+        assert_eq!(default_index(&all, Some(102)), Some(2));
+        assert_eq!(default_index(&all, None), Some(3));
+        assert_eq!(default_index(&all, Some(103)), Some(3));
+        assert_eq!(
+            default_index(&names(&["Debian", "ROOTA"]), Some(101)),
+            Some(1)
+        );
+        assert_eq!(
+            default_index(&names(&["Debian", "NixOS"]), Some(102)),
+            Some(0)
+        );
+        assert_eq!(default_index(&names(&["only"]), None), Some(0));
+        assert_eq!(default_index(&[], None), None);
+    }
+
+    #[test]
+    fn direct_directories_are_candidates_not_nested_rw_or_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["ROOT101", "ROOTA", "debian/rw/upper", ".hidden"] {
+            fs::create_dir_all(temp.path().join(name)).unwrap();
+        }
+        fs::write(temp.path().join("metadata.composefs"), b"metadata").unwrap();
+        std::os::unix::fs::symlink("/outside", temp.path().join("escape")).unwrap();
+        assert_eq!(
+            candidates(temp.path()).unwrap(),
+            names(&["ROOT101", "ROOTA", "debian"])
+        );
+    }
+
+    #[test]
+    fn one_none_and_explicit_override_never_need_console() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(select(temp.path(), None, None), None);
+        fs::create_dir(temp.path().join("ROOT101")).unwrap();
+        assert_eq!(select(temp.path(), None, None).as_deref(), Some("ROOT101"));
+        assert_eq!(
+            select(temp.path(), Some(101), Some("legacy".into())).as_deref(),
+            Some("legacy")
+        );
+    }
+
+    #[test]
+    fn choices_are_validated_without_path_or_command_interpretation() {
+        let all = names(&["ROOT101", "ROOTA"]);
+        assert_eq!(parse_choice(b"2", &all), Some(1));
+        assert_eq!(parse_choice(b" ROOT101 ", &all), Some(0));
+        for bad in ["0", "3", "../ROOTA", "$(reboot)", ""] {
+            assert_eq!(parse_choice(bad.as_bytes(), &all), None);
+        }
+    }
+
+    fn console_pair() -> (fs::File, UnixStream) {
+        let (console, peer) = UnixStream::pair().unwrap();
+        console.set_nonblocking(true).unwrap();
+        (
+            unsafe { fs::File::from_raw_fd(console.into_raw_fd()) },
+            peer,
+        )
+    }
+
+    #[test]
+    fn timeout_bad_input_partial_input_and_eof_are_bounded() {
+        let all = names(&["ROOT101", "ROOTA"]);
+        let (mut console, mut peer) = console_pair();
+        peer.write_all(b"invalid\npartial").unwrap();
+        let start = Instant::now();
+        let mut consoles = vec![console];
+        assert_eq!(
+            prompt(&mut consoles, &all, 1, Duration::from_millis(25)).unwrap(),
+            1
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let (console, peer) = console_pair();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut consoles = vec![console];
+        assert_eq!(
+            prompt(&mut consoles, &all, 1, TIMEOUT).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn console_accepts_index_name_and_empty_line() {
+        for (input, expected) in [("1\n", 0), ("ROOTA\n", 1), ("\n", 1), ("bad\n1\n", 0)] {
+            let (mut console, mut peer) = console_pair();
+            peer.write_all(input.as_bytes()).unwrap();
+            let mut consoles = vec![console];
+            assert_eq!(
+                prompt(&mut consoles, &names(&["ROOT101", "ROOTA"]), 1, TIMEOUT).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn menu_timeout_is_twenty_seconds() {
+        // Field report: five seconds was too short to type a choice.
+        assert_eq!(TIMEOUT, Duration::from_secs(20));
+    }
+
+    #[test]
+    fn delayed_input_within_budget_selects_the_typed_root_not_the_default() {
+        let all = names(&["ROOT101", "ROOTA"]);
+        let (mut console, mut peer) = console_pair();
+        let mut consoles = vec![console];
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            peer.write_all(b"2\n").unwrap();
+        });
+        let start = Instant::now();
+        assert_eq!(
+            prompt(&mut consoles, &all, 0, Duration::from_secs(5)).unwrap(),
+            1
+        );
+        assert!(start.elapsed() >= Duration::from_millis(50));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn hard_deadline_is_never_reset_by_invalid_input() {
+        let all = names(&["ROOT101", "ROOTA"]);
+        let (mut console, mut peer) = console_pair();
+        // Two bad choices plus a late good one: the good choice lands inside
+        // the budget, so selection still works; the deadline itself stays
+        // fixed (total time <= budget + slack, never budget per attempt).
+        peer.write_all(b"9\nbad\n").unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            peer.write_all(b"1\n").unwrap();
+        });
+        let mut consoles = vec![console];
+        assert_eq!(
+            prompt(&mut consoles, &all, 1, Duration::from_secs(5)).unwrap(),
+            0
+        );
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn eof_on_one_console_keeps_polling_the_others() {
+        let all = names(&["ROOT101", "ROOTA"]);
+        let (dead, dead_peer) = console_pair();
+        dead_peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let (mut live, mut live_peer) = console_pair();
+        let mut consoles = vec![dead, live];
+        live_peer.write_all(b"1\n").unwrap();
+        // The EOF'd console is dropped (closing it), the choice on the live
+        // one is honored, and the whole prompt returns instead of hanging.
+        assert_eq!(
+            prompt(&mut consoles, &all, 1, TIMEOUT).unwrap(),
+            0
+        );
+        // Only the dead console was dropped; the live one still exists.
+        assert_eq!(consoles.len(), 1);
+    }
+}
