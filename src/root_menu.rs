@@ -12,6 +12,26 @@ use std::time::{Duration, Instant};
 // polling every active console fix both.
 const TIMEOUT: Duration = Duration::from_secs(20);
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Selection {
+    Root(String),
+    Mesh,
+    Recovery,
+}
+
+const MESH: &str = "mesh-init";
+const RECOVERY: &str = "Recovery";
+
+fn selection(name: String) -> Selection {
+    if name == RECOVERY {
+        Selection::Recovery
+    } else if name == MESH {
+        Selection::Mesh
+    } else {
+        Selection::Root(name)
+    }
+}
+
 fn candidates(roots: &Path) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in fs::read_dir(roots)? {
@@ -22,6 +42,8 @@ fn candidates(roots: &Path) -> io::Result<Vec<String>> {
         // Only direct directories, never files, symlink escapes or terminal
         // control characters. Do not filter by root backend or bootability.
         if entry.file_type()?.is_dir()
+            && name != MESH
+            && name != RECOVERY
             && !name.starts_with('.')
             && !name.chars().any(char::is_control)
         {
@@ -239,12 +261,12 @@ pub(super) fn select(
     roots: &Path,
     partition: Option<u32>,
     explicit: Option<String>,
-) -> Option<String> {
+) -> Option<Selection> {
     // Preserve signed/test selectors, including legacy partition-scoped lookup.
     if explicit.is_some() {
-        return explicit;
+        return explicit.map(selection);
     }
-    let names = match candidates(roots) {
+    let mut names = match candidates(roots) {
         Ok(names) => names,
         Err(e) => {
             eprintln!("initos: root candidates unavailable (non-critical): {e}");
@@ -252,6 +274,10 @@ pub(super) fn select(
         }
     };
     let default = default_index(&names, partition)?;
+    // No distro roots: preserve immediate default-image boot, without a pause.
+    // The reserved built-in choice can never resolve to a STATE directory.
+    names.push(MESH.to_string());
+    names.push(RECOVERY.to_string());
     let mut selected = default;
     if names.len() > 1 {
         let mut consoles = console_inputs();
@@ -269,7 +295,7 @@ pub(super) fn select(
         }
     }
     eprintln!("initos: selected OS root {}", names[selected]);
-    Some(names[selected].clone())
+    Some(selection(names[selected].clone()))
 }
 
 #[cfg(test)]
@@ -320,10 +346,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         assert_eq!(select(temp.path(), None, None), None);
         fs::create_dir(temp.path().join("ROOT101")).unwrap();
-        assert_eq!(select(temp.path(), None, None).as_deref(), Some("ROOT101"));
+        assert_eq!(select(temp.path(), None, None), Some(Selection::Root("ROOT101".into())));
         assert_eq!(
-            select(temp.path(), Some(101), Some("legacy".into())).as_deref(),
-            Some("legacy")
+            select(temp.path(), Some(101), Some("legacy".into())),
+            Some(Selection::Root("legacy".into()))
         );
     }
 
@@ -335,6 +361,21 @@ mod tests {
         for bad in ["0", "3", "../ROOTA", "$(reboot)", ""] {
             assert_eq!(parse_choice(bad.as_bytes(), &all), None);
         }
+    }
+
+    #[test]
+    fn recovery_is_reserved_and_typed_even_with_state_name_collision() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join(MESH)).unwrap();
+        fs::create_dir(temp.path().join(RECOVERY)).unwrap();
+        assert!(candidates(temp.path()).unwrap().is_empty());
+        assert_eq!(select(temp.path(), None, Some(MESH.into())), Some(Selection::Mesh));
+        assert_eq!(selection(MESH.into()), Selection::Mesh);
+        assert_eq!(select(temp.path(), None, Some(RECOVERY.into())), Some(Selection::Recovery));
+        // Recovery is appended after the existing distro default is chosen.
+        let all = names(&["ROOTA", MESH]);
+        assert_eq!(default_index(&all, None), Some(0));
+        assert_eq!(parse_choice(b"mesh-init", &all), Some(1));
     }
 
     fn console_pair() -> (fs::File, UnixStream) {

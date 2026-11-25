@@ -139,6 +139,27 @@ pub fn add_key(path: &str, raw_key: &[u8]) -> Result<Vec<u8>, Box<dyn std::error
     Ok(buf[8..8 + FSCRYPT_KEY_IDENTIFIER_SIZE].to_vec())
 }
 
+/// Check usability only AFTER the typed-password candidate matched the policy.
+/// A cached TPM key's PRESENT status alone is not password authentication.
+pub fn require_key_present(path: &str, identifier: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    if identifier.len() != FSCRYPT_KEY_IDENTIFIER_SIZE {
+        return Err("invalid fscrypt v2 key identifier".into());
+    }
+    // fscrypt_get_key_status_arg: 40-byte key_spec, 24 reserved input bytes,
+    // then status/flags/user_count and 13 reserved output words (128 bytes).
+    let mut arg = [0u8; 128];
+    arg[..4].copy_from_slice(&FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER.to_ne_bytes());
+    arg[8..24].copy_from_slice(identifier);
+    let file = OpenOptions::new().read(true).open(path)?;
+    if unsafe { libc::ioctl(file.as_raw_fd(), 0xC080_661Au32 as _, arg.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if u32::from_ne_bytes(arg[64..68].try_into()?) != 2 {
+        return Err("matching fscrypt key is not present".into());
+    }
+    Ok(())
+}
+
 /// Set a v2 fscrypt encryption policy on an empty directory.
 ///
 /// Uses AES-256-XTS for contents and AES-256-CTS for filenames.

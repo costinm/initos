@@ -33,9 +33,59 @@ fn retained_or_new(
     Ok(key)
 }
 
-fn authenticated<T>(path: &Path, password: &str, action: impl FnOnce() -> T) -> Result<T> {
-    recover(path, password)?;
+fn authenticated_with<T>(
+    path: &Path,
+    password: &str,
+    validate: impl FnOnce(&[u8]) -> Result<()>,
+    action: impl FnOnce() -> T,
+) -> Result<T> {
+    let key = recover(path, password)?;
+    validate(&key)?;
     Ok(action())
+}
+
+fn authenticated<T>(path: &Path, password: &str, action: impl FnOnce() -> T) -> Result<T> {
+    authenticated_with(path, password, |key| authenticate_state_key(Path::new("/z/c"), key), action)
+}
+
+// Decryption only supplies a candidate. ADD_KEY accepts wrong keys too, so
+// compare its kernel-derived v2 identifier even if TPM already unlocked c.
+// Unlike unlock_existing, this must never install policy or create directories.
+fn authenticate_state_key(c: &Path, key: &[u8]) -> Result<()> {
+    let dir = c.to_str().ok_or("invalid STATE path")?;
+    validate_state_key(
+        key,
+        crate::fscrypt::policy_identifier(dir)?,
+        |padded| crate::fscrypt::add_key(dir, padded),
+        |identifier| {
+            crate::fscrypt::require_key_present(dir, identifier)?;
+            // Exercise the actual encrypted directory, not a home/marker.
+            for entry in fs::read_dir(c)? {
+                entry?;
+            }
+            Ok(())
+        },
+    )
+}
+
+fn validate_state_key(
+    key: &[u8],
+    policy: Option<Vec<u8>>,
+    add: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+    unlocked: impl FnOnce(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let policy = policy.filter(|id| id.len() == 16)
+        .ok_or("recovery authentication requires an existing fscrypt v2 policy")?;
+    if key.is_empty() {
+        return Err("empty fscrypt key".into());
+    }
+    // Same key expansion as canonical init-c; no new credential format.
+    let padded: Vec<u8> = (0..64).map(|i| key[i % key.len()]).collect();
+    let identifier = add(&padded)?;
+    if identifier != policy {
+        return Err("recovery key does not match fscrypt policy".into());
+    }
+    unlocked(&identifier)
 }
 
 fn test_fixture_password() -> Result<String> {
@@ -568,7 +618,8 @@ fn configure_user_shell(
     Ok(())
 }
 
-/// Authenticate only by successful age decryption, never by unlocked STATE.
+/// Authenticate by age decryption AND the candidate's kernel-derived fscrypt
+/// identifier matching actual provisioned STATE, never by unlocked status alone.
 /// No shell is constructed before authentication succeeds.
 ///
 /// Without arguments: canonical root recovery console (PID1 locked-state
@@ -928,15 +979,73 @@ mod tests {
         assert_eq!(generated.get(), 1);
         assert!(retained_or_new(&path, "wrong", generate).is_err());
         let shells = Cell::new(0);
-        assert!(authenticated(&path, "", || shells.set(1)).is_err());
+        assert!(authenticated_with(&path, "", |_| Ok(()), || shells.set(1)).is_err());
         assert_eq!(shells.get(), 0);
-        assert!(authenticated(&path, "wrong", || shells.set(1)).is_err());
+        assert!(authenticated_with(&path, "wrong", |_| Ok(()), || shells.set(1)).is_err());
         assert_eq!(shells.get(), 0);
-        authenticated(&path, "password", || shells.set(1)).unwrap();
+        authenticated_with(&path, "password", |_| Ok(()), || shells.set(1)).unwrap();
         assert_eq!(shells.get(), 1);
         fs::write(&path, b"interrupted/corrupt ciphertext").unwrap();
         assert!(retained_or_new(&path, "password", generate).is_err());
         assert_eq!(generated.get(), 1);
+    }
+
+    #[test]
+    fn replaced_envelope_is_not_state_authentication_even_when_already_unlocked() {
+        use std::cell::Cell;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fake.age");
+        save_recovery(&path, "attacker password", b"wrong key").unwrap();
+        let shell = Cell::new(false);
+        for already_unlocked in [false, true] {
+            let checked = Cell::new(false);
+            let result = authenticated_with(&path, "attacker password", |key| {
+                assert_eq!(key, b"wrong key");
+                validate_state_key(key, Some(vec![1; 16]), |_| {
+                    // The kernel accepts an unrelated candidate too.
+                    Ok(vec![2; 16])
+                }, |_| {
+                    checked.set(true);
+                    assert!(already_unlocked);
+                    Ok(())
+                })
+            }, || shell.set(true));
+            assert!(result.is_err());
+            assert!(!checked.get(), "cached unlock must not authorize a wrong candidate");
+            assert!(!shell.get());
+        }
+    }
+
+    #[test]
+    fn state_authentication_requires_policy_match_and_usable_key() {
+        use std::cell::Cell;
+        for policy in [None, Some(vec![]), Some(vec![1; 15])] {
+            assert!(validate_state_key(b"key", policy,
+                |_| panic!("missing/invalid policy must fail before adding a key"),
+                |_| panic!("must not reach unlock")).is_err());
+        }
+        for already_unlocked in [false, true] {
+            let usable = Cell::new(false);
+            validate_state_key(b"key", Some(vec![1; 16]), |expanded| {
+                assert_eq!(expanded.len(), 64);
+                assert_eq!(&expanded[..6], b"keykey");
+                Ok(vec![1; 16])
+            }, |_| {
+                // Both newly-unlocked and already-unlocked paths must check.
+                let _ = already_unlocked;
+                usable.set(true);
+                Ok(())
+            }).unwrap();
+            assert!(usable.get());
+        }
+        assert!(validate_state_key(b"key", Some(vec![1; 16]),
+            |_| Ok(vec![1; 16]), |_| Err("kernel key unavailable".into())).is_err());
+        assert!(validate_state_key(b"", Some(vec![1; 16]),
+            |_| panic!("empty key"), |_| Ok(())).is_err());
+        // Unencrypted, absent, or unsupported filesystems are not credentials.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(authenticate_state_key(dir.path(), b"key").is_err());
+        assert!(authenticate_state_key(&dir.path().join("missing"), b"key").is_err());
     }
 
     #[test]

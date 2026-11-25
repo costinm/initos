@@ -14,8 +14,23 @@ use std::time::{Duration, Instant};
 const DEV_TPM_PREFIX: &[u8] = b"devc:";
 const SECURE_TPM_PREFIX: &[u8] = b"secc:";
 
+#[path = "boot_log.rs"]
+mod boot_log;
+
+// Mirror boot diagnostics, not authentication input or distro child output.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        std::eprintln!($($arg)*);
+        $crate::boot::boot_log::record(format_args!($($arg)*));
+    }};
+}
+
 #[path = "root_menu.rs"]
 mod root_menu;
+#[path = "boot_mesh.rs"]
+mod boot_mesh;
+#[path = "boot_handoff.rs"]
+mod boot_handoff;
 
 /// Firmware's detected partition is authoritative; STATE paths are not.
 fn publish_next_slot(state: &Path, partition: Option<u32>) -> io::Result<()> {
@@ -383,12 +398,16 @@ fn mount_os_store_images(state_mount: &str, root_mount: &str, verified_boot: boo
 
 /// loop-mount, preserve host images under /mnt, and switch_root.
 pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
+    boot_log::enable();
     // None  = EFI SecureBoot state could not be read (hard fail, no dev fallback)
     // Some(false) = SecureBoot explicitly disabled (dev initrd fallback applies)
     // Some(true)  = SecureBoot enabled (verified mode, hard fail on errors)
     let verified_boot_mode: std::cell::Cell<Option<bool>> = std::cell::Cell::new(None);
 
     let boot_run = || -> Result<(), Box<dyn std::error::Error>> {
+        // Keep PID 1's original fs_struct and mount namespace for firmware
+        // lookup, while allowing MS_MOVE during normal and rescue handoffs.
+        make_boot_mounts_private()?;
         for (fs, mp) in [
             ("proc", "/proc"),
             ("sysfs", "/sys"),
@@ -400,6 +419,7 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
                 Err(e) => eprintln!("initos: failed to mount {} at {}: {}", fs, mp, e),
             };
         }
+        boot_log::open_kmsg();
 
         // INITOS_IMG / INITOS_DATA arrive as plain env vars: the kernel
         // exports unrecognized `NAME=value` boot args into init's
@@ -501,6 +521,9 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
         crate::mount::mount_filesystem(dev.to_str().unwrap(), state_mount, "ext4", false)?;
+        if let Err(e) = boot_log::mounted_state() {
+            eprintln!("initos: cannot pin mounted STATE for failure diagnostics: {e}");
+        }
         eprintln!("initos: mounted data device at {}", state_mount);
         publish_next_slot_best_effort(Path::new(state_mount), boot_partition_id);
         // Copy-installed CAS objects need preparation before the first
@@ -564,6 +587,16 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
             boot_partition_id,
             explicit_root.clone(),
         );
+        if selected_root == Some(root_menu::Selection::Mesh) {
+            return boot_signed_sidecar(state_mount, boot_partition_id, false);
+        }
+        if selected_root == Some(root_menu::Selection::Recovery) {
+            return boot_signed_sidecar(state_mount, boot_partition_id, true);
+        }
+        let selected_root = match selected_root {
+            Some(root_menu::Selection::Root(name)) => Some(name),
+            _ => None,
+        };
         let root_image = mount_rootfs(
             state_mount,
             root_mount,
@@ -592,15 +625,19 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
         // boot sidecar is mounted at /mnt/initos so its verified tools are
         // always reachable, and hosts that do not carry /opt payloads
         // themselves get them bind-mounted from it.
-        if let Err(e) = mount_sidecar(
+        let signed_sidecar_mounted = match mount_sidecar(
             state_mount,
             root_mount,
             root_image.as_deref(),
             verified_boot,
             boot_partition_id,
         ) {
-            eprintln!("initos: boot sidecar not available (continuing): {}", e);
-        }
+            Ok(verified) => verified,
+            Err(e) => {
+                eprintln!("initos: boot sidecar not available (continuing): {}", e);
+                false
+            }
+        };
         // ROOTA hosts: make the INITOS_IMG payload visible at /mnt/<stem>
         // for the machine-local init script to inspect, chroot or cut over.
         stage_root_image(
@@ -617,30 +654,15 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("initos: state path binds incomplete (continuing): {}", e);
         }
         mount_system_filesystems(root_mount).map_err(|e| format!("system filesystems: {}", e))?;
+        if let Err(e) = boot_handoff::shared_nix_links(Path::new(root_mount)) {
+            eprintln!("initos: shared Nix runtime links incomplete (continuing): {e}");
+        }
 
-        let init =
-            select_init(state_mount, root_mount).map_err(|e| format!("init selection: {}", e))?;
-        if init.path == "/sbin/init"
-            || init.path == "/lib/systemd/systemd"
-            || init.path == "/nix/var/nix/profiles/system/init"
-            || init.path == "/nix/var/nix/profiles/system/bin/init"
-        {
-            // NixOS roots own /opt (the sidecar's /opt is not bound there), so the
-            // helper is normally absent on them; the is_file check skips it
-            // harmlessly without forcing an /opt bind onto NixOS.
-            let helper = Path::new(root_mount).join("opt/initos/bin/initos-mesh-units");
-            if helper.is_file() {
-                match process::Command::new("/opt/busybox/bin/sh")
-                    .arg(&helper)
-                    .arg(root_mount)
-                    .status()
-                {
-                    Ok(status) if status.success() => {}
-                    result => eprintln!(
-                        "initos: runtime mesh unit enablement unavailable ({:?}); read-only roots must package lookup/wants links",
-                        result
-                    ),
-                }
+        let init = select_init(state_mount, root_mount, boot_partition_id)?;
+        if init.systemd {
+            boot_handoff::prepare_environment(Path::new(root_mount))?;
+            if let Err(e) = boot_handoff::link_mesh_unit(Path::new(root_mount), signed_sidecar_mounted) {
+                eprintln!("initos: optional mesh unit not linked: {e}; read-only roots must prepackage unit links");
             }
         }
         eprintln!(
@@ -653,16 +675,18 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Err(e) = boot_run() {
         eprintln!("initos: boot failed: {}", e);
+        boot_log::save_failure();
         if allow_dev_fallback(verified_boot_mode.get()) {
-            let dev_init_path = "/opt/initos/bin/initos-initrd";
+            let dev_init_path = "/opt/busybox/bin/sh";
             let boot_error = e.to_string().replace('\0', "\\0");
             env::set_var("INITOS_BOOT_ERROR", &boot_error);
             eprintln!(
-                "initos: executing initrd fallback: {} error={}",
+                "initos: executing insecure emergency shell: {} error={}",
                 dev_init_path, boot_error
             );
             let init_c = std::ffi::CString::new(dev_init_path).unwrap();
-            let argv = [init_c.as_ptr(), std::ptr::null()];
+            let interactive = std::ffi::CString::new("-i").unwrap();
+            let argv = [init_c.as_ptr(), interactive.as_ptr(), std::ptr::null()];
             unsafe { libc::execv(init_c.as_ptr(), argv.as_ptr()) };
 
             eprintln!(
@@ -683,22 +707,57 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn make_boot_mounts_private() -> std::io::Result<()> {
+    // CLONE_NEWNS would also unshare fs_struct (CLONE_FS), losing the
+    // kernel's userspace_init_fs used for firmware reads after handoff.
+    if unsafe {
+        libc::mount(std::ptr::null(), c"/".as_ptr(), std::ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE, std::ptr::null())
+    } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// With locked STATE, ignore mutable init overrides and OS roots altogether.
 /// The independently verified active-slot sidecar is the only rescue root.
 fn boot_locked_state_rescue(
     state_mount: &str,
     boot_partition_id: Option<u32>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    boot_signed_sidecar(state_mount, boot_partition_id, true)
+}
+
+fn boot_signed_sidecar(
+    state_mount: &str,
+    boot_partition_id: Option<u32>,
+    recovery: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    boot_signed_sidecar_at(state_mount, boot_partition_id, recovery, "/sysroot")
+}
+
+fn boot_signed_sidecar_at(
+    state_mount: &str,
+    boot_partition_id: Option<u32>,
+    recovery: bool,
+    root: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let image = find_host_image(state_mount, "initos.erofs", boot_partition_id, true)?
-        .ok_or("no signed sidecar available for locked-state rescue")?;
+        .ok_or("no signed sidecar available for recovery or mesh boot")?;
     let image = image.to_str().ok_or("invalid sidecar path")?;
     verify_image_trusted(image, "", true)?;
-    let root = "/sysroot";
     crate::mount::mount_loop(image, root)?;
     crate::mount::bind_mount(state_mount, &format!("{root}/z"))?;
     mount_system_filesystems(root)?;
-    // No writes to locked c, and no manifests or hooks from mutable STATE.
-    mount_fs_in_root(root, "tmpfs", "home", "tmpfs")?;
+    // Recovery never depends on persistent home, even when STATE unlocked.
+    if recovery || !c_is_unlocked(&Path::new(state_mount).join("c")) {
+        mount_fs_in_root(root, "tmpfs", "home", "tmpfs")?;
+    }
+    if !recovery {
+        // The signed rescue image is read-only and may not provide /root or
+        // /nix mountpoints. These conveniences must not prevent mesh PID 1.
+        bind_encrypted_state_paths(state_mount, root)?;
+    }
     // Recovery networking needs the same verified kernel modules and firmware
     // as a normal boot. The boot CAS must be prepared before any
     // verity=require mount; the same active-slot and signature gates apply.
@@ -713,17 +772,19 @@ fn boot_locked_state_rescue(
     } else {
         eprintln!("initos: verified rescue modules and firmware mounted");
     }
-    env::set_var("INITOS_LOCKED_RESCUE", "1");
-    env::set_var("MESH_INIT_DIR", "/home/ssh-mesh/etc/mesh-init");
-    env::set_var(
-        "MESH_INIT_DEFAULTS_DIR",
-        "/opt/ssh-mesh/share/mesh-init/defaults",
-    );
-    env::set_var("MESH_LOG_DIR", "/home/ssh-mesh/logs");
-    env::set_var("MESH_RUN_BASE", "/run/mesh");
-    env::set_var("MESH_INIT_SOCK", "/run/mesh/mesh-init/mesh.sock");
-    eprintln!("initos: verified locked-state rescue; console requires recovery password");
-    crate::mount::switch_root_with_args(root, "/opt/initos/bin/initos-mesh", &["pid1"])?;
+    let init = if recovery {
+        // No supervisor, mutable manifests, profiles, or persistent home.
+        env::set_var("HOME", "/");
+        env::set_var("PATH", "/opt/busybox/bin:/opt/initos/bin:/opt/ssh-mesh/bin");
+        eprintln!("initos: verified local recovery; console requires recovery password");
+        "/opt/initos/bin/initos-login"
+    } else {
+        boot_mesh::prepare(Path::new(root))?;
+        eprintln!("initos: verified mesh boot; persistent manifests are operator-owned");
+        boot_mesh::INIT
+    };
+    eprintln!("initos: switching root to {root} init={init} args=[]");
+    crate::mount::switch_root_with_args(root, init, &[])?;
     Ok(())
 }
 
@@ -1229,7 +1290,7 @@ fn mount_sidecar(
     root_image: Option<&Path>,
     verified_boot: bool,
     boot_partition_id: Option<u32>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<bool, Box<dyn std::error::Error>> {
     let sidecar = match find_host_image(
         state_mount,
         "initos.erofs",
@@ -1241,7 +1302,7 @@ fn mount_sidecar(
             eprintln!(
                 "initos: boot sidecar initos.erofs not found - continuing without /mnt/initos"
             );
-            return Ok(());
+            return Ok(false);
         }
     };
     let sidecar_str = sidecar
@@ -1250,9 +1311,13 @@ fn mount_sidecar(
     verify_image_trusted(sidecar_str, "", verified_boot)?;
     if root_image == Some(sidecar.as_path()) {
         // The root IS the sidecar image; it is already mounted whole.
-        return Ok(());
+        return Ok(false);
     }
     let target = Path::new(root_mount).join("mnt/initos");
+    // Do not mount through a distro-controlled alias or an old lookup path.
+    if boot_handoff::resolve(Path::new(root_mount), "/mnt/initos")? != target {
+        return Err("sidecar mountpoint must not contain symlinks".into());
+    }
     let target_str = target
         .to_str()
         .ok_or_else(|| format!("path is not valid UTF-8: {}", target.display()))?;
@@ -1263,7 +1328,15 @@ fn mount_sidecar(
         sidecar.display(),
         target_str
     );
+    // /opt enrichment is optional and can fail on a read-only distro. That
+    // must not discard proof that the signed /mnt/initos mount succeeded.
+    if let Err(e) = bind_sidecar_opt(root_mount, &target) {
+        eprintln!("initos: sidecar /opt binds incomplete (continuing): {e}");
+    }
+    Ok(verified_boot)
+}
 
+fn bind_sidecar_opt(root_mount: &str, target: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if Path::new(root_mount).join("nix/store").is_dir() {
         eprintln!(
             "initos: nix store in root - /opt is activation-owned, sidecar exposed at /mnt/initos only"
@@ -1311,6 +1384,7 @@ fn mount_sidecar(
 struct SelectedInit {
     path: String,
     args: Vec<&'static str>,
+    systemd: bool,
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -1320,36 +1394,40 @@ fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// An init candidate must be an executable regular file: a directory with
-/// the x bit set is never a program.
-fn is_executable_file(path: &Path) -> bool {
-    path.is_file() && is_executable(path)
-}
-
 fn select_init(
     state_mount: &str,
     root_mount: &str,
+    boot_partition_id: Option<u32>,
 ) -> Result<SelectedInit, Box<dyn std::error::Error>> {
     if let Ok(init) = env::var("INITOS_INIT") {
         return Ok(SelectedInit {
             path: init,
             args: Vec::new(),
+            systemd: false,
         });
     }
 
-    // TODO: remove c/initos/init after all hosts have migrated.
-    for relative in ["c/home/system/etc/init", "c/initos/init"] {
+    // Only the actual numbered boot slot may supply a per-slot override.
+    // Never consult the legacy global c/initos/init.
+    let slot_init = boot_partition_id
+        .filter(|id| matches!(id, 101 | 102))
+        .map(|id| format!("c/initos/init-{id}"));
+    for relative in slot_init
+        .as_deref()
+        .into_iter()
+        .chain(std::iter::once("c/home/system/etc/init"))
+    {
         let encrypted_init = Path::new(state_mount).join(relative);
         if encrypted_init.is_file() {
             if is_executable(&encrypted_init) {
                 return Ok(SelectedInit {
                     path: format!("/z/{}", relative),
                     args: Vec::new(),
+                    systemd: false,
                 });
             }
             // Hand-copied overrides land without the exec bit surprisingly
-            // often; executing them later would wedge every slot at once
-            // because the file is shared STATE-side. Skip and say why.
+            // often; skip them and say why rather than failing handoff.
             eprintln!(
                 "initos: WARNING {} is not executable (chmod 755 it) - ignoring override",
                 encrypted_init.display()
@@ -1357,85 +1435,12 @@ fn select_init(
         }
     }
 
-    // NixOS profile init candidates are gated on the root's /etc/NIXOS
-    // marker: after the store bind, /nix/var/nix/profiles holds whichever
-    // profile tree applies to this root (the root-local one, when the
-    // profiles bind above put it in place). A non-NixOS root (Debian) has
-    // no marker, so a profile present in the SHARED store - e.g. left by
-    // another root or the host's own nix usage - can never hijack init
-    // selection: Debian keeps booting its own /sbin/init. The profile
-    // candidates list the toplevel `init` first (the real NixOS system
-    // entrypoint, `system/init`, which pins systemConfig and runs
-    // activation + systemd); `system/bin/init` is kept for older layouts.
-    // The root's explicit /sbin/init -> <system>/init symlink remains a
-    // profile-independent fallback and keeps working on older releases
-    // without the profiles bind.
-    if Path::new(root_mount).join("etc/NIXOS").exists() {
-        for candidate in [
-            "/nix/var/nix/profiles/system/init",
-            "/nix/var/nix/profiles/system/bin/init",
-        ] {
-            let path = Path::new(root_mount).join(candidate.trim_start_matches('/'));
-            if is_executable_file(&path) {
-                return Ok(SelectedInit {
-                    path: candidate.to_string(),
-                    args: Vec::new(),
-                });
-            }
-            if path.exists() {
-                eprintln!("initos: {} is not an executable file - skipping", candidate);
-            }
-        }
-    }
-
-    for candidate in ["/sbin/init"] {
-        let path = Path::new(root_mount).join(candidate.trim_start_matches('/'));
-        if is_executable_file(&path) {
-            return Ok(SelectedInit {
-                path: candidate.to_string(),
-                args: Vec::new(),
-            });
-        }
-        if path.exists() {
-            eprintln!("initos: {} is not an executable file - skipping", candidate);
-        }
-    }
-
-    let systemd = "/lib/systemd/systemd";
-    if resolve_root_path(root_mount, systemd.trim_start_matches('/'))?.is_file() {
-        return Ok(SelectedInit {
-            path: systemd.to_string(),
-            args: vec!["--system"],
-        });
-    }
-
-    // With no distro init, use the bundled supervisor as PID 1, never as a
-    // second background init. Overrides and distro init retain precedence.
-    let mesh = "/opt/initos/bin/initos-mesh";
-    if is_executable_file(&Path::new(root_mount).join(mesh.trim_start_matches('/')))
-        && is_executable_file(&Path::new(root_mount).join("opt/ssh-mesh/bin/mesh-init"))
-    {
-        return Ok(SelectedInit {
-            path: mesh.to_string(),
-            args: vec!["pid1"],
-        });
-    }
-
-    for candidate in [
-        "/opt/initos/bin/initos-init",
-        // sidecar-rescue: a distro root without its own /opt/initos can
-        // still boot through the verified sidecar mount.
-        "/mnt/initos/opt/initos/bin/initos-init",
-    ] {
-        if is_executable_file(&Path::new(root_mount).join(candidate.trim_start_matches('/'))) {
-            return Ok(SelectedInit {
-                path: candidate.to_string(),
-                args: Vec::new(),
-            });
-        }
-    }
-
-    Err("no init found: checked /z/c/home/system/etc/init, /z/c/initos/init (legacy), [etc/NIXOS roots only] /nix/var/nix/profiles/system/init, /nix/var/nix/profiles/system/bin/init, /sbin/init, /lib/systemd/systemd, /opt/initos/bin/initos-mesh, /opt/initos/bin/initos-init, /mnt/initos/opt/initos/bin/initos-init (each must be an executable file)".into())
+    let init = boot_handoff::select(Path::new(root_mount))?;
+    Ok(SelectedInit {
+        path: init.path,
+        args: if init.systemd { vec!["--system"] } else { Vec::new() },
+        systemd: init.systemd,
+    })
 }
 
 fn unlock_state_c(
@@ -1561,10 +1566,8 @@ fn unlock_attempt(
 /// attempts. It starts after the TPM unseal fails or the TPM is absent, so
 /// silence or partial input can never block an unattended boot: at expiry
 /// the read fails with a distinct timeout and the boot continues to the
-/// verified locked-state rescue. The post-mesh rescue console login
-/// (state::console_login) and explicit CLI provisioning stay interactive by
-/// design: the login is a supervised child after mesh starts, so waiting on
-/// it never blocks sshd, and `initos init-c` runs with a user at the console.
+/// verified local recovery. Its console login and explicit CLI provisioning
+/// stay interactive by design; recovery is independent of mesh networking.
 const BOOT_PASSWORD_BUDGET_SECS: u64 = 30;
 
 fn boot_password_budget() -> Duration {
@@ -1876,28 +1879,59 @@ fn bind_encrypted_state_paths(
     state_mount: &str,
     root_mount: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    bind_if_both_dirs_exist(
-        &Path::new(state_mount).join("c/home"),
-        &Path::new(root_mount).join("home"),
-    )?;
-    bind_if_both_dirs_exist(
-        &Path::new(state_mount).join("c/home/root"),
-        &Path::new(root_mount).join("root"),
-    )?;
-    bind_if_both_dirs_exist(
-        &Path::new(state_mount).join("c/nix"),
-        &Path::new(root_mount).join("nix"),
-    )?;
+    for (source, target) in [
+        (Path::new(state_mount).join("c/home"), Path::new(root_mount).join("home")),
+        (Path::new(state_mount).join("c/home/root"), Path::new(root_mount).join("root")),
+        (Path::new(state_mount).join("c/nix"), Path::new(root_mount).join("nix")),
+    ] {
+        optional_bind(&source, &target, bind_if_both_dirs_exist);
+    }
     // The store bind above replaces the root's whole /nix with the shared
-    // host tree (STATE c/nix), including /nix/var/nix/profiles: there is
-    // ONE shared system profile per host, installed by the official
-    // nixos-install (docs/usage-nix.md). Per-root profile isolation
-    // (re-binding ROOT/nix/var/nix/profiles) was removed: roots are gated
-    // by /etc/NIXOS instead - select_init only considers profile init
-    // candidates for NixOS-marked roots, so a shared profile can never
-    // hijack a Debian root, and there is deliberately a single NixOS root
-    // per host sharing one profile.
+    // host tree (STATE c/nix), including /nix/var/nix/profiles. Init selection
+    // never consults that shared profile: each root supplies /sbin/init or a
+    // conventional systemd path, unless an operator override owns handoff.
     Ok(())
+}
+
+fn optional_bind(
+    source: &Path,
+    target: &Path,
+    bind: impl FnOnce(&Path, &Path) -> Result<(), Box<dyn std::error::Error>>,
+) -> bool {
+    match bind(source, target) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!(
+                "initos: optional bind source={} target={} failed (continuing): {}",
+                source.display(), target.display(), e
+            );
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod optional_bind_tests {
+    use super::*;
+
+    #[test]
+    fn selected_mesh_root_missing_optional_mountpoint_is_nonfatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let root = dir.path().join("signed-mesh");
+        fs::create_dir_all(state.join("c/home/root")).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        // Force a real target creation failure without CAP_SYS_ADMIN.
+        fs::write(root.join("home"), b"not a mountpoint").unwrap();
+        assert!(!optional_bind(&state.join("c/home"), &root.join("home"), bind_if_both_dirs_exist));
+        // The complete production loop also attempts /root and /nix and returns
+        // success rather than aborting mesh preparation after the failed bind.
+        fs::write(root.join("root"), b"not a mountpoint").unwrap();
+        assert!(bind_encrypted_state_paths(state.to_str().unwrap(), root.to_str().unwrap()).is_ok());
+        let mut attempted = false;
+        assert!(optional_bind(&state, &root, |_, _| { attempted = true; Ok(()) }));
+        assert!(attempted);
+    }
 }
 
 fn bind_if_both_dirs_exist(source: &Path, target: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -2502,25 +2536,75 @@ mod tests {
     }
 
     #[test]
-    fn migration_init_override_prefers_new_and_falls_back() {
+    fn select_init_slot_override_matches_boot_partition_only() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempdir().unwrap();
         let state = dir.path().to_str().unwrap();
         let current = dir.path().join("c/home/system/etc/init");
         let legacy = dir.path().join("c/initos/init");
-        for path in [&current, &legacy] {
+        let slot101 = dir.path().join("c/initos/init-101");
+        let slot102 = dir.path().join("c/initos/init-102");
+        let unknown = dir.path().join("c/initos/init-103");
+        let unnumbered = dir.path().join("c/initos/init-0");
+        let distro = dir.path().join("sbin/init");
+        for path in [
+            &current, &legacy, &slot101, &slot102, &unknown, &unnumbered, &distro,
+        ] {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, b"#!/bin/sh\n").unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
+        for slot in [101, 102] {
+            assert_eq!(
+                select_init(state, state, Some(slot)).unwrap().path,
+                format!("/z/c/initos/init-{slot}")
+            );
+        }
+        for slot in [None, Some(0), Some(103)] {
+            assert_eq!(
+                select_init(state, state, slot).unwrap().path,
+                "/z/c/home/system/etc/init"
+            );
+        }
+        // A non-executable or directory override cannot hide the shared hook,
+        // nor may the other slot's executable take its place.
+        fs::set_permissions(&slot101, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(
-            select_init(state, state).unwrap().path,
+            select_init(state, state, Some(101)).unwrap().path,
             "/z/c/home/system/etc/init"
         );
+        fs::remove_file(&slot101).unwrap();
+        fs::create_dir(&slot101).unwrap();
+        assert_eq!(
+            select_init(state, state, Some(101)).unwrap().path,
+            "/z/c/home/system/etc/init"
+        );
+        fs::remove_dir(&slot101).unwrap();
+        fs::remove_file(&slot102).unwrap();
+        fs::write(&slot101, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&slot101, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            select_init(state, state, Some(102)).unwrap().path,
+            "/z/c/home/system/etc/init"
+        );
+        fs::remove_file(&slot101).unwrap();
+        // Missing matching hooks retain the canonical shared override.
+        for slot in [Some(101), Some(102)] {
+            assert_eq!(
+                select_init(state, state, slot).unwrap().path,
+                "/z/c/home/system/etc/init"
+            );
+        }
         fs::set_permissions(&current, fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(select_init(state, state).unwrap().path, "/z/c/initos/init");
+        assert_eq!(
+            select_init(state, state, Some(101)).unwrap().path,
+            "/sbin/init"
+        );
         fs::remove_file(&current).unwrap();
-        assert_eq!(select_init(state, state).unwrap().path, "/z/c/initos/init");
+        // The executable legacy global hook is never a fallback.
+        for slot in [Some(101), Some(102), None, Some(0), Some(103)] {
+            assert_eq!(select_init(state, state, slot).unwrap().path, "/sbin/init");
+        }
     }
 
     #[test]
@@ -2534,14 +2618,13 @@ mod tests {
             fs::write(&path, b"#!/bin/sh\n").unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let init = select_init(root, root).unwrap();
-        assert_eq!(init.path, "/opt/initos/bin/initos-mesh");
-        assert_eq!(init.args, vec!["pid1"]);
+        // Mutable distro /opt must never supply the recovery executable.
+        assert!(select_init(root, root, None).is_err());
         let distro = dir.path().join("sbin/init");
         fs::create_dir_all(distro.parent().unwrap()).unwrap();
         fs::write(&distro, b"#!/bin/sh\n").unwrap();
         fs::set_permissions(&distro, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(select_init(root, root).unwrap().path, "/sbin/init");
+        assert_eq!(select_init(root, root, None).unwrap().path, "/sbin/init");
     }
 
     #[test]
@@ -2922,7 +3005,7 @@ mod tests {
     }
 
     #[test]
-    fn select_init_rejects_directories_and_reports_every_checked_path() {
+    fn select_init_rejects_directories_even_with_distro_marker() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempdir().unwrap();
         let state = dir.path().join("state");
@@ -2931,34 +3014,19 @@ mod tests {
         // A directory (exec bits set, as directories are) is never an init.
         fs::create_dir_all(root.join("sbin/init")).unwrap();
         fs::set_permissions(root.join("sbin/init"), fs::Permissions::from_mode(0o755)).unwrap();
-        // NixOS marker so the gated profile candidates are checked too.
+        // A distro marker does not change generic init selection.
         fs::create_dir_all(root.join("etc")).unwrap();
         fs::write(root.join("etc/NIXOS"), b"").unwrap();
-        let error = match select_init(state.to_str().unwrap(), root.to_str().unwrap()) {
+        let error = match select_init(state.to_str().unwrap(), root.to_str().unwrap(), None) {
             Ok(init) => panic!("unexpectedly selected init {}", init.path),
             Err(error) => error,
         };
         let error = error.to_string();
-        // The final error lists the real candidates, mesh and Nix included.
-        for expected in [
-            "/nix/var/nix/profiles/system/init",
-            "/nix/var/nix/profiles/system/bin/init",
-            "/sbin/init",
-            "/lib/systemd/systemd",
-            "/opt/initos/bin/initos-mesh",
-            "/opt/initos/bin/initos-init",
-        ] {
-            assert!(
-                error.contains(expected),
-                "missing {} in: {}",
-                expected,
-                error
-            );
-        }
+        assert!(error.contains("no executable distro init"), "{error}");
     }
 
     #[test]
-    fn select_init_nixos_roots_use_profile_then_sbin_fallback() {
+    fn select_init_uses_sbin_init_regardless_of_distro_marker_or_profile() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempdir().unwrap();
         let state = dir.path().join("state");
@@ -2972,27 +3040,33 @@ mod tests {
         };
         fs::create_dir_all(root.join("etc")).unwrap();
         fs::write(root.join("etc/NIXOS"), b"").unwrap();
-        // Root-local system profile (bind-mounted over /nix/var/nix/profiles
-        // at boot): the toplevel init wins.
+        // Profiles are not implicit init candidates, even on a marked root.
         mkexec("nix/var/nix/profiles/system/init");
         mkexec("nix/var/nix/profiles/system/bin/init");
+        assert!(select_init(state.to_str().unwrap(), root.to_str().unwrap(), None).is_err());
         mkexec("sbin/init");
-        assert_eq!(
-            select_init(state.to_str().unwrap(), root.to_str().unwrap())
-                .unwrap()
-                .path,
-            "/nix/var/nix/profiles/system/init"
-        );
-        // Without a root-local profile the explicit /sbin/init symlink
-        // (-> <toplevel>/init, pinned systemConfig) is the entrypoint; it
-        // does not depend on any profile or bind.
+        let init = select_init(state.to_str().unwrap(), root.to_str().unwrap(), None).unwrap();
+        assert_eq!(init.path, "/sbin/init");
+        assert!(!init.systemd);
+        assert!(init.args.is_empty());
         fs::remove_dir_all(root.join("nix")).unwrap();
-        assert_eq!(
-            select_init(state.to_str().unwrap(), root.to_str().unwrap())
-                .unwrap()
-                .path,
-            "/sbin/init"
-        );
+        assert_eq!(select_init(state.to_str().unwrap(), root.to_str().unwrap(), None).unwrap().path, "/sbin/init");
+    }
+
+    #[test]
+    fn pid1_preserves_filesystem_state_and_generic_handoff_failure_logging() {
+        let source = include_str!("boot.rs");
+        let boot = source.split("pub fn cmd_boot()").nth(1).unwrap()
+            .split("\nfn make_boot_mounts_private").next().unwrap();
+        let handoff = boot.split("let init = select_init(").nth(1).unwrap();
+        assert!(!handoff.contains("boot_mesh_rescue("));
+        assert!(handoff.contains("if init.systemd {"));
+        assert!(handoff.contains("boot_log::save_failure()"));
+        assert!(handoff.contains("allow_dev_fallback(verified_boot_mode.get())"));
+        for source in [boot, include_str!("mount.rs")] {
+            assert!(!source.contains("libc::unshare("));
+            assert!(!source.contains("libc::setns("));
+        }
     }
 
     #[test]
@@ -3003,8 +3077,8 @@ mod tests {
         fs::create_dir_all(&state).unwrap();
         // Debian root: after the shared-store bind, a system profile left
         // in the shared store (another root's, or the host's own nix) is
-        // visible at /nix/var/nix/profiles. Without /etc/NIXOS it must not
-        // be selected - Debian keeps its own /sbin/init.
+        // visible at /nix/var/nix/profiles. It must not be selected:
+        // Debian keeps its own /sbin/init.
         let root = dir.path().join("ROOTA");
         let mkexec = |rel: &str| {
             let path = root.join(rel);
@@ -3015,7 +3089,7 @@ mod tests {
         mkexec("sbin/init");
         mkexec("nix/var/nix/profiles/system/init");
         assert_eq!(
-            select_init(state.to_str().unwrap(), root.to_str().unwrap())
+            select_init(state.to_str().unwrap(), root.to_str().unwrap(), None)
                 .unwrap()
                 .path,
             "/sbin/init"
@@ -3027,9 +3101,8 @@ mod tests {
         // Structural proof over the real function source: the shared store
         // bind (STATE c/nix -> root /nix) is present, and the removed
         // per-root profiles isolation is NOT re-introduced. /nix/var/nix/
-        // profiles stays the ONE shared host profile, installed by the
-        // official nixos-install; roots are gated by
-        // /etc/NIXOS in select_init instead.
+        // profiles stays the shared host profile. Generic init lookup
+        // does not consult it.
         let source = include_str!("boot.rs");
         let start = source
             .find("fn bind_encrypted_state_paths")
@@ -3067,7 +3140,7 @@ mod tests {
     }
 
     #[test]
-    fn locked_state_rescue_mounts_verified_drivers_before_mesh_start() {
+    fn signed_sidecar_recovery_is_local_and_independent_of_home() {
         // Structural proof over the real function source: within
         // boot_locked_state_rescue, the verified module/firmware mounts
         // (mnt/firmware + mnt/modules/<k> bound to lib/*) happen BEFORE the
@@ -3076,16 +3149,23 @@ mod tests {
         // SSH works. Signature and verity gates are unchanged.
         let source = include_str!("boot.rs");
         let start = source
-            .find("fn boot_locked_state_rescue")
-            .expect("boot_locked_state_rescue present");
+            .find("fn boot_signed_sidecar_at(")
+            .expect("boot_signed_sidecar_at present");
         // Function body: up to the first closing brace at column 0.
         let body = source[start..].split("\n}\n").next().unwrap();
         let mounts = body.find("mount_host_images(state_mount, root, true, boot_partition_id)");
-        let switch = body.find("switch_root_with_args(root, \"/opt/initos/bin/initos-mesh\"");
+        let switch = body.find("switch_root_with_args(root, init");
         let warn = body.find("may lack drivers");
         let verity_prepare = body.find("prepare_boot_store(&boot_objects(state_mount))");
         assert!(mounts.is_some(), "rescue mounts the verified host images");
-        assert!(switch.is_some(), "rescue starts the mesh console");
+        assert!(switch.is_some(), "sidecar switches root");
+        assert!(body.contains("verify_image_trusted(image, \"\", true)?"));
+        let recovery = body.split("let init = if recovery {").nth(1).unwrap()
+            .split("} else {").next().unwrap();
+        assert!(recovery.contains("\"/opt/initos/bin/initos-login\""));
+        assert!(!recovery.contains("boot_mesh::"));
+        assert!(body.contains("if recovery || !c_is_unlocked"));
+        assert!(body.contains("if !recovery {"));
         assert!(warn.is_some(), "rescue warns instead of assuming SSH works");
         assert!(
             verity_prepare.is_some(),
