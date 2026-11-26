@@ -1,0 +1,65 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1793795574,
+        "narHash": "sha256-pgG/CO+txdf2sA2z6DsM+2G3F9ajfIp/3BMC4wfKMDY=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "13e53762c5afaf384d4614e94527a9ccfafe41d0",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs_2": {
+      "locked": {
+        "lastModified": 1793540411,
+        "narHash": "sha256-fiPJ88izTVucjeo2EQ3jk4aWmLg03I1D4vxnX2QjEgE=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "0bb2eedc20e4739f29e8045034f2828ad7054f8f",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "0bb2eedc20e4739f29e8045034f2828ad7054f8f",
+        "type": "github"
+      }
+    },
+    "remote-unlock": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_2"
+      },
+      "locked": {
+        "dir": "crates/lock-wayland",
+        "lastModified": 1795331345,
+        "narHash": "sha256-3oDAmj5gr8+8medciV0XxblBlHmoriVze9kOQJbhkJY=",
+        "owner": "costinm",
+        "repo": "remote-unlock",
+        "rev": "12a0d5030aeb332c597e3ba276b62ec82eb95d8a",
+        "type": "github"
+      },
+      "original": {
+        "dir": "crates/lock-wayland",
+        "owner": "costinm",
+        "repo": "remote-unlock",
+        "rev": "12a0d5030aeb332c597e3ba276b62ec82eb95d8a",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "remote-unlock": "remote-unlock"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
