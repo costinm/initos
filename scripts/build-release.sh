@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Builds, signs and archives releases for trusted operators and release CI.
+# Kept to turn Nix signer/kernel outputs into a signed slot tarball and checksums.
 
 set -euo pipefail
 
@@ -32,10 +34,12 @@ kernel_host_attr="${KERNEL_HOST_ATTR:-kernel-host}"
 kernel=$(nix build "${repo_root}/linux#${kernel_host_attr}" --no-link --print-out-paths)
 
 SECRETS="${secrets_dir}" SIGNING_KEYS_REQUIRED=1 \
-    "${signer}/bin/sign.sh" artifacts "${work_dir}/signed" \
+    "${signer}/bin/sign.sh" sign-boot "${work_dir}/signed" \
     "${kernel}/opt/kernel-image" "${signer}"
 printf '%s\n' "${revision}" > "${work_dir}/signed/img/revision"
-tar -C "${work_dir}/signed/img" \
+SECRETS="${secrets_dir}" "${signer}/bin/initos-oci" pack "${work_dir}/signed" \
+    "${kernel}/opt/kernel-image/composefs-objects" "${work_dir}/packed"
+tar -C "${work_dir}/packed/img" \
     --exclude='firmware*.erofs*' \
     -czf "${output_dir}/initos-signed-slot.tar.gz" .
 (cd "${output_dir}" && sha256sum initos-signed-slot.tar.gz > SHA256SUMS)
