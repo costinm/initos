@@ -1,0 +1,140 @@
+# Install InitOS boot on a new disk
+
+Use a [published signed release](1-sign.md#publish-the-exported-release) or
+[copy one directly from the signer](#install-from-a-copied-release). Enroll
+its signer’s public `db` certificate using the target firmware’s Secure
+Boot setup.
+
+## Create the USB installer
+
+Use a trusted, UEFI-bootable Linux live image with `sgdisk`, `partprobe`,
+`udevadm`, ext4 utilities, and `efibootmgr`. For OCI, it also needs Podman
+or `regctl`; for a direct copy, it needs `rsync`. On the workstation,
+set `ISO` to the live image and `USB` to the **whole USB device**. Unmount its
+partitions first. This overwrites the USB.
+
+```sh
+lsblk -o PATH,SIZE,MODEL,TRAN,MOUNTPOINTS
+sudo dd if="$ISO" of="$USB" bs=4M conv=fsync status=progress
+```
+
+## Boot from USB
+
+Select the USB’s UEFI entry in the firmware boot menu. In the live
+environment, work as root with network access. For OCI with Podman, set
+`REF` to the signed release tag and `SIGNER_IMAGE` to an independently
+trusted InitOS tools image with `prepare_oci`.
+
+```sh
+podman pull "$SIGNER_IMAGE"
+podman run --rm --network=none --entrypoint /bin/cat "$SIGNER_IMAGE" \
+  /opt/initos/bin/initos-installer > /tmp/initos-installer
+lsblk -o PATH,SIZE,MODEL,PARTN,PARTLABEL,MOUNTPOINTS
+```
+
+Identify the **internal disk**, not the USB, and set `DISK` to its whole-device path.
+Without Podman, use the download and extraction commands from
+[Get the installer tools](2-boot-upgrade.md#get-the-installer-tools),
+with `TOOLS` set to a fresh path in the live environment, such as
+`/tmp/initos-tools`. Use
+`"$TOOLS/bin/initos-installer"` in place of `/tmp/initos-installer`.
+For a direct copy, [transfer the installer and release](2-boot-upgrade.md#upgrade-from-a-copied-release)
+into the live environment first; use `"$TOOLS/initos-installer"` in place of
+`/tmp/initos-installer`.
+
+## Create the three partitions
+
+| GPT number | Name | Purpose |
+| --- | --- | --- |
+| 101 | InitOS 101 | 64 MiB EFI System Partition for the first boot slot |
+| 102 | InitOS 102 | 64 MiB EFI System Partition for the alternate boot slot |
+| 1 | STATE | ext4 with `encrypt` and `verity`, mounted at `/z` |
+
+Initialize GPT with `sgdisk --clear "$DISK"` **only on a confirmed blank disk**.
+Run these in order. Set `STATE_PART` to the STATE device shown by `lsblk`
+before mounting it.
+
+```sh
+bash /tmp/initos-installer efi-partitions "$DISK" --yes
+bash /tmp/initos-installer state-partition "$DISK" --yes
+lsblk -o PATH,PARTN,PARTLABEL,LABEL "$DISK"
+bash /tmp/initos-installer mount "$STATE_PART" /z --yes
+```
+
+## Prepare slot 101 from OCI
+
+Set `ESP101` to partition 101 on the internal disk. The signed VFAT image
+provides the EFI filesystem.
+
+```sh
+mkdir -p /z/initos
+podman run --rm --entrypoint /opt/initos/bin/setup-initos-host \
+  -v /z/initos:/z/initos \
+  -v /sys/firmware/efi/efivars:/efi:ro -e INITOS_EFI_PATH=/efi \
+  "$SIGNER_IMAGE" prepare_oci "$REF" --first-install
+```
+
+Without Podman, use `"$TOOLS/bin/setup-initos-host" prepare_oci "$REF" --first-install`
+instead of the `podman run` command.
+
+## Install from a copied release
+
+With STATE mounted and the trusted release already copied into the live
+environment, prepare slot `101` explicitly:
+
+```sh
+mkdir -p /z/initos
+bash "$TOOLS/initos-installer" prepare-slot /z/initos 101 --release "$RELEASE" --yes
+```
+
+## Write the EFI partition
+
+After either path reports `Prepared slot 101`, confirm `ESP101` is the
+unmounted partition 101 of the internal disk.
+
+```sh
+lsblk -o PATH,SIZE,PARTN,PARTTYPE,MOUNTPOINTS "$ESP101"
+dd if=/z/initos/101/boot-initos-signed.vfat of="$ESP101" bs=4M conv=fsync
+```
+
+## Register and boot
+
+Create the two EFI entries with the host’s `efibootmgr`. If entry numbers
+`0101` or `0102` are already in use, check their device paths before proceeding.
+
+```sh
+efibootmgr -v
+efibootmgr --create-only --disk "$DISK" --part 101 --bootnum 0101 --label 'InitOS 101' --loader '\EFI\BOOT\BOOTX64.EFI'
+efibootmgr --create-only --disk "$DISK" --part 102 --bootnum 0102 --label 'InitOS 102' --loader '\EFI\BOOT\BOOTX64.EFI'
+```
+
+Remove the USB and select **InitOS 101** in firmware. Follow the encrypted
+STATE prompt and retain the recovery password. InitOS creates
+`/z/initos/next -> 102` when it boots slot 101.
+
+## Manual disk setup
+
+On a confirmed blank GPT disk, the standard-tool equivalent of partitioning
+is below. Let the kernel discover the partitions before continuing.
+
+```sh
+sgdisk -n 101:0:+64M -t 101:EF00 -c '101:InitOS 101' \
+  -n 102:0:+64M -t 102:EF00 -c '102:InitOS 102' \
+  -n 1:0:0 -t 1:8300 -c 1:STATE "$DISK"
+partprobe "$DISK"
+udevadm settle
+lsblk -o PATH,PARTN,PARTTYPE,PARTLABEL "$DISK"
+```
+
+Set `STATE_PART` to the **new** partition 1 from `lsblk`. Formatting
+destroys anything on that partition.
+
+```sh
+mkfs.ext4 -b 4096 -O encrypt,verity,^inline_data -L STATE "$STATE_PART"
+mkdir -p /z
+mount "$STATE_PART" /z
+```
+
+Then prepare slot 101 [from OCI](#prepare-slot-101-from-oci) or
+[from a copied release](#install-from-a-copied-release), write the EFI
+partition, and [register and boot](#register-and-boot).
