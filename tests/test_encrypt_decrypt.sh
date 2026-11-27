@@ -4,16 +4,17 @@
 
 set -e
 
-export PATH="$(pwd)/target/x86_64-unknown-linux-musl/release:$PATH"
+root=$(cd "$(dirname "$0")/.." && pwd)
+export PATH="$root/target/x86_64-unknown-linux-musl/release:$PATH"
 
-
-# Clean up any existing test files
-rm -f /tmp/initos_test.* /tmp/initos_test_*
+mkdir -p "$root/target/tmp"
+work=$(mktemp -d "$root/target/tmp/encrypt-decrypt.XXXXXX")
+trap 'rm -rf "$work"' EXIT
 
 # Step 1: Generate age key pair
 echo ""
 echo "Step 1: Generating age key pair..."
-IDENTITY_FILE="/tmp/initos_test_id.txt"
+IDENTITY_FILE="$work/id.txt"
 
 # Generate the key pair
 age-keygen -o "$IDENTITY_FILE" >/dev/null 2>&1
@@ -38,18 +39,18 @@ echo ""
 
 # Step 3: Encrypt using initos with public key argument
 echo "Step 3: Encrypting with initos encrypt:"
-echo "$SECRET_MESSAGE" | initos encrypt "$PUBLIC_KEY" >"/tmp/initos_test.age"
-echo "Encrypted data saved to: /tmp/initos_test.age"
+echo "$SECRET_MESSAGE" | initos encrypt "$PUBLIC_KEY" >"$work/test.age"
+echo "Encrypted data saved to: $work/test.age"
 echo ""
 echo "Encrypted output:"
-cat "/tmp/initos_test.age"
+cat "$work/test.age"
 echo ""
 
 # Step 4: Decrypt with age CLI (since initos encrypt is compatible with age CLI)
 echo "Step 4: Decrypting with age CLI:"
-/usr/bin/age -d -i "$IDENTITY_FILE" <"/tmp/initos_test.age" >"/tmp/initos_test_decrypted.txt"
-echo "Decrypted to: /tmp/initos_test_decrypted.txt"
-DECRYPTED=$(cat "/tmp/initos_test_decrypted.txt")
+age -d -i "$IDENTITY_FILE" <"$work/test.age" >"$work/decrypted.txt"
+echo "Decrypted to: $work/decrypted.txt"
+DECRYPTED=$(cat "$work/decrypted.txt")
 echo "Decrypted content: $DECRYPTED"
 echo ""
 
@@ -74,18 +75,18 @@ echo ""
 
 # Method 1: Using age-keygen to create a recipients file
 echo "6.1 Using age-keygen to create recipients file:"
-age-keygen -y "$IDENTITY_FILE" > "/tmp/initos_test_recipients.txt"
-echo "Recipients file created: /tmp/initos_test_recipients.txt"
+age-keygen -y "$IDENTITY_FILE" > "$work/recipients.txt"
+echo "Recipients file created: $work/recipients.txt"
 echo "Contents:"
-cat "/tmp/initos_test_recipients.txt"
+cat "$work/recipients.txt"
 echo ""
 
 # Method 2: Using pure age CLI
 echo "6.2 Using age CLI direct:"
-echo "$SECRET_MESSAGE" | /usr/bin/age -r "$PUBLIC_KEY" >"/tmp/initos_test_cli.age"
-echo "Encrypted with age CLI to: /tmp/initos_test_cli.age"
-/usr/bin/age -d -i "$IDENTITY_FILE" <"/tmp/initos_test_cli.age" >"/tmp/initos_test_cli_decrypted.txt"
-echo "Decrypted with age CLI: $(cat /tmp/initos_test_cli_decrypted.txt)"
+echo "$SECRET_MESSAGE" | age -r "$PUBLIC_KEY" >"$work/cli.age"
+echo "Encrypted with age CLI to: $work/cli.age"
+age -d -i "$IDENTITY_FILE" <"$work/cli.age" >"$work/cli_decrypted.txt"
+echo "Decrypted with age CLI: $(cat "$work/cli_decrypted.txt")"
 echo ""
 
 echo "=== Summary ==="

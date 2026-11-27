@@ -13,10 +13,10 @@
 #        # stage) before using this target.
 #        # The boot VFAT below is signed with the CHECKED-IN TEST KEYS -
 #        # never trust the result; production signing is the OCI signer's
-#        # job (docs/usage.md) with mounted keys.
+#        # job (docs/1-sign.md) with mounted keys.
 #
 # For the supported no-Nix artifacts flow use the published image:
-# ghcr.io/costinm/initos-signer:latest (docs/usage.md). GPU/NVIDIA hosts are
+# ghcr.io/costinm/initos-signer:latest (docs/0-build.md). GPU/NVIDIA hosts are
 # a Nix-only flow (gpu-kernel.yml / KERNEL_HOST_ATTR) - no :gpu image.
 
 ARG BASE=debian:trixie-slim

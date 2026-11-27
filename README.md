@@ -2,6 +2,12 @@
 
 `initos` is focused on the owner-signed host initialization and early boot.
 
+0. [Build unsigned inputs from source](docs/0-build.md)
+1. [Sign and publish a boot release](docs/1-sign.md)
+2. [Install InitOS boot](docs/2-boot-install.md) or [upgrade an existing host](docs/2-boot-upgrade.md)
+3. [Install or upgrade native NixOS](docs/3-root-nixos.md)
+4. [Install user profiles](docs/4-user-profiles.md)
+
 "Owner Verified" boot means the kernel, modules and initial rootfs are signed by keys owned or trusted
 by the machine or mesh owner - and the EFI is locked to only allow those keys, instead of keys
 from other vendors. Currently the EFI 'db' key is used to check all components in the early boot
@@ -75,7 +81,7 @@ Initrd is using partition or disk label - and signatures on the binaries - to lo
 
 - **Zero-Trust Boot Chain**: Validates everything from the UEFI Secure Boot DB keys all the way up to the filesystem blocks using fs-verity Merkle trees.
 - **Host Portability**: Replaces machine-specific ramdisks. The same static `initos` initrd binary works across all physical servers
-- **Frictionless Upgrades**: Upgrading the kernel is as simple as copying few `.erofs` images and its accompanying `.sig` signature to the STATE partition, along with writing one of the 64M A/B boot partitions. The rootfs is also either an image or a directory. 
+- **Boot updates**: Stage a signed OCI release and activate it on the inactive EFI slot.
 - **Encryption**: Out-of-the-box support for TPM2 sealing (locked to PCR 7 policies with automatic anti-replay extension lockout) or boot key, using fscrypt-based folder encryption.
 - **Auditable & Small**: Written in Rust with minimal dependencies, replacing thousands of lines of shell scripting in standard initramfs generators.
 
@@ -105,7 +111,9 @@ A standard installation expects the following drive partitions:
 
 - `/img/` — Read-only EROFS images (e.g., `initos.erofs`, kernel modules, firmware)
 - `/c/` — `fscrypt`-encrypted directory for home directories, mutable settings, and distro overlays.
-- `/c/roots/ROOTA` or `/img/initos.erofs` - the default rootfs, configurable.
+- `/c/roots/ROOTA` or `/initos/<slot>/initos.erofs` on STATE - the default
+  rootfs, configurable (flat `/initos/initos.erofs` for slotless boots;
+  legacy `/img` paths remain temporary boot fallbacks).
 
 ---
 

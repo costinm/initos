@@ -4,53 +4,54 @@
 //! over a TCP connection.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::os::unix::net::UnixStream;
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicU16, Ordering};
 use tempfile::TempDir;
 
-/// Base port, incremented per test to avoid collisions with parallel tests.
-static NEXT_PORT: AtomicU16 = AtomicU16::new(2321);
-
-/// A running swtpm instance with its TCP connection.
+/// A running swtpm instance with its Unix domain socket connection.
 struct SwtpmSession {
     /// The swtpm child process.
     _process: Child,
-    /// TCP stream connected to the TPM command port.
-    stream: TcpStream,
-    /// Temp directory holding TPM state (dropped = cleaned up).
+    /// Unix socket stream connected to the TPM command port.
+    stream: UnixStream,
+    /// Temp directory holding TPM state and sockets (dropped = cleaned up).
     _state_dir: TempDir,
 }
 
 impl SwtpmSession {
-    /// Start swtpm and connect to it. Returns a ready-to-use session.
-    fn start() -> Result<Self, String> {
+    /// Start swtpm and connect to it.
+    /// Returns `Ok(None)` only when the `swtpm` binary is absent from `PATH`.
+    fn start() -> Result<Option<Self>, String> {
         let state_dir = TempDir::new().expect("failed to create temp dir for swtpm state");
-        let port = NEXT_PORT.fetch_add(2, Ordering::SeqCst);
-        let ctrl_port = port + 1;
+        let server_sock = state_dir.path().join("tpm.sock");
+        let ctrl_sock = state_dir.path().join("ctrl.sock");
 
-        let process = Command::new("swtpm")
+        let process = match Command::new("swtpm")
             .args([
                 "socket",
                 "--tpm2",
                 "--tpmstate",
                 &format!("dir={}", state_dir.path().display()),
                 "--server",
-                &format!("type=tcp,port={port}"),
+                &format!("type=unixio,path={}", server_sock.display()),
                 "--ctrl",
-                &format!("type=tcp,port={ctrl_port}"),
+                &format!("type=unixio,path={}", ctrl_sock.display()),
                 "--flags",
                 "not-need-init,startup-clear",
             ])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .map_err(|e| format!("failed to start swtpm - is it installed? {e}"))?;
+        {
+            Ok(child) => child,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("failed to start swtpm: {e}")),
+        };
 
-        // Wait for swtpm to start listening
+        // Wait for swtpm to create and listen on the Unix domain socket.
         let mut stream = None;
         for _ in 0..20 {
-            match TcpStream::connect(format!("127.0.0.1:{port}")) {
+            match UnixStream::connect(&server_sock) {
                 Ok(s) => {
                     stream = Some(s);
                     break;
@@ -65,7 +66,8 @@ impl SwtpmSession {
                 let _ = process.kill();
                 let _ = process.wait();
                 return Err(format!(
-                    "failed to connect to swtpm on 127.0.0.1:{port} after 2s"
+                    "failed to connect to swtpm on {} after 2s",
+                    server_sock.display()
                 ));
             }
         };
@@ -73,21 +75,22 @@ impl SwtpmSession {
             .set_read_timeout(Some(std::time::Duration::from_secs(2)))
             .map_err(|e| format!("set swtpm read timeout: {e}"))?;
 
-        Ok(SwtpmSession {
+        Ok(Some(SwtpmSession {
             _process: process,
             stream,
             _state_dir: state_dir,
-        })
+        }))
     }
 }
 
 fn start_swtpm_or_skip() -> Option<SwtpmSession> {
     match SwtpmSession::start() {
-        Ok(session) => Some(session),
-        Err(e) => {
-            eprintln!("SKIP: {e}");
+        Ok(Some(session)) => Some(session),
+        Ok(None) => {
+            eprintln!("SKIP: swtpm binary not found in PATH");
             None
         }
+        Err(e) => panic!("{e}"),
     }
 }
 

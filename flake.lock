@@ -52,11 +52,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1793845339,
-        "narHash": "sha256-JDOwrCDlAjGgMfcVa9NfD5X0rfQfuf6lSshOVa4Mv9Q=",
+        "lastModified": 1795329650,
+        "narHash": "sha256-99sD+7pe0sA9czODk+kVQ+Er8T/CzPgvLKEHZkoWoyw=",
         "owner": "costinm",
         "repo": "dmesh",
-        "rev": "ea39f5a2f13e83c19467bf4dfe43ad34d83307e9",
+        "rev": "ecca51b77d83accf88d451d6bb9504dc6f1fe574",
         "type": "github"
       },
       "original": {
@@ -222,11 +222,11 @@
         "rust-overlay": "rust-overlay_3"
       },
       "locked": {
-        "lastModified": 1793845383,
-        "narHash": "sha256-aRjM+eICwRIvzaNHKWqAJL0NJKzwfoTzsMi1g/D1NVs=",
+        "lastModified": 1795580523,
+        "narHash": "sha256-3I0ERGy4ykuS+xc/n7E4MF4eZgvS85YJbBAi+st5bfk=",
         "owner": "costinm",
         "repo": "ssh-mesh",
-        "rev": "da7b6747b32e0c0ba48f07620a78ec8cfe66de14",
+        "rev": "bb60aa21a34b6c61ea016cb7d90f4c9f98ee19a2",
         "type": "github"
       },
       "original": {

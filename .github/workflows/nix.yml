@@ -24,12 +24,89 @@ jobs:
       - name: Build initos signer
         run: nix build .#initos-signer -o result-signer
 
+      - name: Run Rust checks and unit tests
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+        run: |
+          dev_deps=$(nix build .#dev-deps --no-link --print-out-paths)
+          export PATH="$dev_deps/bin:$PATH"
+          cargo check --target x86_64-unknown-uefi --bin efi
+          cargo check --all-targets
+          cargo test -p initos
+
+      - name: Run offline and signer package tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          dev_deps=$(nix build .#dev-deps --no-link --print-out-paths)
+          mkdir -p "$RUNNER_TEMP/ci-bin"
+          ln -sf "$PWD/result-signer/bin/busybox" "$RUNNER_TEMP/ci-bin/busybox"
+          export PATH="$dev_deps/bin:$RUNNER_TEMP/ci-bin:$PATH"
+          export BUSYBOX="$PWD/result-signer/bin/busybox"
+          export INITOS_BINARY="$PWD/result-signer/bin/initos"
+          bash -n env.sh scripts/*.sh sidecar/bin/* tests/*.sh tests/lib/*.sh
+          for test_script in \
+            tests/test_boot_install_cas.sh \
+            tests/test_boot_trial.sh \
+            tests/test_cfsctl_compat.sh \
+            tests/test_composefs_staging.sh \
+            tests/test_console_login_unit.sh \
+            tests/test_encrypt_decrypt.sh \
+            tests/test_firmware_cas.sh \
+            tests/test_host_boot_update.sh \
+            tests/test_initrd_staging.sh \
+            tests/test_installer.sh \
+            tests/test_installer_busybox.sh \
+            tests/test_installer_config.sh \
+            tests/test_installer_raw.sh \
+            tests/test_installer_state.sh \
+            tests/test_mesh_boot.sh \
+            tests/test_mesh_slot_staging.sh \
+            tests/test_nix_composefs_staging.sh \
+            tests/test_nix_push_daemon.sh \
+            tests/test_nixos_local_etc.sh \
+            tests/test_no_shell_gc.sh \
+            tests/test_oci_extract.sh \
+            tests/test_oci_quarantine.sh \
+            tests/test_pack_prerequisites.sh \
+            tests/test_qemu_boot_smoke.sh \
+            tests/test_qemu_fixture_selection.sh \
+            tests/test_qemu_state_staging.sh \
+            tests/test_recovery_stage.sh \
+            tests/test_release_cli.sh \
+            tests/test_scheduled_update.sh \
+            tests/test_setup_nixos_push.sh \
+            tests/test_sign_modules_cache.sh \
+            tests/test_slot_guards.sh \
+            tests/test_slot_paths.sh \
+            tests/test_two_stage_update.sh \
+            tests/test_update_boundaries.sh; do
+            echo "=== Running $test_script ==="
+            bash "$test_script"
+          done
+          for test_py in \
+            tests/test_account_ids.py \
+            tests/test_firmware_compression.py \
+            tests/test_host_setup.py \
+            tests/test_nixos_reapply.py \
+            tests/test_offline_distro_setup.py \
+            tests/test_registry_serve.py; do
+            echo "=== Running $test_py ==="
+            python3 "$test_py"
+          done
+          echo "=== Running tests/test_binary_package.sh ==="
+          bash tests/test_binary_package.sh "$PWD/result-signer"
+          echo "=== Running tests/test_signing_boundary.sh ==="
+          INITOS_TEST_EFI="$PWD/result-signer/img/initos.EFI" \
+            PATH="$PWD/result-signer/bin:$PATH" \
+            bash tests/test_signing_boundary.sh
+
       - name: Restore kernel rolling release NAR cache
         continue-on-error: true
         run: |
           curl -fL --retry 3 \
             -o "$RUNNER_TEMP/initos-kernel-host.nar" \
-            https://github.com/costinm/initos/releases/download/rolling-release/initos-kernel-host.nar
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/rolling-release/initos-kernel-host.nar"
           nix-store --import < "$RUNNER_TEMP/initos-kernel-host.nar"
 
       - name: Build host kernel
@@ -86,6 +163,7 @@ jobs:
         env:
           SECRETS: ${{ runner.temp }}/uefi-keys
           REVISION: ${{ github.sha }}
+          EXPORT_OCI: ${{ env.release_signed == 'true' && '1' || '0' }}
         run: |
           scripts/build-release.sh target/release
           # GPU slots are built and signed in the separate GPU Kernel Build
@@ -115,49 +193,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build firmware OCI baseline or bounded delta
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && env.release_signed == 'true'
-        run: |
-          for package in ociRegctl ociUmoci; do
-            tool=$(nix build ".#${package}" --no-link --print-out-paths)
-            export PATH="${tool}/bin:$PATH"
-            echo "${tool}/bin" >> "$GITHUB_PATH"
-          done
-          owner_lc=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          image="ghcr.io/${owner_lc}/initos-firmware"
-          objects=$(nix build ./linux#firmwareImages --no-link --print-out-paths)/objects
-          layout=target/firmware-oci
-          base_inventory=target/release/firmware-oci-baseline.objects
-          current_inventory=target/release/firmware-oci-current.objects
-
-          if curl -fL --retry 3 \
-               -o "$base_inventory" \
-               https://github.com/${{ github.repository }}/releases/download/signed-rolling/firmware-oci-baseline.objects && \
-             regctl image copy "${image}:baseline" "ocidir://${layout}:baseline"; then
-            sidecar/bin/initos-oci delta \
-              "$objects" "$base_inventory" "$layout" baseline current "$current_inventory"
-            if sidecar/bin/initos-oci ratio "$layout" current 20; then
-              echo "firmware_oci_rebased=false" >> "$GITHUB_ENV"
-            else
-              status=$?
-              [ "$status" -eq 10 ] || exit "$status"
-              chmod -R u+w "$layout" 2>/dev/null || true
-              rm -rf "$layout"
-              sidecar/bin/initos-oci baseline \
-                "$objects" "$layout" current "$current_inventory"
-              cp "$current_inventory" "$base_inventory"
-              echo "firmware_oci_rebased=true" >> "$GITHUB_ENV"
-            fi
-          else
-            chmod -R u+w "$layout" 2>/dev/null || true
-            rm -rf "$layout"
-            sidecar/bin/initos-oci baseline \
-              "$objects" "$layout" current "$current_inventory"
-            cp "$current_inventory" "$base_inventory"
-            echo "firmware_oci_rebased=true" >> "$GITHUB_ENV"
-          fi
-          echo "firmware_oci_image=${image}" >> "$GITHUB_ENV"
-
       - name: Load and Push Docker/OCI images to GHCR
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
@@ -182,17 +217,18 @@ jobs:
           docker tag initos-kernel-artifacts:latest "ghcr.io/${owner_lc}/initos-kernel-artifacts:latest"
           docker push "ghcr.io/${owner_lc}/initos-kernel-artifacts:latest"
 
-      - name: Push signed firmware OCI artifact
+      - name: Publish signed OCI release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && env.release_signed == 'true'
         run: |
-          regctl image copy "ocidir://target/firmware-oci:current" \
-            "${firmware_oci_image}:${GITHUB_SHA}"
-          regctl image copy "ocidir://target/firmware-oci:current" \
-            "${firmware_oci_image}:latest"
-          if [ "${firmware_oci_rebased}" = true ]; then
-            regctl image copy "ocidir://target/firmware-oci:current" \
-              "${firmware_oci_image}:baseline"
-          fi
+          regctl="$(nix build .#ociRegctl --no-link --print-out-paths)/bin/regctl"
+          registry="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/initos"
+          layout="$PWD/target/release/release-oci"
+          "$regctl" image copy "ocidir://$layout:firmware" "$registry-firmware:$GITHUB_SHA"
+          "$regctl" image copy "ocidir://$layout:release" "$registry:$GITHUB_SHA"
+          "$regctl" image copy "$registry-firmware:$GITHUB_SHA" "$registry-firmware:latest"
+          "$regctl" image copy "$registry:$GITHUB_SHA" "$registry:latest"
+          echo "ref=$registry:latest" >> "$GITHUB_OUTPUT"
+        id: signed-oci
 
       - name: Create Release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -205,7 +241,7 @@ jobs:
           make_latest: true
           files: |
             initos-signer.tar.gz
-          body: "Rolling Release containing the InitOS signer for ${{ github.sha }}. Docker images: ghcr.io/costinm/initos-signer:latest (tools-only) and ghcr.io/costinm/initos-kernel-artifacts:latest (CPU kernel payload); GPU: initos-kernel-artifacts:latest-gpu."
+          body: "Unsigned InitOS signer and kernel images for ${{ github.sha }}. See docs/0-build.md and docs/1-sign.md."
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -221,8 +257,6 @@ jobs:
           files: |
             target/release/initos-signed-slot.tar.gz
             target/release/SHA256SUMS
-            target/release/firmware-oci-baseline.objects
-            target/release/firmware-oci-current.objects
-          body: "Signed InitOS slot payload for ${{ github.sha }}. Firmware CAS: ghcr.io/${{ github.repository_owner }}/initos-firmware:${{ github.sha }}. GPU slots: see the GPU Kernel Build workflow (assets on signed-rolling-gpu)."
+          body: "Signed InitOS boot release: `${{ steps.signed-oci.outputs.ref }}`. Use this reference with prepare_oci (docs/2-boot-upgrade.md). Commit tag: `${{ github.sha }}`."
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

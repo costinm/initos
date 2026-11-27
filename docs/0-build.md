@@ -41,9 +41,12 @@ podman push "$KERNEL_IMAGE"
 ```
 
 Give the signer those two image references.
+
 ## Build from local sources
 
 If you checked out the sources or want to include local changes, run the
 same commands from the repository root with `SOURCE=path:.` in the first
 line. If building and signing on the same machine, see
 [Build and sign locally](1-sign.md#build-and-sign-locally-for-development).
+`target/nix/signer-image` is a container archive; `target/nix/signer` is
+the unpacked Nix signer output used for local signing.

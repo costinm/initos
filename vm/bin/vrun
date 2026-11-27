@@ -927,12 +927,8 @@ else
   ACCEL="-machine accel=tcg -cpu max"
 fi
 
-# Sanity check using qemu with kernel/image built using
-# scripts/build.sh kernel_cloud 
-# scripts/build.sh build_initos
-# 
-# Unlike tests/run_qemu.sh and tests/test_img.sh - this does not use
-# EFI and the host kernel.
+# Sanity check using QEMU with the VM kernel and an InitOS root image.
+# Unlike tests/run_qemu.sh, this does not use EFI or the host kernel.
 qemuvirt() {
   local p="$@"
   virt_resolve_layout

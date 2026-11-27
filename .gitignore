@@ -9,3 +9,5 @@ target/
 result
 result*
 notes
+__pycache__
+*.pyc

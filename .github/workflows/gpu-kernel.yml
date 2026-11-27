@@ -45,7 +45,7 @@ jobs:
         run: |
           curl -fL --retry 3 \
             -o "$RUNNER_TEMP/initos-kernel-host-nvidia.nar" \
-            https://github.com/costinm/initos/releases/download/rolling-release/initos-kernel-host-nvidia.nar
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/rolling-release/initos-kernel-host-nvidia.nar"
           nix-store --import < "$RUNNER_TEMP/initos-kernel-host-nvidia.nar"
 
       - name: Build GPU kernel payload
@@ -104,14 +104,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # Signing: protected keys when the environment provides them
-      # (schedule/dispatch only - this workflow never runs on PRs).
+      # Use protected signing keys only on the trusted main branch.
       - name: Prepare signing keys
         env:
           INITOS_SIGNING_KEYS_B64: ${{ secrets.INITOS_SIGNING_KEYS_B64 }}
         run: |
           install -d -m 0700 "$RUNNER_TEMP/uefi-keys"
-          if [ -n "${INITOS_SIGNING_KEYS_B64}" ]; then
+          if [ "$GITHUB_REF" = refs/heads/main ] && [ -n "${INITOS_SIGNING_KEYS_B64}" ]; then
             printf '%s' "${INITOS_SIGNING_KEYS_B64}" | base64 --decode | \
               tar -xz -C "$RUNNER_TEMP/uefi-keys" --no-same-owner
             echo "release_signed=true" >> "$GITHUB_ENV"
@@ -127,10 +126,11 @@ jobs:
           SECRETS: ${{ runner.temp }}/uefi-keys
           REVISION: ${{ github.sha }}
           KERNEL_HOST_ATTR: kernel-host-nvidia
+          EXPORT_OCI: "1"
         run: |
           # GPU slot payload: NVIDIA modules merged into modules-*.erofs
           # plus the signed nvidia-compute.erofs userspace bundle
-          # (sign.sh INITOS_PAYLOADS allowlist). Distinct asset names keep
+          # signed by sign-boot, then packaged by initos-oci pack. Distinct names keep
           # this release independent of the generic signed-rolling one.
           scripts/build-release.sh target/release-gpu
           mv target/release-gpu/initos-signed-slot.tar.gz \
@@ -153,6 +153,20 @@ jobs:
             initos-kernel-host-nvidia.nar
             initos-kernel-host-nvidia.tar.gz
 
+      - name: Publish signed GPU OCI release
+        if: env.release_signed == 'true'
+        id: signed-oci
+        run: |
+          regctl="$(nix build .#ociRegctl --no-link --print-out-paths)/bin/regctl"
+          registry="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/initos"
+          tag="gpu-$GITHUB_SHA"
+          layout="$PWD/target/release-gpu/release-oci"
+          "$regctl" image copy "ocidir://$layout:firmware" "$registry-firmware:$tag"
+          "$regctl" image copy "ocidir://$layout:release" "$registry:$tag"
+          "$regctl" image copy "$registry-firmware:$tag" "$registry-firmware:latest-gpu"
+          "$regctl" image copy "$registry:$tag" "$registry:latest-gpu"
+          echo "ref=$registry:latest-gpu" >> "$GITHUB_OUTPUT"
+
       - name: Create Signed GPU Rolling Release
         if: env.release_signed == 'true'
         uses: softprops/action-gh-release@v2
@@ -165,6 +179,6 @@ jobs:
           files: |
             target/release-gpu/initos-signed-slot-gpu.tar.gz
             target/release-gpu/SHA256SUMS-gpu
-          body: "Signed GPU (kernel-host-nvidia) slot payload for ${{ github.sha }}. Unsigned GPU kernel payload: ghcr.io/${{ github.repository_owner }}/initos-kernel-artifacts:latest-gpu - sign with the tools-only ghcr.io/${{ github.repository_owner }}/initos-signer:latest plus that kernel image (docs/BUILD.md); no GPU signer image is published, the signer is common."
+          body: "Signed GPU InitOS boot release: `${{ steps.signed-oci.outputs.ref }}`. Use this reference with prepare_oci (docs/2-boot-upgrade.md). Commit tag: `gpu-${{ github.sha }}`."
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

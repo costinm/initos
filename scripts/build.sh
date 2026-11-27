@@ -35,9 +35,9 @@ fi
 
 PROFILE="release"
 MUSL_TARGET="x86_64-unknown-linux-musl"
-TMPDIR="${TMPDIR:-/tmp}"
+TMPDIR="${TMPDIR:-${out}/tmp}"
+mkdir -p "${TMPDIR}"
 
-cd "${src}"
 export src out
 
 ARTIFACTS="${out}/artifacts"
@@ -45,8 +45,11 @@ ARTIFACTS="${out}/artifacts"
 # 1. Rust binaries: EFI loader and the helper binary.
 # May run directly in a dev container.
 build_rust() {
-    cargo build --release --target "${MUSL_TARGET}" --bin initos --bin initos-initrd --bin initos-login
-    cargo build --release --target x86_64-unknown-uefi --bin efi
+    (
+        cd "${src}"
+        cargo build --release --target "${MUSL_TARGET}" --bin initos --bin initos-initrd --bin initos-login
+        cargo build --release --target x86_64-unknown-uefi --bin efi
+    )
 }
 
 
@@ -70,6 +73,11 @@ _stage_mesh_stack() {
         chmod -R u+w "${staging_dir}"/opt/ssh-mesh
     fi
     if [ -n "${DMESH_PKG:-}" ] && [ -d "${DMESH_PKG}/bin" ]; then
+        local headers
+        command -v readelf >/dev/null 2>&1 || {
+            echo "ERROR: readelf is required to verify static dmesh binaries" >&2
+            return 1
+        }
         mkdir -p "${staging_dir}"/opt/dmesh/bin
         for f in lmesh mesh-tun; do
             [ -x "${DMESH_PKG}/bin/${f}" ] || {
@@ -78,7 +86,8 @@ _stage_mesh_stack() {
             }
             # No loader exists in this root: never hide a packaging error
             # by silently omitting an automatically acquired runtime app.
-            if ldd "${DMESH_PKG}/bin/${f}" 2>/dev/null | grep -q " => /"; then
+            headers=$(readelf -lW -dW "${DMESH_PKG}/bin/${f}") || return 1
+            if grep -Eq 'INTERP|[(]NEEDED[)]' <<< "${headers}"; then
                 echo "ERROR: ${DMESH_PKG}/bin/${f} is dynamically linked; dmesh must ship musl static-pie" >&2
                 exit 1
             fi
@@ -87,6 +96,7 @@ _stage_mesh_stack() {
         chmod 755 "${staging_dir}"/opt/dmesh/bin/*
         mkdir -p "${staging_dir}/opt/dmesh/etc"
         cp -rL "${DMESH_PKG}/etc/schemas" "${staging_dir}/opt/dmesh/etc/"
+        chmod -R u+w "${staging_dir}/opt/dmesh"
     fi
 }
 
@@ -206,7 +216,8 @@ _stage_base() (
     applets=$(opt/busybox/bin/busybox --list) || return 1
     for applet in $applets; do
         if [ "$applet" != busybox ]; then
-            ln -s /opt/busybox/bin/busybox "opt/busybox/bin/$applet"
+            # Relative symlink works both at /opt/busybox/bin and when the sidecar is mounted at /mnt/initos.
+            ln -s busybox "opt/busybox/bin/$applet"
         fi
         ln -s "/opt/busybox/bin/$applet" "usr/bin/$applet"
     done
@@ -253,6 +264,7 @@ build_initos() {
     STAGING=${out}/staging/initos
     mkdir -p "${ARTIFACTS}/img"
 
+    chmod -R u+w "${STAGING}" 2>/dev/null || true
     rm -rf "${STAGING}"
     _stage_sidecar "${STAGING}"
 
@@ -269,6 +281,7 @@ build_initrd() {
 
     STAGING=${out}/staging/initrd
     # Always clean and rebuild staging for initrd to avoid stale files
+    chmod -R u+w "${STAGING}" 2>/dev/null || true
     rm -rf "${STAGING}"
     _stage_initrd "${STAGING}"
 
@@ -298,12 +311,14 @@ build_boot() {
 # 3.2 Copy sidecar scripts and initos binary to artifacts/bin
 build_bin() {
     mkdir -p "${ARTIFACTS}/bin" "${ARTIFACTS}/lib/systemd/system"
+    chmod -R u+w "${ARTIFACTS}/bin" "${ARTIFACTS}/lib/systemd/system" "${ARTIFACTS}/share" 2>/dev/null || true
     rm -f "${ARTIFACTS}/bin/initos-systemd-oneshot"
-    cp "${src}"/sidecar/bin/* "${ARTIFACTS}/bin/"
-    cp "${src}"/sidecar/lib/systemd/system/* "${ARTIFACTS}/lib/systemd/system/"
+    cp --remove-destination "${src}"/sidecar/bin/* "${ARTIFACTS}/bin/"
+    cp --remove-destination "${src}"/sidecar/lib/systemd/system/* "${ARTIFACTS}/lib/systemd/system/"
     mkdir -p "${ARTIFACTS}/share"
-    cp -r "${src}/sidecar/share/." "${ARTIFACTS}/share/"
-    cp "${INITOS_BIN:-$src/target/$MUSL_TARGET/$PROFILE/initos}" "${ARTIFACTS}/bin/initos"
+    cp -r --remove-destination "${src}/sidecar/share/." "${ARTIFACTS}/share/"
+    chmod -R u+w "${ARTIFACTS}/share"
+    cp --remove-destination "${INITOS_BIN:-$src/target/$MUSL_TARGET/$PROFILE/initos}" "${ARTIFACTS}/bin/initos"
     install -m755 "${INITOS_LOGIN_BIN:-$src/target/$MUSL_TARGET/$PROFILE/initos-login}" "${ARTIFACTS}/bin/initos-login" || return 1
     _stage_composefs_tools "${ARTIFACTS}/bin"
     _stage_nix_composefs "${ARTIFACTS}/bin"
@@ -312,16 +327,14 @@ build_bin() {
 }
 
 deps() {
-    rustup target add x86_64-unknown-uefi
-    mkdir -p target/nix
-    #nix profile add nixpkgs#erofs-utils nixpkgs#mtools --profile target/nix/profile
-    nix profile add .#deps --profile target/nix/profile
+    bash "${src}/scripts/setup-dev.sh" "$@"
 }
 
 # Remove incremental packaging outputs only; retain signed releases and caches.
 # Signing keys belong outside the disposable output tree (see docs/1-sign.md).
 clean() {
-    rm -rf -- "${out}/artifacts" "${out}/staging" "${out}/qemu" "${out}/disks" "${out}/test_efi"
+    chmod -R u+w "${out}/artifacts" "${out}/staging" "${out}/qemu" "${out}/disks" "${out}/test_efi" "${out}/nix-qemu" 2>/dev/null || true
+    rm -rf -- "${out}/artifacts" "${out}/staging" "${out}/qemu" "${out}/disks" "${out}/test_efi" "${out}/nix-qemu"
 }
 
 help() {
@@ -340,6 +353,7 @@ if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     return
 fi
 
+cd "${src}"
 if [[ $# -gt 0 ]]; then
     case "$1" in --help|-h) help ;; *) "$@" ;; esac
 else

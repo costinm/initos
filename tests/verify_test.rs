@@ -7,7 +7,6 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::Command;
 
 /// Generate an ed25519 keypair, sign data, return (pub_key_b64, sig_bytes).
@@ -110,19 +109,6 @@ fn test_verify_missing_sig_file() {
     let result =
         initos::verify::verify_digest_with_sig_file(digest, "/nonexistent/path.sig", &pub_key_b64);
     assert!(result.is_err(), "missing sig file should error");
-}
-
-// ===== End-to-end test with fs-verity (requires root + fsverity-utils) =====
-
-/// Check if fsverity-utils is available and we have the necessary environment.
-fn has_fsverity_support() -> bool {
-    // Check for fsverity command
-    if Command::new("fsverity").arg("--help").output().is_err() {
-        return false;
-    }
-
-    // Check if we're root (needed for loop mounts)
-    unsafe { libc::geteuid() == 0 }
 }
 
 /// Test the verify_image function with an openssl-generated keypair+signature.

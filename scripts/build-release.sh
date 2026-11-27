@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds, signs and archives releases for trusted operators and release CI.
-# Kept to turn Nix signer/kernel outputs into a signed slot tarball and checksums.
+# Produces a signed slot tarball and optionally the offline OCI release layout.
 
 set -euo pipefail
 
@@ -43,6 +43,10 @@ tar -C "${work_dir}/packed/img" \
     --exclude='firmware*.erofs*' \
     -czf "${output_dir}/initos-signed-slot.tar.gz" .
 (cd "${output_dir}" && sha256sum initos-signed-slot.tar.gz > SHA256SUMS)
+
+if [ "${EXPORT_OCI:-0}" = 1 ]; then
+    "${signer}/bin/initos-oci" export "${work_dir}/packed" "${output_dir}/release-oci"
+fi
 
 printf 'signer=%s\nkernel=%s\nrelease=%s\n' \
     "${signer}" "${kernel}" "${output_dir}"

@@ -258,16 +258,23 @@ initramfs_init_vm() {
     exec /src/initos/init
   fi
 
-  # Mesh: mesh-init supervises ssh-mesh (listeners incl. vsock, no bridge
-  # required). initos-mesh pid1 execs mesh-init as PID 1.
-  if [ "${initos_mesh:-0}" = 1 ] && [ -x /opt/initos/bin/initos-mesh ]; then
+  # Mesh: mesh-init supervises ssh-mesh, including the vsock listener.
+  if [ "${initos_mesh:-0}" = 1 ] && [ -x /opt/ssh-mesh/bin/mesh-init ]; then
+    export HOME=/home/system
+    export MESH_INIT_FALLBACK_DIR=/opt/initos/share/mesh-init/defaults
+    export MESH_SCHEMA_DIR=/opt/dmesh/etc/schemas
+    export PATH=/opt/ssh-mesh/bin:/opt/initos/bin:/opt/dmesh/bin:/opt/busybox/bin:$PATH
+    d=/home/system/etc/mesh-init
+    if [ -e "$d/initos-console.toml" ] || [ -L "$d/initos-console.toml" ]; then
+      echo "INITOS-VM: legacy initos-console.toml conflicts with signed init-console.toml" >&2
+      exit 1
+    fi
     # VM variant of the packaged ssh-mesh service: same defaults plus a vsock
     # SSH listener, so the host reaches the guest over AF_VSOCK (virtio) with
     # no bridge/veth/tap - the host-side mesh acts as the connector. Seeded
-    # only if absent (initos-mesh never overwrites machine-local manifests).
-    d=/home/ssh-mesh/etc/mesh-init
+    # only if absent.
     mkdir -p "${d}"
-    if [ ! -e "${d}/ssh-mesh.toml" ]; then
+    if [ ! -e "${d}/ssh-mesh.toml" ] && [ ! -L "${d}/ssh-mesh.toml" ]; then
       cat /opt/ssh-mesh/share/mesh-init/defaults/ssh-mesh.toml > "${d}/ssh-mesh.toml"
       cat >> "${d}/ssh-mesh.toml" <<EOF
 
@@ -277,8 +284,8 @@ Address = "vsock::${initos_vsock_port:-15022}"
 Name = "vsock"
 EOF
     fi
-    echo "INITOS-VM: starting mesh-init (initos-mesh pid1) uptime $(cut -d' ' -f1 /proc/uptime)s"
-    exec /opt/initos/bin/initos-mesh pid1
+    echo "INITOS-VM: starting mesh-init"
+    exec /opt/ssh-mesh/bin/mesh-init
   fi
 
   if [ -f /initos/initos-pod ]; then

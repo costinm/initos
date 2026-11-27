@@ -49,7 +49,7 @@ On the target as root, with unlocked STATE, set `SYSTEM` to the store path
 you built or copied. Use a name that does not already exist:
 
 ```sh
-/opt/initos/bin/setup-nixos install-root /z/c/roots/nixos-next "$SYSTEM"
+/mnt/initos/opt/initos/bin/setup-nixos install-root /z/c/roots/nixos-next "$SYSTEM"
 ```
 
 After `STAGED`, arrange the target’s network and login authorization. Select

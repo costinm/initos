@@ -25,7 +25,7 @@
 
   outputs = { self, nixpkgs, rust-overlay, crane, flake-utils, ssh-mesh, nix-composefs, dmesh }:
     let
-      system = "x86_64-linux";
+       system = "x86_64-linux";
       muslTarget = "x86_64-unknown-linux-musl";
       efiTarget = "x86_64-unknown-uefi";
 
@@ -65,7 +65,7 @@
       cargoArtifactsMusl = craneLib.buildDepsOnly (commonArgs // {
         CARGO_BUILD_TARGET = muslTarget;
         CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static";
-        "\${muslLinkerVar}" = "\${pkgs.pkgsStatic.stdenv.cc}/bin/\${muslLinkerName}";
+        "${muslLinkerVar}" = "${pkgs.pkgsStatic.stdenv.cc}/bin/${muslLinkerName}";
         cargoExtraArgs = "--bin initos --bin initos-initrd --bin initos-login";
       });
 
@@ -75,7 +75,7 @@
         cargoExtraArgs = "--bin initos --bin initos-initrd --bin initos-login";
         CARGO_BUILD_TARGET = muslTarget;
         CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static";
-        "\${muslLinkerVar}" = "\${pkgs.pkgsStatic.stdenv.cc}/bin/\${muslLinkerName}";
+        "${muslLinkerVar}" = "${pkgs.pkgsStatic.stdenv.cc}/bin/${muslLinkerName}";
       });
 
       efi = craneLib.buildPackage (commonArgs // {
@@ -106,7 +106,7 @@
         findutils
         fsverity-utils
         gnugrep
-        gnutar # deterministic signed-module cache tree manifests
+        gnutar
         gawk
         kmod
         mtools
@@ -127,15 +127,30 @@
         inherit nixpkgs flake-utils;
       };
       sshMesh = ssh-mesh.packages.${system}.default;
-      # Keep the locked source/vendor tree, but target musl: the pinned
-      # upstream package still builds glibc binaries, unusable in our EROFS.
-      dmeshPinned = dmesh.packages.${system}.dmesh;
-      dmeshPkg = pkgs.pkgsCross.musl64.rustPlatform.buildRustPackage {
-        inherit (dmeshPinned) pname version src cargoDeps cargoBuildFlags postInstall;
-        doCheck = false;
-        env.RUSTFLAGS = "-C target-feature=+crt-static";
-        nativeBuildInputs = [ pkgs.binutils ];
-        postFixup = ''
+      # Upstream now supplies the static musl package.
+      dmeshPkg = dmesh.packages.${system}.dmesh.overrideAttrs (old: {
+        # ecca51b's lockfile records local ssh-mesh crates, while its
+        # manifests still request git dependencies and its flake supplies
+        # a stale git output hash. Align all workspace members (including
+        # Android) with the same immutable ssh-mesh input used by InitOS.
+        cargoDeps = pkgs.rustPlatform.importCargoLock {
+          lockFile = "${dmesh}/Cargo.lock";
+        };
+        postPatch = (old.postPatch or "") + ''
+          cat >> Cargo.toml <<'EOF'
+          [patch."https://github.com/costinm/ssh-mesh"]
+          ssh-mesh = { path = "${ssh-mesh}/crates/ssh-mesh" }
+          mesh = { path = "${ssh-mesh}/crates/mesh" }
+          mesh-api = { path = "${ssh-mesh}/crates/mesh-api" }
+          quic-base = { path = "${ssh-mesh}/crates/quic-base" }
+          quic-link = { path = "${ssh-mesh}/crates/quic-link" }
+          quic-mux = { path = "${ssh-mesh}/crates/quic-mux" }
+          quic-relay = { path = "${ssh-mesh}/crates/quic-relay" }
+          quic-tools = { path = "${ssh-mesh}/crates/quic-tools" }
+          EOF
+        '';
+        nativeBuildInputs = (old.nativeBuildInputs or []) ++ [ pkgs.binutils ];
+        postFixup = (old.postFixup or "") + ''
           for tool in lmesh mesh-tun; do
             test -x "$out/bin/$tool"
             headers=$(readelf -lW -dW "$out/bin/$tool") || exit 1
@@ -145,7 +160,7 @@
             fi
           done
         '';
-      };
+      });
       nixComposefs = nix-composefs.packages.${system}.nixComposefs;
       # cfsctl - the composefs-rs CLI, managing the repository format that
       # nix-composefs emits (--cas: objects/ + images/refs roots + gc).
@@ -154,7 +169,7 @@
       # (fuse, ostree/containers-storage) are disabled; oci keeps registry
       # and OCI-layout repo management. Runtime registry ops spawn skopeo
       # (packaged alongside); local layouts - e.g. 'oras cp --to-oci-layout'
-      # mirrors - are read directly, no daemon needed. See docs/oci-cas.md.
+      # mirrors - are read directly, no daemon needed.
       cfsctl = pkgs.pkgsStatic.rustPlatform.buildRustPackage {
         pname = "cfsctl";
         version = "0.10.0";
@@ -234,7 +249,8 @@
       # can be extracted from a trusted OCI package on a non-Nix target.
       # Install-only helpers; use the local OS for bash, rsync and disk tools:
       # sgdisk, partprobe, udevadm, mkfs.ext4/e2label/tune2fs, blkid/lsblk,
-      # findmnt/mount, efibootmgr and coreutils. The signer image supplies these.
+      # findmnt/mount and lsattr. Path/copy tools may use packaged BusyBox.
+      # The signer image supplies the external disk tools.
       # Separate from the normal OCI receiver and its C completeness inspector.
       initos-install-tools = pkgs.runCommand "initos-install-tools" {} ''
         mkdir -p "$out/bin"
@@ -251,7 +267,7 @@
         cp ${initos}/bin/initos "$out/bin/"
         cp --remove-destination ${pkgs.pkgsStatic.rsync}/bin/rsync "$out/bin/"
         cp --remove-destination ${pkgs.lib.getBin pkgs.pkgsStatic.util-linux}/bin/flock "$out/bin/"
-        for script in setup-initos-host setup-deb setup-nixos initos-recovery-receive; do
+        for script in setup-initos-host setup-deb setup-nixos initos-init-nixos; do
           cp ${./sidecar/bin}/"$script" "$out/bin/$script"
         done
         # Working OS entrypoints must not require the boot-only /opt shell.
@@ -294,8 +310,8 @@
         export OCI_UMOCI_PKG="${ociUmoci}"
         export OCI_RUNTIME_PKG="${initos-registry-tools}"
         # Mesh stack in the root image: ssh-mesh and dmesh ship musl
-        # static-pie binaries; staging refuses dynamic ones (scripts/build.sh
-        # _populate_staging). Opt-in by env - debian/docker builds without
+        # static-pie binaries; staging refuses dynamic ones. Opt-in by env -
+        # Debian/Docker builds without
         # these vars skip the section.
         export MESH_PKG="${sshMesh}"
         export DMESH_PKG="${dmeshPkg}"
@@ -314,11 +330,16 @@
         cp "$EFI_BIN" "$out/img/initos.EFI"
         mv "$out/artifacts/bin" "$out/bin"
         mv "$out/artifacts/share" "$out/share"
+        # Mesh schema copies retain read-only store directory modes. Only
+        # relax disposable staging directories, after payloads are built.
+        find "$out/staging" -type d -exec chmod u+w {} +
         rm -rf "$out/artifacts" "$out/staging"
 
         # Wrap sign.sh so it finds all runtime tools when invoked from a nix profile
         wrapProgram $out/bin/sign.sh \
           --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.bash ]}:${signRuntimePath}"
+        wrapProgram $out/bin/initos-oci \
+          --prefix PATH : "$out/bin:${signRuntimePath}"
       '';
 
       directBootInitrd = pkgs.runCommand "initos-direct-boot-initrd" {
@@ -377,7 +398,7 @@
       # tools-only image (published as initos-signer:latest) and the optional
       # combined docker-image. /opt/initos/bin carries the portable busybox
       # plus regctl/umoci/crane/jq, so a tools-only container can pull and
-      # unpack its kernel payload itself (docs/BUILD.md).
+      # mount the kernel payload separately (docs/1-sign.md).
       signerCommonContents = with pkgs; [
         coreutils e2fsprogs oras efibootmgr gptfdisk parted systemdMinimal
         openssh rsync procps cacert usrBinEnv bash tmpDir
@@ -392,6 +413,9 @@
         cp -a ${initos-host-tools}/share opt/initos/
         chmod u+w opt/initos/bin
         cp ${initos-install-tools}/bin/initos-installer opt/initos/bin/
+        # Fetchable as one file with regctl; use the portable runtime only.
+        tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+          -cf - -C opt/initos bin share | gzip -n > initos-installer.tar.gz
         cp ${nixComposefs}/bin/nix-composefs ${cfsctl}/bin/cfsctl opt/initos/bin/
         ln -s cfsctl opt/initos/bin/mkcomposefs
       '';
@@ -448,10 +472,15 @@
         pkgs.dockerTools.buildLayeredImage {
           inherit name tag;
           contents = [
-            (kernelPayloadFor kernel)
             (kernelSignToolFor kernel)
             pkgs.coreutils usrBinEnv tmpDir
           ];
+          # An image mount relocates the root. Avoid absolute store links in
+          # the public payload; the dedicated sign-file closure stays bundled.
+          extraCommands = ''
+            mkdir -p opt/kernel-image
+            cp -aL ${kernelPayloadFor kernel}/opt/kernel-image/. opt/kernel-image/
+          '';
           config = {
             WorkingDir = "/";
           };
@@ -484,6 +513,68 @@
         name = "initos-deps";
         paths = signRuntimeDeps;
       };
+
+      rust-sdk = rustToolchain;
+      ssh-mesh-runtime-deps = ssh-mesh.packages.${system}.runtime-deps;
+
+      # Portable activation helper binaries copied into QEMU guest tmpfs.
+      qemu-activation-tools = pkgs.symlinkJoin {
+        name = "qemu-activation-tools";
+        paths = [ pkgs.efibootmgr pkgs.pkgsStatic.rsync ];
+      };
+
+      # Developer & test toolchain (Rust musl+UEFI, composefs, OCI, disk/QEMU tools).
+      # Keep busybox out of bin/ so GNU timeout/find/sed/tar are never shadowed.
+      dev-deps = pkgs.symlinkJoin {
+        name = "initos-dev-deps";
+        paths = [
+          rustToolchain
+          ssh-mesh.packages.${system}.musl-toolchain
+          (pkgs.lib.hiPrio cfsMkcomposefs)
+          (pkgs.lib.lowPrio composefsTools)
+          cfsctl
+          nixComposefs
+          ociCrane
+          ociRegctl
+          ociUmoci
+        ] ++ signRuntimeDeps ++ (with pkgs; [
+          gptfdisk
+          dosfstools
+          e2fsprogs
+          efibootmgr
+          swtpm
+          qemu_kvm
+          (pkgs.lib.lowPrio systemdMinimal)
+          python3
+          python3Packages.virt-firmware
+          cpio
+          gzip
+          zstd
+          binutils
+          bash
+          curl
+          openssh
+          age
+          bubblewrap
+          jq
+          oras
+          pkg-config
+        ]);
+      };
+
+      # Package-directory inputs expected by scripts/build.sh and tests/build-qemu.sh.
+      dev-inputs = pkgs.runCommand "initos-dev-inputs" {} ''
+        mkdir -p "$out"
+        ln -s ${pkgs.pkgsStatic.busybox}/bin/busybox "$out/busybox"
+        ln -s ${composefsTools} "$out/composefs-tools"
+        ln -s ${cfsctl} "$out/cfsctl"
+        ln -s ${nixComposefs} "$out/nix-composefs"
+        ln -s ${initos-registry-tools} "$out/oci-runtime"
+        ln -s ${sshMesh} "$out/ssh-mesh"
+        ln -s ${dmeshPkg} "$out/dmesh"
+        ln -s ${initos-bwrap}/bin/bwrap "$out/bwrap"
+        ln -s ${qemu-activation-tools} "$out/qemu-activation-tools"
+      '';
 
       hostRuntimeDeps = with pkgs; [
         bash
@@ -636,17 +727,30 @@
 
     in
     {
-      # Pinned flake re-exports (ssh-mesh, dmesh) for consumers that
-      # evaluate this repo through <initos> / NIX_PATH rather than as a
-      # flake - e.g. examples/base/configuration.nix. Single source of
+      nixosConfigurations.initos = nixpkgs.lib.nixosSystem {
+        inherit system;
+        modules = [
+          ./examples/etc/nixos/configuration.nix
+          { system.copySystemConfiguration = nixpkgs.lib.mkForce false; }
+        ];
+      };
+
+      # Pinned flake re-exports for build tooling and external consumers.
+      # The standalone NixOS example uses the signed slot runtime instead.
+      # Single source of
       # truth is THIS flake.lock; moving a dependency to head is exactly
       # `nix flake update <name>` here, never a literal rev in the config.
       initosDeps.${system} = { inherit ssh-mesh dmesh nix-composefs; };
 
       packages.${system} = {
+        nixos-root = self.nixosConfigurations.initos.config.system.build.toplevel;
+        # Optional mutable user selection; never a boot/supervisor dependency.
+        initos-system-user = import ./examples/profiles/system {
+          inherit pkgs initos sshMesh dmeshPkg;
+        };
         inherit initos-bwrap;
         inherit (vmFlake.packages.${system}) vm-image;
-        inherit initos efi initos-signer initos-install-tools initos-host-tools initos-registry-tools initos-registry-service docker-host-tools-image directBootInitrd linux-direct-efi kernel-host-direct-efi docker-image docker-nix-sync-image docker-signer-tools-image docker-kernel-artifacts-image docker-kernel-artifacts-gpu-image docker-signer-kernel-image docker-host-runtime-image deps initos-host vm nixComposefs cfsctl cfsMkcomposefs composefsTools ociCrane ociRegctl ociUmoci dmeshPkg;
+        inherit initos efi initos-signer initos-install-tools initos-host-tools initos-registry-tools initos-registry-service docker-host-tools-image directBootInitrd linux-direct-efi kernel-host-direct-efi docker-image docker-nix-sync-image docker-signer-tools-image docker-kernel-artifacts-image docker-kernel-artifacts-gpu-image docker-signer-kernel-image docker-host-runtime-image deps dev-deps dev-inputs qemu-activation-tools rust-sdk ssh-mesh-runtime-deps initos-host vm nixComposefs cfsctl cfsMkcomposefs composefsTools ociCrane ociRegctl ociUmoci dmeshPkg;
         default = initos-signer;
       };
     };

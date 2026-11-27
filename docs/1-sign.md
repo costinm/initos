@@ -9,18 +9,22 @@ and copy the packed release directly over SSH.
 | --- | --- | --- |
 | [Your infrastructure](0-build.md#build-from-local-sources) | Your signer | Your build inputs, builder, and signer. Your signing key stays on your infrastructure. |
 | [GitHub Actions](#pull-the-unsigned-images) | Your signer | GitHub supplies the unsigned binaries you sign. Your signing key stays on your infrastructure. |
-| GitHub Actions on your fork | GitHub Actions on your fork | GitHub and your fork’s workflow handle both the build and your signing key. |
+| [GitHub Actions on your fork](#sign-in-github-actions) | GitHub Actions on your fork | GitHub and your fork’s workflow handle both the build and your signing key. |
 
 In every case, use a key whose certificate is enrolled on your targets.
 The upstream project’s signed releases are for machines that trust the
 upstream key.
 
+## Sign in GitHub Actions
+
 If you trust GitHub Actions with your signing key, your fork can sign on
 pushes to `main`. Configure `INITOS_SIGNING_KEYS_B64` in the fork’s `signing`
 environment with the key archive containing `db.key` and `db.crt`.
-The current workflow publishes a signed slot archive and a separate firmware
-artifact. To use the [OCI updater](2-boot-upgrade.md), publish the
-complete signed release index.
+The workflow exports and publishes the same OCI release layout as the local
+steps below. Use `ghcr.io/OWNER/initos:latest` for CPU or
+`ghcr.io/OWNER/initos:latest-gpu` for NVIDIA with the
+[OCI updater](2-boot-upgrade.md). To deploy the exact release tested on a
+canary, use its pinned commit tag (`COMMIT_SHA` or `gpu-COMMIT_SHA`).
 
 ## Pull the unsigned images
 
@@ -83,7 +87,9 @@ Install `regctl` on the signer, or use an OCI client that can copy an entire
 index without changing its digests. Use your existing registry setup with
 push access to both `REGISTRY` and `REGISTRY-firmware`. Set `REGISTRY` to the
 release repository (for example, `registry.example/team/initos`) and `TAG`
-to the release tag.
+to `latest` for CPU or `latest-gpu` for NVIDIA. Use the same tag names on
+your registry and GHCR. For a canary or a pinned rollout, use a separate
+version tag.
 
 ```sh
 OCI_LAYOUT="${OCI_LAYOUT:-$PWD/release-oci}"
@@ -95,26 +101,45 @@ Push firmware first. Publication completes the signer’s job. The target
 operator uses `REGISTRY:TAG` for an
 [OCI upgrade](2-boot-upgrade.md#upgrade-a-running-host-from-oci).
 
-## Build and sign locally for development
+### Publish with incremental firmware
 
-From the checkout, set `SECRETS` to your development key directory. Use fresh
-`target/signed`, `target/release`, and `target/release-oci` directories.
+Use this on a trusted publisher where the reviewed `initos-oci` and its
+registry tools are already installed and authenticated. It reuses the
+firmware baseline at `$REGISTRY-firmware:latest`, adding a delta when
+appropriate. The offline export above always produces a full baseline.
 
 ```sh
-mkdir -p target
-nix build -o target/initos
-nix build ./linux#kernel-host -o target/kernel
+initos-oci publish release "$REGISTRY" "$TAG"
 ```
 
-For a new key directory, run `SECRETS="$SECRETS" target/initos/bin/sign.sh sign_init`
-once before signing. To include untracked files in the signer build, use
-`nix build path:. -o target/initos`.
+This also updates `latest` for both repositories. Use it for the CPU
+stream, or set `INITOS_PUBLISH_LATEST=0` when publishing a GPU tag so it
+doesn’t move the CPU tag. For a local packed release, use `target/packed`
+instead of `release`.
+
+## Build and sign locally for development
+
+From the checkout, load the Nix/Cargo dev environment if `nix` with flakes is
+not already on `PATH` (`source ./env.sh`), and set `SECRETS` to your development
+key directory. Use fresh `target/signed`, `target/packed`, and
+`target/packed-oci` directories (never `target/release`, which is Cargo’s build
+directory).
 
 ```sh
-SECRETS="$SECRETS" target/initos/bin/sign.sh sign-boot \
-  target/signed "$PWD/target/kernel/opt/kernel-image" "$PWD/target/initos"
-SECRETS="$SECRETS" target/initos/bin/initos-oci pack \
-  target/signed "$PWD/target/kernel/opt/kernel-image/composefs-objects" target/release
+source ./env.sh
+mkdir -p target/nix
+nix build path:.#initos-signer -o target/nix/signer
+nix build ./linux#kernel-host -o target/nix/kernel
+```
+
+For a new key directory, run `SECRETS="$SECRETS" target/nix/signer/bin/sign.sh sign_init`
+once before signing.
+
+```sh
+SECRETS="$SECRETS" target/nix/signer/bin/sign.sh sign-boot \
+  target/signed "$PWD/target/nix/kernel/opt/kernel-image" "$PWD/target/nix/signer"
+SECRETS="$SECRETS" target/nix/signer/bin/initos-oci pack \
+  target/signed "$PWD/target/nix/kernel/opt/kernel-image/composefs-objects" target/packed
 ```
 
 For a direct transfer, stop here. Follow [Upgrade from a copied release](2-boot-upgrade.md#upgrade-from-a-copied-release)
@@ -122,8 +147,8 @@ or [Install from a copied release](2-boot-install.md#install-from-a-copied-relea
 To publish instead, export the packed release:
 
 ```sh
-target/initos/bin/initos-oci export target/release target/release-oci
+target/nix/signer/bin/initos-oci export target/packed target/packed-oci
 ```
 
-Set `OCI_LAYOUT="$PWD/target/release-oci"` and follow
+Set `OCI_LAYOUT="$PWD/target/packed-oci"` and follow
 [Publish the exported release](#publish-the-exported-release).

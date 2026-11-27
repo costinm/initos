@@ -26,9 +26,10 @@ environment, work as root with network access. For OCI with Podman, set
 trusted InitOS tools image with `prepare_oci`.
 
 ```sh
+INSTALLER=/tmp/initos-installer
 podman pull "$SIGNER_IMAGE"
 podman run --rm --network=none --entrypoint /bin/cat "$SIGNER_IMAGE" \
-  /opt/initos/bin/initos-installer > /tmp/initos-installer
+  /opt/initos/bin/initos-installer > "$INSTALLER"
 lsblk -o PATH,SIZE,MODEL,PARTN,PARTLABEL,MOUNTPOINTS
 ```
 
@@ -36,11 +37,9 @@ Identify the **internal disk**, not the USB, and set `DISK` to its whole-device 
 Without Podman, use the download and extraction commands from
 [Get the installer tools](2-boot-upgrade.md#get-the-installer-tools),
 with `TOOLS` set to a fresh path in the live environment, such as
-`/tmp/initos-tools`. Use
-`"$TOOLS/bin/initos-installer"` in place of `/tmp/initos-installer`.
-For a direct copy, [transfer the installer and release](2-boot-upgrade.md#upgrade-from-a-copied-release)
-into the live environment first; use `"$TOOLS/initos-installer"` in place of
-`/tmp/initos-installer`.
+`/tmp/initos-tools`. Set `INSTALLER="$TOOLS/bin/initos-installer"`.
+For a direct copy, [transfer the boot CAS objects and installer](2-boot-upgrade.md#upgrade-from-a-copied-release)
+into the live environment, then set `INSTALLER="$TOOLS/bin/initos-installer"`.
 
 ## Create the three partitions
 
@@ -55,16 +54,13 @@ Run these in order. Set `STATE_PART` to the STATE device shown by `lsblk`
 before mounting it.
 
 ```sh
-bash /tmp/initos-installer efi-partitions "$DISK" --yes
-bash /tmp/initos-installer state-partition "$DISK" --yes
+bash "$INSTALLER" efi-partitions "$DISK" --yes
+bash "$INSTALLER" state-partition "$DISK" --yes
 lsblk -o PATH,PARTN,PARTLABEL,LABEL "$DISK"
-bash /tmp/initos-installer mount "$STATE_PART" /z --yes
+bash "$INSTALLER" mount "$STATE_PART" /z --yes
 ```
 
 ## Prepare slot 101 from OCI
-
-Set `ESP101` to partition 101 on the internal disk. The signed VFAT image
-provides the EFI filesystem.
 
 ```sh
 mkdir -p /z/initos
@@ -79,18 +75,22 @@ instead of the `podman run` command.
 
 ## Install from a copied release
 
-With STATE mounted and the trusted release already copied into the live
-environment, prepare slot `101` explicitly:
+With STATE mounted and the boot CAS objects and installer tools copied into the
+live environment, prepare slot `101` explicitly from `$TOOLS/slot.links` and
+enable fs-verity (use `--release "$RELEASE"` instead if you copied a full
+`target/packed` directory):
 
 ```sh
-mkdir -p /z/initos
-bash "$TOOLS/initos-installer" prepare-slot /z/initos 101 --release "$RELEASE" --yes
+mkdir -p /z/initos/boot-cfs/objects
+bash "$INSTALLER" prepare-slot /z/initos 101 --manifest "$TOOLS/slot.links" --yes
+"$TOOLS/bin/initos" verity-enable /z/initos/boot-cfs/objects
 ```
 
 ## Write the EFI partition
 
-After either path reports `Prepared slot 101`, confirm `ESP101` is the
-unmounted partition 101 of the internal disk.
+After either path reports `Prepared slot 101`, set `ESP101` to partition
+101 on the internal disk and confirm it is unmounted. The signed VFAT
+image provides the EFI filesystem.
 
 ```sh
 lsblk -o PATH,SIZE,PARTN,PARTTYPE,MOUNTPOINTS "$ESP101"
@@ -111,6 +111,13 @@ efibootmgr --create-only --disk "$DISK" --part 102 --bootnum 0102 --label 'InitO
 Remove the USB and select **InitOS 101** in firmware. Follow the encrypted
 STATE prompt and retain the recovery password. InitOS creates
 `/z/initos/next -> 102` when it boots slot 101.
+
+On a fresh disk the signed sidecar is the initial system. Use its local
+console or select **Recovery** in the boot menu for a local recovery login.
+For SSH, provision `/home/ssh-mesh/.ssh/authorized_keys` before relying on
+remote access. See [`install-config`](../sidecar/README.md#mesh-boot-and-recovery)
+for optional local mesh configuration, or the [NixOS root guide](3-root-nixos.md)
+to add a distro root.
 
 ## Manual disk setup
 

@@ -27,7 +27,7 @@ jobs:
         run: |
           # Update flake locks to latest nixpkgs
           nix flake update
-          scripts/build.sh align_flake_locks
+          nix flake lock ./linux --reference-lock-file flake.lock
 
           # Build the same targets as presubmit, with output symlinks
           nix build .#initos-signer    -o result-signer

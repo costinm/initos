@@ -23,10 +23,11 @@ fi
 
 echo "=== Step 1: Generate signing keys ==="
 sign.sh sign_init
+sign.sh generate_ed25519_keypair "${SECRETS}"
 echo ""
 
 echo "=== Step 2: Sign artifacts ==="
-sign.sh artifacts "${OUT}" "${KERNEL_DIR:-${KERNEL_BZIMAGE%/*}}" "${ARTIFACTS_PATH}"
+sign.sh sign-boot "${OUT}" "${KERNEL_DIR:-${KERNEL_BZIMAGE%/*}}" "${ARTIFACTS_PATH}"
 echo ""
 
 # Verify outputs
@@ -50,7 +51,6 @@ check_file "${OUT}/img/initos.erofs.sig"
 if [ "${KERNEL_TYPE}" = "dir" ]; then
     check_file "${OUT}/img/firmware-light.composefs"
     check_file "${OUT}/img/firmware-light.composefs.sig"
-    check_file "${OUT}/img/firmware-light.basedir"
     for m in "${OUT}"/img/modules-*.erofs; do
         if [ -f "$m" ]; then
             check_file "$m"

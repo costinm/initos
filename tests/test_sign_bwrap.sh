@@ -33,8 +33,9 @@ if ! command -v bwrap >/dev/null 2>&1; then
 fi
 
 # Create a temp dir for writable output
-WORK=$(mktemp -d)
-trap 'rm -rf "${WORK}"' EXIT
+mkdir -p "${PROJECT_ROOT}/target/tmp"
+WORK=$(mktemp -d "${PROJECT_ROOT}/target/tmp/sign-bwrap.XXXXXX")
+trap 'chmod -R u+w "${WORK}" 2>/dev/null || true; rm -rf "${WORK}"' EXIT
 
 # Create minimal passwd and group files for the sandbox
 echo "root:x:0:0:root:/root:/bin/sh" > "${WORK}/passwd"

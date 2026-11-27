@@ -115,9 +115,6 @@ another machine without pulling hypervisor closures along.
 
 ## Boot tests and composefs exports
 
-See [VM startup and mesh phases](../docs/vm-startup.md) for the foreground
-mounted-tree launcher, per-VM writable state, and the socket activation plan.
-
 The VM workflow builds the checked-in lock on push/PR and refreshes the VM
 flake inputs before its weekly build. To refresh the local pin, run
 `nix flake update --flake ./vm`.

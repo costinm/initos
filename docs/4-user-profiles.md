@@ -9,11 +9,13 @@ the desktop bundle for `ui` or another desktop user.
 ## Build and copy on the builder
 
 Set `SOURCE` to `github:costinm/initos` or `path:.` from the checkout, and
-`HOST` to the SSH target. Build only the bundles you need:
+`HOST` to the SSH target. Set `UI_SOURCE` to `github:costinm/initos?dir=examples/profiles/ui`
+or `path:./examples/profiles/ui` for a local checkout. Build only the bundles
+you need:
 
 ```sh
 SYSTEM_TOOLS=$(nix build "$SOURCE#initos-system-user" --no-link --print-out-paths)
-UI_TOOLS=$(nix build "$SOURCE?dir=examples/profiles/ui#hostui" --no-link --print-out-paths)
+UI_TOOLS=$(nix build "$UI_SOURCE#hostui" --no-link --print-out-paths)
 nix copy --to "ssh-ng://root@$HOST?remote-store=daemon" "$SYSTEM_TOOLS" "$UI_TOOLS"
 printf 'SYSTEM_TOOLS=%s\nUI_TOOLS=%s\n' "$SYSTEM_TOOLS" "$UI_TOOLS"
 ```
