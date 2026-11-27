@@ -21,11 +21,11 @@ struct Log {
     state: Option<File>,
 }
 
-pub(super) fn enable() {
+pub(crate) fn enable() {
     LOG.lock().unwrap().enabled = true;
 }
 
-pub(super) fn open_kmsg() {
+pub(crate) fn open_kmsg() {
     LOG.lock().unwrap().kmsg = OpenOptions::new()
         .write(true)
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
@@ -33,7 +33,7 @@ pub(super) fn open_kmsg() {
         .ok();
 }
 
-pub(super) fn mounted_state() -> io::Result<()> {
+pub(crate) fn mounted_state() -> io::Result<()> {
     let state = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -93,7 +93,7 @@ fn mirror(kmsg: &mut impl Write, message: &str) {
     }
 }
 
-pub(super) fn record(args: std::fmt::Arguments<'_>) {
+pub(crate) fn record(args: std::fmt::Arguments<'_>) {
     let mut log = LOG.lock().unwrap();
     if !log.enabled {
         return;
@@ -208,7 +208,7 @@ fn save(state: &File, diagnostic: &[u8], dmesg: &[u8]) -> io::Result<()> {
     replace(&dir, c"dmesg.log", dmesg)
 }
 
-pub(super) fn save_failure() {
+pub(crate) fn save_failure() {
     let result = {
         let log = LOG.lock().unwrap();
         let Some(state) = &log.state else { return };

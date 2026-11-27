@@ -10,7 +10,6 @@ use std::io::{Read, Write};
 
 // ─── TPM2 command codes ─────────────────────────────────────────────────────
 
-const TPM2_CC_STARTUP: u32 = 0x0000_0144;
 const TPM2_CC_START_AUTH_SESSION: u32 = 0x0000_0176;
 const TPM2_CC_POLICY_PCR: u32 = 0x0000_017F;
 const TPM2_CC_UNSEAL: u32 = 0x0000_015E;
@@ -34,7 +33,6 @@ const TPM_RH_LOCKOUT: u32 = 0x4000_000A;
 const TPM_RH_PLATFORM: u32 = 0x4000_000C;
 const TPM_RS_PW: u32 = 0x4000_0009;
 const TPM_SE_POLICY: u8 = 0x01;
-const TPM_SE_TRIAL: u8 = 0x03;
 const TPM_ALG_SHA256: u16 = 0x000B;
 const TPM_ALG_NULL: u16 = 0x0010;
 const TPM_ALG_RSA: u16 = 0x0001;
@@ -58,8 +56,7 @@ pub const DEFAULT_SEALED_HANDLE_DEV: u32 = 0x8100_1002;
 pub const DEFAULT_SEALED_HANDLE_SECURE: u32 = 0x8100_1003;
 pub const DEFAULT_SEALED_HANDLE: u32 = DEFAULT_SEALED_HANDLE_DEV;
 
-/// Config paths
-pub const TPM_DIR: &str = "/z/initos/tpm";
+/// Device path
 const TPM_DEVICE: &str = "/dev/tpmrm0";
 
 const PW_AUTH_SIZE: u32 = 9; // 4+2+1+2
@@ -84,23 +81,13 @@ pub fn object_exists(
     write_header(&mut cmd, TPM_ST_NO_SESSIONS, 14, 0x0000_0173); // ReadPublic
     put_u32(&mut cmd, 10, handle);
     let rsp = tpm_transact(dev, &cmd)?;
-    let rc = get_u32(&rsp, 6);
+    let rc = get_u32(&rsp, 6)?;
     // TPM_RC_HANDLE, first handle (format-one parameter/handle index).
     if rc == 0x18b {
         return Ok(false);
     }
     check_response(&rsp, "ReadPublic")?;
     Ok(true)
-}
-
-/// Send TPM2_Startup(Clear). Needed for swtpm and some TPM initialization flows.
-pub fn startup(dev: &mut (impl Read + Write)) -> Result<(), Box<dyn std::error::Error>> {
-    let cmd_size: u32 = 10 + 2;
-    let mut cmd = vec![0u8; cmd_size as usize];
-    let off = write_header(&mut cmd, TPM_ST_NO_SESSIONS, cmd_size, TPM2_CC_STARTUP);
-    put_u16(&mut cmd, off, 0x0000); // TPM_SU_CLEAR
-    let rsp = tpm_transact(dev, &cmd)?;
-    check_response(&rsp, "Startup")
 }
 
 /// Start an auth session (policy or trial).
@@ -129,7 +116,7 @@ pub fn start_auth_session(
 
     let rsp = tpm_transact(dev, &cmd)?;
     check_response(&rsp, "StartAuthSession")?;
-    Ok(get_u32(&rsp, 10))
+    get_u32(&rsp, 10)
 }
 
 /// Start a policy session.
@@ -137,13 +124,6 @@ pub fn start_policy_session(
     dev: &mut (impl Read + Write),
 ) -> Result<u32, Box<dyn std::error::Error>> {
     start_auth_session(dev, TPM_SE_POLICY)
-}
-
-/// Start a trial session.
-pub fn start_trial_session(
-    dev: &mut (impl Read + Write),
-) -> Result<u32, Box<dyn std::error::Error>> {
-    start_auth_session(dev, TPM_SE_TRIAL)
 }
 
 /// Apply PolicyPCR (SHA256, PCR 7) to a session.
@@ -184,17 +164,12 @@ pub fn policy_get_digest(
 
     let rsp = tpm_transact(dev, &cmd)?;
     check_response(&rsp, "PolicyGetDigest")?;
-    let sz = get_u16(&rsp, 10) as usize;
-    Ok(rsp[12..12 + sz].to_vec())
+    let sz = get_u16(&rsp, 10)? as usize;
+    Ok(get_slice(&rsp, 12, sz)?.to_vec())
 }
 
 pub fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        write!(&mut out, "{:02x}", byte).expect("write to string");
-    }
-    out
+    crate::verity::digest_to_hex(bytes)
 }
 
 /// Extend a PCR with random data from /dev/urandom.
@@ -265,8 +240,8 @@ pub fn unseal(
     let rsp = tpm_transact(dev, &cmd)?;
     check_response(&rsp, "Unseal")?;
 
-    let data_size = get_u16(&rsp, 14) as usize;
-    Ok(rsp[16..16 + data_size].to_vec())
+    let data_size = get_u16(&rsp, 14)? as usize;
+    Ok(get_slice(&rsp, 16, data_size)?.to_vec())
 }
 
 /// Create an RSA-2048 storage primary key under the owner hierarchy.
@@ -307,7 +282,7 @@ pub fn create_primary(dev: &mut (impl Read + Write)) -> Result<u32, Box<dyn std:
 
     let rsp = tpm_transact(dev, &cmd)?;
     check_response(&rsp, "CreatePrimary")?;
-    Ok(get_u32(&rsp, 10))
+    get_u32(&rsp, 10)
 }
 
 /// Persist (or unpersist) a transient handle.
@@ -428,12 +403,12 @@ pub fn create(
     check_response(&rsp, "Create")?;
 
     let mut roff: usize = 14;
-    let priv_size = get_u16(&rsp, roff) as usize;
-    let priv_blob = rsp[roff..roff + 2 + priv_size].to_vec();
+    let priv_size = get_u16(&rsp, roff)? as usize;
+    let priv_blob = get_slice(&rsp, roff, 2 + priv_size)?.to_vec();
     roff += 2 + priv_size;
 
-    let pub_size = get_u16(&rsp, roff) as usize;
-    let pub_blob = rsp[roff..roff + 2 + pub_size].to_vec();
+    let pub_size = get_u16(&rsp, roff)? as usize;
+    let pub_blob = get_slice(&rsp, roff, 2 + pub_size)?.to_vec();
 
     Ok((priv_blob, pub_blob))
 }
@@ -459,7 +434,7 @@ pub fn load(
 
     let rsp = tpm_transact(dev, &cmd)?;
     check_response(&rsp, "Load")?;
-    Ok(get_u32(&rsp, 10))
+    get_u32(&rsp, 10)
 }
 
 // ─── Internal helpers ───────────────────────────────────────────────────────
@@ -487,7 +462,7 @@ fn tpm_transact(
         if n < 10 {
             return Err(format!("TPM response too short: {} bytes", n).into());
         }
-        let rc = get_u32(&rsp, 6);
+        let rc = get_u32(&rsp, 6)?;
         if rc == TPM_RC_RETRY || rc == TPM_RC_YIELDED || rc == TPM_RC_LOCKOUT {
             if attempt < TPM_MAX_RETRIES {
                 if rc == TPM_RC_LOCKOUT {
@@ -517,7 +492,7 @@ fn da_lock_reset_raw(dev: &mut (impl Read + Write)) {
 }
 
 fn check_response(rsp: &[u8], cmd_name: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let rc = get_u32(rsp, 6);
+    let rc = get_u32(rsp, 6)?;
     if rc != 0 {
         if let Some(reason) = response_code_reason(rc) {
             Err(format!("{}: TPM2 error 0x{:08X} ({})", cmd_name, rc, reason).into())
@@ -562,12 +537,31 @@ fn put_u32(buf: &mut [u8], off: usize, val: u32) -> usize {
     off + 4
 }
 #[inline]
-fn get_u16(buf: &[u8], off: usize) -> u16 {
-    u16::from_be_bytes([buf[off], buf[off + 1]])
+fn get_slice(buf: &[u8], off: usize, len: usize) -> Result<&[u8], Box<dyn std::error::Error>> {
+    let end = off
+        .checked_add(len)
+        .ok_or_else(|| format!("TPM response offset overflow at {off}+{len}"))?;
+    buf.get(off..end).ok_or_else(|| {
+        format!(
+            "TPM response truncated: need {}..{}, got {} bytes",
+            off,
+            end,
+            buf.len()
+        )
+        .into()
+    })
 }
+
 #[inline]
-fn get_u32(buf: &[u8], off: usize) -> u32 {
-    u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+fn get_u16(buf: &[u8], off: usize) -> Result<u16, Box<dyn std::error::Error>> {
+    let bytes = get_slice(buf, off, 2)?;
+    Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
+#[inline]
+fn get_u32(buf: &[u8], off: usize) -> Result<u32, Box<dyn std::error::Error>> {
+    let bytes = get_slice(buf, off, 4)?;
+    Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
 fn write_header(buf: &mut [u8], tag: u16, size: u32, code: u32) -> usize {
@@ -575,4 +569,96 @@ fn write_header(buf: &mut [u8], tag: u16, size: u32, code: u32) -> usize {
     off = put_u16(buf, off, tag);
     off = put_u32(buf, off, size);
     put_u32(buf, off, code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct StubTpm {
+        rsp: Cursor<Vec<u8>>,
+    }
+
+    impl StubTpm {
+        fn new(rsp: Vec<u8>) -> Self {
+            Self {
+                rsp: Cursor::new(rsp),
+            }
+        }
+    }
+
+    impl Read for StubTpm {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.rsp.read(buf)
+        }
+    }
+
+    impl Write for StubTpm {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn ok_header(tag: u16, len: u32) -> Vec<u8> {
+        let mut rsp = vec![0u8; 10];
+        write_header(&mut rsp, tag, len, 0);
+        rsp
+    }
+
+    #[test]
+    fn truncated_responses_return_err_without_panicking() {
+        // PolicyGetDigest: missing length field and length exceeding buffer.
+        let mut dev = StubTpm::new(ok_header(TPM_ST_NO_SESSIONS, 10));
+        assert!(policy_get_digest(&mut dev, 0x0300_0000).is_err());
+
+        let mut rsp = ok_header(TPM_ST_NO_SESSIONS, 14);
+        rsp.extend_from_slice(&32u16.to_be_bytes());
+        rsp.extend_from_slice(&[0xaa; 4]);
+        let mut dev = StubTpm::new(rsp);
+        assert!(policy_get_digest(&mut dev, 0x0300_0000).is_err());
+
+        // Unseal: missing data_size field and data_size exceeding buffer.
+        let mut dev = StubTpm::new(ok_header(TPM_ST_SESSIONS, 10));
+        assert!(unseal(&mut dev, DEFAULT_SEALED_HANDLE_DEV, 0x0300_0000).is_err());
+
+        let mut rsp = ok_header(TPM_ST_SESSIONS, 20);
+        rsp.extend_from_slice(&6u32.to_be_bytes()); // parameterSize
+        rsp.extend_from_slice(&16u16.to_be_bytes()); // claimed data_size
+        rsp.extend_from_slice(&[0xbb; 2]);
+        let mut dev = StubTpm::new(rsp);
+        assert!(unseal(&mut dev, DEFAULT_SEALED_HANDLE_DEV, 0x0300_0000).is_err());
+
+        // Create: missing outPrivate/outPublic and truncated blobs.
+        let mut dev = StubTpm::new(ok_header(TPM_ST_SESSIONS, 10));
+        assert!(create(&mut dev, DEFAULT_PRIMARY_HANDLE, b"secret", &[0; 32]).is_err());
+
+        let mut rsp = ok_header(TPM_ST_SESSIONS, 20);
+        rsp.extend_from_slice(&8u32.to_be_bytes()); // parameterSize
+        rsp.extend_from_slice(&10u16.to_be_bytes()); // claimed priv_size
+        rsp.extend_from_slice(&[0xcc; 2]);
+        let mut dev = StubTpm::new(rsp);
+        assert!(create(&mut dev, DEFAULT_PRIMARY_HANDLE, b"secret", &[0; 32]).is_err());
+
+        let mut rsp = ok_header(TPM_ST_SESSIONS, 22);
+        rsp.extend_from_slice(&10u32.to_be_bytes()); // parameterSize
+        rsp.extend_from_slice(&2u16.to_be_bytes()); // valid priv_size
+        rsp.extend_from_slice(&[0x11, 0x22]);
+        rsp.extend_from_slice(&10u16.to_be_bytes()); // claimed pub_size
+        rsp.extend_from_slice(&[0x33; 2]);
+        let mut dev = StubTpm::new(rsp);
+        assert!(create(&mut dev, DEFAULT_PRIMARY_HANDLE, b"secret", &[0; 32]).is_err());
+
+        // Handle-returning commands also fail cleanly on 10-byte rc=0 responses.
+        let mut dev = StubTpm::new(ok_header(TPM_ST_NO_SESSIONS, 10));
+        assert!(start_policy_session(&mut dev).is_err());
+        let mut dev = StubTpm::new(ok_header(TPM_ST_SESSIONS, 10));
+        assert!(create_primary(&mut dev).is_err());
+        let mut dev = StubTpm::new(ok_header(TPM_ST_SESSIONS, 10));
+        assert!(load(&mut dev, DEFAULT_PRIMARY_HANDLE, &[0, 0], &[0, 0]).is_err());
+    }
 }

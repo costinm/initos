@@ -179,43 +179,7 @@ pub fn read_secret_until(
 
 /// Read a secret from stdin without echoing.
 pub fn read_secret(prompt: &str) -> Result<String, Box<dyn std::error::Error>> {
-    eprint!("{}", prompt);
-    io::stderr().flush()?;
-
-    let mut termios = unsafe {
-        let mut t = std::mem::zeroed();
-        if libc::tcgetattr(libc::STDIN_FILENO, &mut t) != 0 {
-            // If not a TTY, just read normally
-            let mut input = String::new();
-            io::stdin().read_line(&mut input)?;
-            return Ok(input.trim().to_string());
-        }
-        t
-    };
-
-    let original_lflag = termios.c_lflag;
-    termios.c_lflag &= !libc::ECHO;
-
-    unsafe {
-        if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, &termios) != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-    }
-
-    let mut input = String::new();
-    let res = io::stdin().read_line(&mut input);
-
-    termios.c_lflag = original_lflag;
-    unsafe {
-        libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, &termios);
-    }
-
-    eprintln!(); // Add a newline after Enter
-
-    match res {
-        Ok(_) => Ok(input.trim().to_string()),
-        Err(e) => Err(e.into()),
-    }
+    read_secret_until(prompt, None, false)
 }
 
 /// Get the fscrypt key: from FSCRYPT_KEY env var if set, otherwise prompt from stdin.
@@ -268,7 +232,7 @@ pub fn cmd_encrypt() -> Result<(), Box<dyn std::error::Error>> {
     // Add scrypt passphrase recipient if KEY is set
     if let Ok(pass) = env::var("KEY") {
         if !pass.is_empty() {
-            recipients.push(Box::new(age::scrypt::Recipient::new(pass.into())));
+            recipients.push(Box::new(crate::state::scrypt_recipient(pass)));
         }
     }
 
@@ -378,7 +342,7 @@ pub fn cmd_decrypt() -> Result<(), Box<dyn std::error::Error>> {
     if identities.is_empty() {
         if let Ok(pass) = env::var("KEY") {
             if !pass.is_empty() {
-                identities.push(Box::new(age::scrypt::Identity::new(pass.into())));
+                identities.push(Box::new(crate::state::scrypt_identity(pass)));
             }
         }
     }
@@ -443,7 +407,7 @@ pub fn cmd_decrypt() -> Result<(), Box<dyn std::error::Error>> {
             if pass.is_empty() {
                 return Err("passphrase is empty".into());
             }
-            identities.push(Box::new(age::scrypt::Identity::new(pass.into())));
+            identities.push(Box::new(crate::state::scrypt_identity(pass)));
         }
     }
 
@@ -480,6 +444,9 @@ pub fn cmd_decrypt() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Encrypt the secret for recovery using the provided base64 Ed25519 public key.
 /// Returns the encrypted data (ephemeral public key + nonce + ciphertext).
+///
+/// Intentionally retained for when a host "root key" is installed — acting as a
+/// CA for SSH and mesh, and recovering disk encryption keys. Do not remove.
 pub fn encrypt_for_recovery(
     secret: &[u8],
     pub_key_b64: &str,
@@ -556,17 +523,23 @@ pub fn print_help() {
     eprintln!("  init-c [STATE]                Provision/resume fscrypt, age recovery and TPM (default /z)");
     eprintln!("  console-login [--user NAME|UID]  Compatibility exec of /opt/initos/bin/initos-login");
     eprintln!("                                Password-authenticated /dev/console shell;");
-    eprintln!("                                default root recovery, --user drops to an");
-    eprintln!("                                existing account (name, or all-digits UID)");
-    eprintln!("                                after authentication");
+    eprintln!("                                default root recovery, --user drops to a built-in");
+    eprintln!("                                identity (root/0, ssh-mesh/150, system/1000, ui/1001,");
+    eprintln!("                                build/1005, net/1006, llama/1007, restic/2000) or");
+    eprintln!("                                any numeric UID without reading /etc/passwd or /etc/group");
     eprintln!(
         "  boot                          Full initrd boot sequence (mount, verify, switch_root)"
     );
-    eprintln!("  mount <IMG> <DIR>             Verify and loop-mount an erofs image");
+    eprintln!(
+        "  nixos-boot                    Activate and exec the selected NixOS generation"
+    );
+    eprintln!("  mount_slot <IMG> <DIR>        Verify and loop-mount a slot image");
     eprintln!(
         "  verify <IMG>                  Verify fsverity digest + .sig signature of an image"
     );
-    eprintln!("  verity-enable <DIR>           Enable fs-verity on every digest-named object");
+    eprintln!(
+        "  verity-enable [--full] <DIR>  Enable fs-verity on digest-named CAS objects"
+    );
     eprintln!(
         "  verity-provision <DIR>        Trusted install: enable only, without digest checks"
     );
@@ -587,12 +560,14 @@ pub fn print_help() {
     );
     eprintln!("  recovery-encrypt [PUB_KEY] [--secret-file PATH]");
     eprintln!(
-        "                                Encrypt a secret for recovery (secret via file/env/stdin)"
+        "                                Encrypt a secret for root-key CA/mesh/disk recovery (secret via file/env/stdin)"
     );
     eprintln!("  help                          Show this help message");
     eprintln!();
     eprintln!("Environment:");
-    eprintln!("  INITOS_PUB_KEY   base64 ed25519 public key (set = use Ed25519 verification)");
+    eprintln!(
+        "  INITOS_PUB_KEY   base64 ed25519 public key (overrides UEFI db verification when set)"
+    );
     eprintln!("  INITOS_IMG       image path (default: /initos/initos.erofs, boot mode)");
     eprintln!("  INITOS_DATA      partition label (default: STATE, boot mode)");
     eprintln!("  INITOS_INIT      init path (default: /opt/initos/bin/initos-init)");

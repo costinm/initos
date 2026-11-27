@@ -21,9 +21,13 @@ pub(super) fn prepare(root: &Path) -> io::Result<()> {
 fn prepare_with(root: &Path, own_logs: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
     reject_console_collision(&under(root, "/home/system/etc/mesh-init"))?;
     env::set_var("HOME", "/home/system");
-    env::set_var("PATH", "/opt/ssh-mesh/bin:/opt/initos/bin:/opt/busybox/bin:/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
-    env::set_var("MESH_INIT_SEED", "0");
-    env::set_var("MESH_INIT_DIR", "/home/system/etc/mesh-init");
+    env::set_var("PATH", "/opt/ssh-mesh/bin:/opt/initos/bin:/opt/dmesh/bin:/opt/busybox/bin:/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    env::set_var("MESH_SCHEMA_DIR", "/opt/dmesh/etc/schemas");
+    // Use mesh-init's root defaults, not path overrides inherited from boot.
+    for key in ["MESH_INIT_DIR", "MESH_HOME", "MESH_HOME_BASE"] {
+        env::remove_var(key);
+    }
+    // A read-only fallback also disables mesh-init's startup seeding.
     env::set_var("MESH_INIT_FALLBACK_DIR", DEFAULTS);
     for path in [
         &under(root, LOGS),
@@ -33,22 +37,24 @@ fn prepare_with(root: &Path, own_logs: impl FnOnce(&Path) -> io::Result<()>) -> 
         fs::create_dir_all(path)?;
     }
     own_logs(&under(root, LOGS))?;
-    if !under(root, DEFAULTS).join("ssh-mesh.toml").is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "signed package missing ssh-mesh.toml",
-        ));
+    for name in ["init-console.toml", "ssh-mesh.toml", "lmesh.toml", "init-host-hook.toml"] {
+        if !under(root, DEFAULTS).join(name).is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("signed package missing {name}"),
+            ));
+        }
     }
     eprintln!("initos: prepared direct mesh-init PID 1 with signed defaults and operator overrides");
     Ok(())
 }
 
 fn reject_console_collision(config: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(config.join("init-console.toml")).is_ok()
-        && fs::symlink_metadata(config.join("initos-console.toml")).is_ok()
-    {
+    // The signed layer always supplies init-console. A legacy second identity
+    // must be reviewed, even when there is no operator init-console override.
+    if fs::symlink_metadata(config.join("initos-console.toml")).is_ok() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput,
-            "both init-console.toml and legacy initos-console.toml exist; review and retain one console manifest (no files migrated)"));
+            "signed init-console.toml conflicts with legacy initos-console.toml; review and retain the init-console identity (no files migrated)"));
     }
     Ok(())
 }
@@ -78,10 +84,10 @@ mod tests {
         // allowed to race for the tty. Count dangling operator links too.
         std::os::unix::fs::symlink("/missing", config.join("initos-console.toml")).unwrap();
         let error = reject_console_collision(&config).unwrap_err();
-        assert!(error.to_string().contains("both init-console"));
+        assert!(error.to_string().contains("conflicts with legacy"));
         assert_eq!(fs::read_link(config.join("initos-console.toml")).unwrap(), Path::new("/missing"));
         fs::remove_file(config.join("init-console.toml")).unwrap();
-        reject_console_collision(&config).unwrap();
+        assert!(reject_console_collision(&config).is_err());
         assert!(fs::symlink_metadata(config.join("init-console.toml")).is_err());
     }
 
@@ -98,7 +104,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let defaults = under(dir.path(), DEFAULTS);
         fs::create_dir_all(&defaults).unwrap();
-        fs::write(defaults.join("ssh-mesh.toml"), "signed").unwrap();
+        for name in ["init-console.toml", "ssh-mesh.toml", "lmesh.toml", "init-host-hook.toml"] {
+            fs::write(defaults.join(name), "signed").unwrap();
+        }
         let config = under(dir.path(), "/home/system/etc/mesh-init");
         fs::create_dir_all(&config).unwrap();
         fs::write(config.join("ssh-mesh.toml"), "operator").unwrap();
@@ -106,13 +114,15 @@ mod tests {
         for key in ["MESH_INIT_DIR", "MESH_INIT_DEFAULTS_DIR", "MESH_LOG_DIR"] {
             env::remove_var(key);
         }
+        env::set_var("MESH_HOME_BASE", "/wrong-home");
+        env::set_var("MESH_INIT_FALLBACK_DIR", "/wrong-defaults");
         prepare_with(dir.path(), |path| {
             assert_eq!(path, under(dir.path(), LOGS));
             Ok(())
         }).unwrap();
         assert_eq!(env::var("HOME").unwrap(), "/home/system");
-        assert_eq!(env::var("MESH_INIT_SEED").unwrap(), "0");
-        assert_eq!(env::var("MESH_INIT_DIR").unwrap(), "/home/system/etc/mesh-init");
+        assert!(env::var_os("MESH_INIT_DIR").is_none());
+        assert!(env::var_os("MESH_HOME_BASE").is_none());
         assert_eq!(env::var("MESH_INIT_FALLBACK_DIR").unwrap(), DEFAULTS);
         assert!(env::var_os("MESH_INIT_DEFAULTS_DIR").is_none());
         assert!(env::var_os("MESH_LOG_DIR").is_none());

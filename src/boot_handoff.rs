@@ -6,8 +6,9 @@ use std::{
     process::Command,
 };
 
-const PATH: &str = "/opt/busybox/bin:/opt/initos/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-const MANAGER_DEFAULTS: &str = "[Manager]\nDefaultTimeoutStartSec=5s\nDefaultDeviceTimeoutSec=5s\n";
+const PATH: &str = "/mnt/initos/opt/busybox/bin:/mnt/initos/opt/initos/bin:/opt/busybox/bin:/opt/initos/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const MANAGER_DEFAULTS: &str =
+    "[Manager]\nDefaultTimeoutStartSec=5s\nDefaultDeviceTimeoutSec=5s\nShowStatus=error\n";
 
 /// mount_system_filesystems has already mounted a fresh /run in this root.
 /// switch_root moves the root with its submounts, retaining this configuration.
@@ -48,7 +49,7 @@ fn systemd_manager_defaults(root: &Path) -> io::Result<()> {
 
 // Resolve absolute and relative links as the selected root would, never against
 // the initrd's /nix or /usr. Bound link traversal also rejects loops.
-pub(super) fn resolve(root: &Path, path: &str) -> io::Result<PathBuf> {
+pub(crate) fn resolve(root: &Path, path: &str) -> io::Result<PathBuf> {
     let mut pending = PathBuf::from(path);
     let mut parts = PathBuf::new();
     let mut links = 0;
@@ -97,25 +98,6 @@ pub(super) fn shared_nix_links(root: &Path) -> io::Result<()> {
     };
     link(PROFILE, "current-system")?;
     link(PROFILE, "booted-system")?;
-
-    // NixOS exports the driver environment in this generated tmpfiles rule,
-    // not as a system-profile /opengl-driver output. Read only this one rule;
-    // never run the shared closure's activation or tmpfiles on a Debian root.
-    let rules = resolve(root, &format!("{PROFILE}/etc/tmpfiles.d/graphics-driver.conf"))?;
-    let contents = match fs::read_to_string(rules) {
-        Ok(contents) => contents,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    for line in contents.lines() {
-        let fields: Vec<_> = line.split_whitespace().map(|s| s.trim_matches('\'')).collect();
-        if fields.len() == 7 && fields[0] == "L+" && fields[1] == "/run/opengl-driver"
-            && fields[6].starts_with("/nix/store/") && resolve(root, fields[6])?.is_dir()
-        {
-            link(fields[6], "opengl-driver")?;
-            break;
-        }
-    }
     Ok(())
 }
 
@@ -131,8 +113,19 @@ pub(super) fn link_mesh_unit(root: &Path, signed_sidecar_mounted: bool) -> io::R
         return Err(io::Error::other("signed sidecar mesh unit missing or aliased"));
     }
     let units = resolve(root, "/etc/systemd/system")?;
-    fs::create_dir_all(&units)?;
     let unit = units.join("mesh-init.service");
+    if unit.symlink_metadata().is_ok() {
+        // A preinstalled service and wants entry need no writes, including on
+        // a read-only root. Leave operator-owned units and masks alone.
+        if fs::read_link(&unit).ok().as_deref() != Some(Path::new(UNIT)) {
+            return Ok(());
+        }
+        let wants = resolve(root, "/etc/systemd/system/sysinit.target.wants")?;
+        if wants.join("mesh-init.service").symlink_metadata().is_ok() {
+            return Ok(());
+        }
+    }
+    fs::create_dir_all(&units)?;
     match std::os::unix::fs::symlink(UNIT, &unit) {
         Ok(()) => {}
         // Preserve operator units, masks, and dangling links; do not enable them.
@@ -272,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_nix_links_use_profile_graphics_rule_without_activation() {
+    fn shared_nix_links_expose_profile_without_activation_or_tmpfiles() {
         // The same preparation applies to Debian and NixOS.
         for nixos in [false, true] {
             let temp = fixture();
@@ -286,32 +279,25 @@ mod tests {
             std::os::unix::fs::symlink("/nix/store/fixture-system",
                 root.join(profile.trim_start_matches('/'))).unwrap();
             program(root, "/nix/store/fixture-system/activate", "must not execute");
+            let rules = "/nix/store/fixture-system/etc/tmpfiles.d/graphics-driver.conf";
+            program(root, rules,
+                "'L+' '/run/opengl-driver' '-' '-' '-' '-' /nix/store/fixture-graphics-drivers\n");
+            fs::create_dir_all(root.join("nix/store/fixture-graphics-drivers")).unwrap();
             shared_nix_links(root).unwrap();
             for name in ["current-system", "booted-system"] {
                 assert_eq!(fs::read_link(root.join("run").join(name)).unwrap(), Path::new(profile));
             }
+            // graphics-driver.conf parsing is intentionally absent from initrd;
+            // GPU driver linking moves to post-boot initos-boot-hook.
             assert!(!root.join("run/opengl-driver").symlink_metadata().is_ok());
-            let rules = "/nix/store/fixture-system/etc/tmpfiles.d/graphics-driver.conf";
-            program(root, rules,
-                "'L+' '/run/opengl-driver' '-' '-' '-' '-' /nix/store/fixture-graphics-drivers\n\
-                 'r' '/run/opengl-driver-32' '-' '-' '-' '-'\n");
-            shared_nix_links(root).unwrap(); // Missing driver output must not dangle.
-            assert!(!root.join("run/opengl-driver").symlink_metadata().is_ok());
-            fs::create_dir_all(root.join("nix/store/fixture-graphics-drivers")).unwrap();
-            shared_nix_links(root).unwrap();
-            assert_eq!(fs::read_link(root.join("run/opengl-driver")).unwrap(),
-                Path::new("/nix/store/fixture-graphics-drivers"));
-            // Do not rewrite a real booted generation, operator file or dangling link.
+            // Do not rewrite a real booted generation or operator file.
             fs::remove_file(root.join("run/booted-system")).unwrap();
             std::os::unix::fs::symlink("/nix/store/native-booted", root.join("run/booted-system")).unwrap();
             fs::remove_file(root.join("run/current-system")).unwrap();
             fs::write(root.join("run/current-system"), "operator").unwrap();
-            fs::remove_file(root.join("run/opengl-driver")).unwrap();
-            std::os::unix::fs::symlink("/operator/graphics", root.join("run/opengl-driver")).unwrap();
             shared_nix_links(root).unwrap();
             assert_eq!(fs::read_link(root.join("run/booted-system")).unwrap(), Path::new("/nix/store/native-booted"));
             assert_eq!(fs::read_to_string(root.join("run/current-system")).unwrap(), "operator");
-            assert_eq!(fs::read_link(root.join("run/opengl-driver")).unwrap(), Path::new("/operator/graphics"));
         }
     }
 
@@ -331,7 +317,7 @@ mod tests {
             assert_eq!(config.exists(), systemd);
             if systemd {
                 assert_eq!(fs::read_to_string(config).unwrap(),
-                    "[Manager]\nDefaultTimeoutStartSec=5s\nDefaultDeviceTimeoutSec=5s\n");
+                    "[Manager]\nDefaultTimeoutStartSec=5s\nDefaultDeviceTimeoutSec=5s\nShowStatus=error\n");
             }
             assert!(!root.join("etc/systemd").exists());
         }

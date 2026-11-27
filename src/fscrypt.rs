@@ -17,8 +17,6 @@ const FS_IOC_SET_ENCRYPTION_POLICY: libc::c_ulong = 0x800C_6613;
 /// real argument struct: the kernel trusts arg.policy_size instead, so the
 /// full 32-byte struct below is passed as the argument.
 const FS_IOC_GET_ENCRYPTION_POLICY_EX: libc::c_ulong = 0xC009_6616;
-/// FS_IOC_GET_ENCRYPTION_POLICY = _IOWR('f', 21, struct fscrypt_policy)
-const FS_IOC_GET_ENCRYPTION_POLICY: libc::c_ulong = 0xC00C_6615;
 
 const FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER: u32 = 2;
 const FSCRYPT_KEY_IDENTIFIER_SIZE: usize = 16;
@@ -123,7 +121,7 @@ pub fn add_key(path: &str, raw_key: &[u8]) -> Result<Vec<u8>, Box<dyn std::error
     let ret = unsafe {
         libc::ioctl(
             file.as_raw_fd(),
-            FS_IOC_ADD_ENCRYPTION_KEY as libc::c_int,
+            FS_IOC_ADD_ENCRYPTION_KEY as _,
             buf.as_mut_ptr(),
         )
     };
@@ -164,37 +162,30 @@ pub fn require_key_present(path: &str, identifier: &[u8]) -> Result<(), Box<dyn 
 ///
 /// Uses AES-256-XTS for contents and AES-256-CTS for filenames.
 pub fn set_policy(dir: &str, key_identifier: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    if key_identifier.len() != FSCRYPT_KEY_IDENTIFIER_SIZE {
+        return Err("invalid fscrypt v2 key identifier".into());
+    }
+    if policy_identifier(dir)?.is_some() {
+        return Err(format!("directory {} is already encrypted", dir).into());
+    }
+
     // struct fscrypt_policy_v2 layout (24 bytes)
     let mut policy = [0u8; 24];
     policy[0] = FSCRYPT_POLICY_V2;
     policy[1] = FSCRYPT_MODE_AES_256_XTS;
     policy[2] = FSCRYPT_MODE_AES_256_CTS;
     policy[3] = FSCRYPT_POLICY_FLAGS_PAD_16;
-    let id_len = key_identifier.len().min(FSCRYPT_KEY_IDENTIFIER_SIZE);
-    policy[8..8 + id_len].copy_from_slice(&key_identifier[..id_len]);
+    policy[8..8 + FSCRYPT_KEY_IDENTIFIER_SIZE].copy_from_slice(key_identifier);
 
     let file = OpenOptions::new()
         .read(true)
         .open(dir)
         .map_err(|e| format!("open {}: {}", dir, e))?;
 
-    // Check if already encrypted
-    let mut existing_policy = [0u8; 24];
-    let get_ret = unsafe {
-        libc::ioctl(
-            file.as_raw_fd(),
-            FS_IOC_GET_ENCRYPTION_POLICY as libc::c_int,
-            existing_policy.as_mut_ptr(),
-        )
-    };
-    if get_ret == 0 {
-        return Err(format!("directory {} is already encrypted", dir).into());
-    }
-
     let ret = unsafe {
         libc::ioctl(
             file.as_raw_fd(),
-            FS_IOC_SET_ENCRYPTION_POLICY as libc::c_int,
+            FS_IOC_SET_ENCRYPTION_POLICY as _,
             policy.as_ptr(),
         )
     };
@@ -250,5 +241,15 @@ mod abi_tests {
         assert_eq!((FS_IOC_GET_ENCRYPTION_POLICY_EX >> 16) & 0x3FFF, 9);
         // libc does not export FS_IOC_GET_ENCRYPTION_POLICY_EX on every
         // target, so the numeric encoding above is the portability contract.
+    }
+
+    #[test]
+    fn set_policy_rejects_invalid_identifier_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        for len in [0usize, 15, 17] {
+            let err = set_policy(path, &vec![0u8; len]).unwrap_err().to_string();
+            assert!(err.contains("invalid fscrypt v2 key identifier"), "{err}");
+        }
     }
 }

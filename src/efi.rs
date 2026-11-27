@@ -23,8 +23,6 @@ pub struct BootDeviceInfo {
     pub partition_number: u32,
     /// GPT partition GUID (16 bytes in EFI GUID byte order), or None for MBR/unknown.
     pub partition_guid: Option<[u8; 16]>,
-    /// MBR disk signature (4 bytes) for MBR disks, or None for GPT/unknown.
-    pub mbr_signature: Option<u32>,
     /// Partition format: 1 = MBR, 2 = GPT, 0 = Unknown.
     pub partition_format: u8,
 }
@@ -75,15 +73,7 @@ impl fmt::Display for EfiCert {
 /// Read raw EFI variable payload (strips 4-byte attribute header).
 pub fn read_efi_var(name: &str, base_path: &str) -> io::Result<Vec<u8>> {
     let path = format!("{}/{}-{}", base_path, name, EFI_GLOBAL_GUID);
-    let data = fs::read(&path)?;
-    if data.len() < 4 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("EFI variable too short: {} bytes", data.len()),
-        ));
-    }
-    // First 4 bytes are EFI variable attributes (uint32 LE), skip them
-    Ok(data[4..].to_vec())
+    read_efi_var_file(Path::new(&path))
 }
 
 /// Read raw EFI variable payload from a raw file (strips 4-byte attribute header).
@@ -95,6 +85,7 @@ pub fn read_efi_var_file(path: &Path) -> io::Result<Vec<u8>> {
             format!("EFI variable too short: {} bytes", data.len()),
         ));
     }
+    // First 4 bytes are EFI variable attributes (uint32 LE), skip them
     Ok(data[4..].to_vec())
 }
 
@@ -120,109 +111,6 @@ pub fn read_boot_current(base_path: &str) -> io::Result<u16> {
         ));
     }
     Ok(u16::from_le_bytes([payload[0], payload[1]]))
-}
-
-/// Read and parse the current BootOption EFI variable to extract its partition number.
-pub fn extract_boot_partition_id(base_path: &str) -> io::Result<Option<u32>> {
-    let boot_current = match read_boot_current(base_path) {
-        Ok(val) => val,
-        Err(e) => {
-            eprintln!("initos: failed to read BootCurrent: {}", e);
-            return Ok(None);
-        }
-    };
-    let boot_var_name = format!("Boot{:04X}", boot_current);
-    let payload = match read_efi_var(&boot_var_name, base_path) {
-        Ok(data) => data,
-        Err(e) => {
-            eprintln!(
-                "initos: failed to read EFI variable {}: {}",
-                boot_var_name, e
-            );
-            return Ok(None);
-        }
-    };
-
-    if payload.len() < 6 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "Boot variable {} payload too short: {} bytes",
-                boot_var_name,
-                payload.len()
-            ),
-        ));
-    }
-
-    let file_path_list_len = u16::from_le_bytes([payload[4], payload[5]]) as usize;
-
-    // Skip Description (null-terminated UTF-16 string starting at offset 6)
-    let mut offset = 6;
-    let mut found_null = false;
-    while offset + 1 < payload.len() {
-        let char_val = u16::from_le_bytes([payload[offset], payload[offset + 1]]);
-        offset += 2;
-        if char_val == 0 {
-            found_null = true;
-            break;
-        }
-    }
-
-    if !found_null {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "Boot variable {} Description is not null-terminated",
-                boot_var_name
-            ),
-        ));
-    }
-
-    // Now offset is at the start of FilePathList
-    let file_path_list_end = offset + file_path_list_len;
-    if file_path_list_end > payload.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "Boot variable {} FilePathList extends beyond payload ({} > {})",
-                boot_var_name,
-                file_path_list_end,
-                payload.len()
-            ),
-        ));
-    }
-
-    let file_path_list = &payload[offset..file_path_list_end];
-    let mut node_offset = 0;
-    while node_offset + 4 <= file_path_list.len() {
-        let node_type = file_path_list[node_offset];
-        let node_subtype = file_path_list[node_offset + 1];
-        let node_length = u16::from_le_bytes([
-            file_path_list[node_offset + 2],
-            file_path_list[node_offset + 3],
-        ]) as usize;
-
-        if node_length < 4 || node_offset + node_length > file_path_list.len() {
-            break;
-        }
-
-        if node_type == 4 && node_subtype == 1 {
-            // Hard Drive device path
-            if node_length >= 42 {
-                let part_num = u32::from_le_bytes([
-                    file_path_list[node_offset + 4],
-                    file_path_list[node_offset + 5],
-                    file_path_list[node_offset + 6],
-                    file_path_list[node_offset + 7],
-                ]);
-                return Ok(Some(part_num));
-            }
-        }
-
-        node_offset += node_length;
-    }
-
-    Ok(None)
 }
 
 /// Read and parse the current BootOption EFI variable to extract full boot device info.
@@ -309,11 +197,12 @@ pub fn extract_boot_device_info(base_path: &str) -> io::Result<Option<BootDevice
         if node_length < 4 || node_offset + node_length > file_path_list.len() {
             break;
         }
+        if node_type == 0x7f && node_subtype == 0xff {
+            break;
+        }
 
-        if node_type == 4 && node_subtype == 1 {
-            // Hard Drive device path
-            // Minimum size: 4 (header) + 4 (part num) + 8 (start) + 8 (size) + 1 (format) = 25 for MBR
-            //              4 (header) + 4 (part num) + 8 (start) + 8 (size) + 16 (GUID) + 1 (format) = 42 for GPT
+        if node_type == 4 && node_subtype == 1 && node_length >= 42 {
+            // Hard Drive media device path is 42 bytes per UEFI spec (both MBR and GPT).
             let base = node_offset;
             let part_num = u32::from_le_bytes([
                 file_path_list[base + 4],
@@ -323,39 +212,21 @@ pub fn extract_boot_device_info(base_path: &str) -> io::Result<Option<BootDevice
             ]);
 
             let mut partition_guid = None;
-            let mut mbr_signature = None;
-            let mut partition_format: u8 = 0;
-
-            if node_length >= 42 {
-                partition_format = file_path_list[base + 40];
-                let signature_type = file_path_list[base + 41];
-                if partition_format == 2 && signature_type == 2 {
-                    partition_guid = Some(
-                        file_path_list[base + 24..base + 40]
-                            .try_into()
-                            .map_err(|_| {
-                                io::Error::new(io::ErrorKind::InvalidData, "GUID extraction failed")
-                            })?,
-                    );
-                } else if partition_format == 1 && signature_type == 1 {
-                    mbr_signature = Some(u32::from_le_bytes([
-                        file_path_list[base + 24],
-                        file_path_list[base + 25],
-                        file_path_list[base + 26],
-                        file_path_list[base + 27],
-                    ]));
-                }
-            } else if node_length >= 25 {
-                // MBR: format at offset 24
-                partition_format = file_path_list[base + 24];
-                // MBR signature is the disk ID, not directly in the device path.
-                // We'll need to match by other means.
+            let partition_format = file_path_list[base + 40];
+            let signature_type = file_path_list[base + 41];
+            if partition_format == 2 && signature_type == 2 {
+                partition_guid = Some(
+                    file_path_list[base + 24..base + 40]
+                        .try_into()
+                        .map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidData, "GUID extraction failed")
+                        })?,
+                );
             }
 
             return Ok(Some(BootDeviceInfo {
                 partition_number: part_num,
                 partition_guid,
-                mbr_signature,
                 partition_format,
             }));
         }
@@ -393,35 +264,68 @@ pub fn parse_esl(data: &[u8]) -> io::Result<Vec<EfiCert>> {
         let sig_size =
             u32::from_le_bytes(data[offset + 24..offset + 28].try_into().unwrap()) as usize;
 
-        if sig_type != EFI_CERT_X509_GUID {
-            // Skip non-X.509 signature lists
-            if list_size == 0 {
-                break;
-            }
-            offset += list_size;
-            continue;
+        if list_size == 0 {
+            break;
         }
-
-        if sig_size < 16 || list_size < 28 + header_size {
+        if list_size < 28 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Invalid ESL signature size",
+                format!(
+                    "malformed ESL: signature list at offset {} smaller than 28-byte header (size={})",
+                    offset, list_size
+                ),
+            ));
+        }
+        let Some(sigs_end) = offset.checked_add(list_size) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed ESL: signature list size overflow",
+            ));
+        };
+        if sigs_end > data.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "malformed ESL: signature list at offset {} extends past data size {}",
+                    offset,
+                    data.len()
+                ),
             ));
         }
 
-        // Skip the header
-        let sigs_start = offset + 28 + header_size;
-        let sigs_end = offset + list_size;
+        if sig_type != EFI_CERT_X509_GUID {
+            // Skip non-X.509 signature lists
+            offset = sigs_end;
+            continue;
+        }
+
+        let Some(sigs_start) = offset.checked_add(28).and_then(|v| v.checked_add(header_size))
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed ESL: signature header size overflow",
+            ));
+        };
+        if sig_size < 16 || sigs_start > sigs_end {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "malformed ESL: invalid X.509 list at offset {} header_size={} sig_size={}",
+                    offset, header_size, sig_size
+                ),
+            ));
+        }
+
         let cert_data_size = sig_size - 16; // subtract owner GUID
 
         let mut sig_offset = sigs_start;
-        while sig_offset + sig_size <= sigs_end {
+        while let Some(next_sig_offset) = sig_offset.checked_add(sig_size) {
+            if next_sig_offset > sigs_end {
+                break;
+            }
             // Skip 16-byte SignatureOwner GUID
             let der_start = sig_offset + 16;
             let der_end = der_start + cert_data_size;
-            if der_end > data.len() {
-                break;
-            }
             let der_bytes = &data[der_start..der_end];
             match parse_x509_cert(der_bytes) {
                 Ok(cert) => certs.push(cert),
@@ -429,10 +333,10 @@ pub fn parse_esl(data: &[u8]) -> io::Result<Vec<EfiCert>> {
                     eprintln!("efi: failed to parse X.509 cert: {}", e);
                 }
             }
-            sig_offset += sig_size;
+            sig_offset = next_sig_offset;
         }
 
-        offset += list_size;
+        offset = sigs_end;
     }
 
     Ok(certs)
@@ -471,12 +375,17 @@ fn parse_x509_cert(der_bytes: &[u8]) -> io::Result<EfiCert> {
     // Extract SANs from extensions
     let sans = extract_sans(tbs);
 
-    let rsa_public_key_b64 = tbs
-        .subject_public_key_info
-        .subject_public_key
-        .as_bytes()
-        .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
-        .unwrap_or_default();
+    const RSA_ENCRYPTION_OID: x509_cert::der::oid::ObjectIdentifier =
+        x509_cert::der::oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+    let rsa_public_key_b64 = if tbs.subject_public_key_info.algorithm.oid == RSA_ENCRYPTION_OID {
+        tbs.subject_public_key_info
+            .subject_public_key
+            .as_bytes()
+            .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
 
     Ok(EfiCert {
         key_id,
@@ -717,7 +626,9 @@ mod tests {
         std::fs::write(&b0003_path, &boot_var_data).unwrap();
 
         // Run extraction
-        let part_id = extract_boot_partition_id(&base_path).unwrap();
+        let part_id = extract_boot_device_info(&base_path)
+            .unwrap()
+            .map(|info| info.partition_number);
         assert_eq!(part_id, Some(101));
     }
 
@@ -769,6 +680,93 @@ mod tests {
             info.partition_guid_uuid().as_deref(),
             Some("22bb11aa-33cc-44dd-ee55-ff6677889900")
         );
+    }
+
+    #[test]
+    fn test_parse_esl_rejects_truncated_and_invalid_lists() {
+        // Non-X.509 list extending past data.len() must fail instead of overrunning.
+        let mut overrun = vec![0u8; 28];
+        overrun[16..20].copy_from_slice(&64u32.to_le_bytes());
+        assert!(parse_esl(&overrun).is_err());
+
+        // X.509 list with header_size extending past list_size must fail.
+        let mut bad_header = vec![0u8; 32];
+        bad_header[..16].copy_from_slice(&EFI_CERT_X509_GUID);
+        bad_header[16..20].copy_from_slice(&32u32.to_le_bytes());
+        bad_header[20..24].copy_from_slice(&16u32.to_le_bytes());
+        bad_header[24..28].copy_from_slice(&20u32.to_le_bytes());
+        assert!(parse_esl(&bad_header).is_err());
+
+        // X.509 list extending past data.len() must fail.
+        let mut x509_overrun = vec![0u8; 32];
+        x509_overrun[..16].copy_from_slice(&EFI_CERT_X509_GUID);
+        x509_overrun[16..20].copy_from_slice(&64u32.to_le_bytes());
+        x509_overrun[24..28].copy_from_slice(&32u32.to_le_bytes());
+        assert!(parse_esl(&x509_overrun).is_err());
+
+        // Zero list_size terminates cleanly with 0 certs.
+        let zero_list = vec![0u8; 28];
+        assert!(parse_esl(&zero_list).unwrap().is_empty());
+
+        // Short non-zero list_size (< 28 bytes) must fail rather than advance into its own header.
+        for short_size in [1u32, 27u32] {
+            let mut short_list = vec![0u8; 28];
+            short_list[16..20].copy_from_slice(&short_size.to_le_bytes());
+            assert!(parse_esl(&short_list).is_err(), "size={short_size}");
+
+            short_list[..16].copy_from_slice(&EFI_CERT_X509_GUID);
+            assert!(parse_esl(&short_list).is_err(), "x509 size={short_size}");
+        }
+    }
+
+    #[test]
+    fn test_efi_extract_boot_device_info_mbr_and_end_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_path = dir.path().to_str().unwrap();
+
+        let mut bc = vec![0x06, 0x00, 0x00, 0x00];
+        bc.extend_from_slice(&4u16.to_le_bytes());
+        std::fs::write(dir.path().join("BootCurrent-8be4df61-93ca-11d2-aa0d-00e098032b8c"), bc)
+            .unwrap();
+
+        let write_boot0004 = |nodes: &[u8]| {
+            let mut data = vec![0x06, 0x00, 0x00, 0x00];
+            data.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+            data.extend_from_slice(&(nodes.len() as u16).to_le_bytes());
+            data.extend_from_slice(&[0x42, 0x00, 0x00, 0x00]); // "B\0"
+            data.extend_from_slice(nodes);
+            std::fs::write(dir.path().join("Boot0004-8be4df61-93ca-11d2-aa0d-00e098032b8c"), data)
+                .unwrap();
+        };
+
+        // End-of-Device-Path node stops parsing before any trailing HD node.
+        let mut ended = vec![0x7f, 0xff, 0x04, 0x00];
+        let mut mbr_hd = vec![0x04, 0x01];
+        mbr_hd.extend_from_slice(&42u16.to_le_bytes());
+        mbr_hd.extend_from_slice(&2u32.to_le_bytes()); // partition_number
+        mbr_hd.extend_from_slice(&[0u8; 8]);
+        mbr_hd.extend_from_slice(&[0u8; 8]);
+        mbr_hd.extend_from_slice(&0x1234_5678u32.to_le_bytes()); // MBR signature
+        mbr_hd.extend_from_slice(&[0u8; 12]);
+        mbr_hd.push(0x01); // MBR
+        mbr_hd.push(0x01); // signature type MBR
+        ended.extend_from_slice(&mbr_hd);
+        write_boot0004(&ended);
+        assert!(extract_boot_device_info(base_path).unwrap().is_none());
+
+        // Truncated 25-byte HD node is ignored rather than misreading offset 24 as partition_format.
+        let mut bad_hd = vec![0x04, 0x01];
+        bad_hd.extend_from_slice(&25u16.to_le_bytes());
+        bad_hd.extend_from_slice(&[0u8; 21]);
+        write_boot0004(&bad_hd);
+        assert!(extract_boot_device_info(base_path).unwrap().is_none());
+
+        // Standard 42-byte MBR HD media device path parses cleanly.
+        write_boot0004(&mbr_hd);
+        let info = extract_boot_device_info(base_path).unwrap().unwrap();
+        assert_eq!(info.partition_number, 2);
+        assert_eq!(info.partition_format, 1);
+        assert_eq!(info.partition_guid, None);
     }
 
     #[test]

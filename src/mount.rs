@@ -4,10 +4,13 @@
 //! find block devices by label, mount ext4/erofs filesystems, set up loop devices,
 //! and perform switch_root.
 
-use std::ffi::CString;
-use std::fs::{self, File};
+use std::ffi::{CStr, CString, OsStr};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
+use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,6 +289,28 @@ pub fn resolve_parent_disk(partition_path: &Path) -> io::Result<Option<PathBuf>>
     Ok(None)
 }
 
+fn trailing_partition_number(name: &str) -> u32 {
+    let digits_start = name
+        .bytes()
+        .rposition(|b| !b.is_ascii_digit())
+        .map_or(0, |idx| idx + 1);
+    name[digits_start..].parse().unwrap_or(0)
+}
+
+fn sort_partitions_with_numbers<F>(partitions: &mut [PathBuf], mut read_num: F)
+where
+    F: FnMut(&Path) -> Option<u32>,
+{
+    partitions.sort_by_cached_key(|path| {
+        let num = read_num(path).unwrap_or_else(|| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .map_or(0, trailing_partition_number)
+        });
+        (num, path.clone())
+    });
+}
+
 /// List all partitions of a given disk as /dev/ paths.
 pub fn list_disk_partitions(disk_path: &Path) -> io::Result<Vec<PathBuf>> {
     let disk_name = disk_path
@@ -306,29 +331,11 @@ pub fn list_disk_partitions(disk_path: &Path) -> io::Result<Vec<PathBuf>> {
         }
     }
 
-    // Sort by partition number (numeric sort)
-    partitions.sort_by(|a, b| {
-        let a_name = a
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let b_name = b
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let a_num: u32 = a_name
-            .chars()
-            .filter(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .parse()
-            .unwrap_or(0);
-        let b_num: u32 = b_name
-            .chars()
-            .filter(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .parse()
-            .unwrap_or(0);
-        a_num.cmp(&b_num)
+    sort_partitions_with_numbers(&mut partitions, |path| {
+        let name = path.file_name()?.to_str()?;
+        fs::read_to_string(Path::new(&disk_sys).join(name).join("partition"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
     });
 
     Ok(partitions)
@@ -493,6 +500,44 @@ pub fn find_boot_disk(
     }
 }
 
+fn mount_filesystem_inner(
+    device: &str,
+    target: &str,
+    fs_type: &str,
+    readonly: bool,
+    options: Option<&str>,
+) -> io::Result<()> {
+    fs::create_dir_all(target)?;
+
+    let source =
+        CString::new(device).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let target_c =
+        CString::new(target).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let fstype =
+        CString::new(fs_type).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let data = options
+        .map(|opts| CString::new(opts).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e)))
+        .transpose()?;
+
+    let flags = if readonly { libc::MS_RDONLY } else { 0 };
+    let data_ptr = data.as_ref().map_or(std::ptr::null(), |c| c.as_ptr().cast());
+
+    let ret = unsafe {
+        libc::mount(
+            source.as_ptr(),
+            target_c.as_ptr(),
+            fstype.as_ptr(),
+            flags,
+            data_ptr,
+        )
+    };
+
+    if ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Mount a filesystem.
 ///
 /// # Arguments
@@ -505,30 +550,7 @@ pub fn mount_filesystem(
     fs_type: &str,
     readonly: bool,
 ) -> io::Result<()> {
-    fs::create_dir_all(target)?;
-
-    let source =
-        CString::new(device).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let target_c =
-        CString::new(target).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let fstype = CString::new(fs_type)?;
-
-    let flags = if readonly { libc::MS_RDONLY } else { 0 };
-
-    let ret = unsafe {
-        libc::mount(
-            source.as_ptr(),
-            target_c.as_ptr(),
-            fstype.as_ptr(),
-            flags,
-            std::ptr::null(),
-        )
-    };
-
-    if ret != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    mount_filesystem_inner(device, target, fs_type, readonly, None)
 }
 
 /// Mount a filesystem with an explicit comma-separated option string.
@@ -539,28 +561,7 @@ pub fn mount_filesystem_with_options(
     readonly: bool,
     options: &str,
 ) -> io::Result<()> {
-    fs::create_dir_all(target)?;
-    let source =
-        CString::new(device).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let target_c =
-        CString::new(target).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let fstype =
-        CString::new(fs_type).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let data = CString::new(options).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let flags = if readonly { libc::MS_RDONLY } else { 0 };
-    let ret = unsafe {
-        libc::mount(
-            source.as_ptr(),
-            target_c.as_ptr(),
-            fstype.as_ptr(),
-            flags,
-            data.as_ptr().cast(),
-        )
-    };
-    if ret != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    mount_filesystem_inner(device, target, fs_type, readonly, Some(options))
 }
 
 /// Bind mount an existing mounted path at another path.
@@ -588,79 +589,216 @@ pub fn bind_mount(source: &str, target: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Mount an ext4 filesystem.
-///
-/// # Arguments
-/// * `device` - Block device path (e.g., "/dev/sda1")
-/// * `target` - Mount point path
-pub fn mount_ext4(device: &str, target: &str) -> io::Result<()> {
-    mount_filesystem(device, target, "ext4", true)
+const LOOP_SET_FD: libc::c_ulong = 0x4C00;
+const LOOP_CLR_FD: libc::c_ulong = 0x4C01;
+const LOOP_SET_STATUS64: libc::c_ulong = 0x4C04;
+const LOOP_GET_STATUS64: libc::c_ulong = 0x4C05;
+const LO_FLAGS_AUTOCLEAR: u32 = 4;
+
+#[repr(C)]
+struct LoopInfo64 {
+    lo_device: u64,
+    lo_inode: u64,
+    lo_rdevice: u64,
+    lo_offset: u64,
+    lo_sizelimit: u64,
+    lo_number: u32,
+    lo_encrypt_type: u32,
+    lo_encrypt_key_size: u32,
+    lo_flags: u32,
+    lo_file_name: [u8; 64],
+    lo_crypt_name: [u8; 64],
+    lo_encrypt_key: [u8; 32],
+    lo_init: [u64; 2],
 }
 
-/// Set up a loop device for the given image file and mount it as erofs.
+impl LoopInfo64 {
+    fn zeroed() -> Self {
+        Self {
+            lo_device: 0,
+            lo_inode: 0,
+            lo_rdevice: 0,
+            lo_offset: 0,
+            lo_sizelimit: 0,
+            lo_number: 0,
+            lo_encrypt_type: 0,
+            lo_encrypt_key_size: 0,
+            lo_flags: 0,
+            lo_file_name: [0; 64],
+            lo_crypt_name: [0; 64],
+            lo_encrypt_key: [0; 32],
+            lo_init: [0; 2],
+        }
+    }
+}
+
+/// Set up a loop device for an already-opened image file descriptor and mount it as erofs.
 ///
-/// Uses /dev/loop-control to allocate a free loop device, then configures
-/// it with the given image path.
-pub fn mount_loop(image_path: &str, target: &str) -> io::Result<()> {
+/// Using the caller's verified `File` avoids reopening the image path after signature
+/// verification (closes path-swap TOCTOU) and retries `LOOP_SET_FD` on concurrent `EBUSY`.
+pub fn mount_loop_file(img_file: &File, target: &str) -> io::Result<()> {
     fs::create_dir_all(target)?;
 
+    const LOOP_CTL_GET_FREE: libc::c_ulong = 0x4C82;
     let ctrl_path = CString::new("/dev/loop-control").unwrap();
-    let ctrl_fd = unsafe { libc::open(ctrl_path.as_ptr(), libc::O_RDWR) };
-    if ctrl_fd < 0 {
-        return Err(io::Error::last_os_error());
+    let img_fd = img_file.as_raw_fd();
+
+    let (loop_dev, loop_fd) = (|| -> io::Result<(String, libc::c_int)> {
+        for _attempt in 0..8 {
+            let ctrl_fd = unsafe { libc::open(ctrl_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+            if ctrl_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let free_idx = unsafe { libc::ioctl(ctrl_fd, LOOP_CTL_GET_FREE as _) };
+            unsafe { libc::close(ctrl_fd) };
+            if free_idx < 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            let loop_dev = format!("/dev/loop{}", free_idx);
+            let loop_dev_c = CString::new(loop_dev.as_str())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let loop_fd = unsafe { libc::open(loop_dev_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+            if loop_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            let ret = unsafe { libc::ioctl(loop_fd, LOOP_SET_FD as _, img_fd) };
+            if ret == 0 {
+                return Ok((loop_dev, loop_fd));
+            }
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(loop_fd) };
+            if err.raw_os_error() == Some(libc::EBUSY) {
+                continue;
+            }
+            return Err(err);
+        }
+        Err(io::Error::from_raw_os_error(libc::EBUSY))
+    })()?;
+
+    let mut info = LoopInfo64::zeroed();
+    if unsafe { libc::ioctl(loop_fd, LOOP_GET_STATUS64 as _, &mut info as *mut LoopInfo64) } == 0 {
+        info.lo_flags |= LO_FLAGS_AUTOCLEAR;
+        let _ = unsafe {
+            libc::ioctl(loop_fd, LOOP_SET_STATUS64 as _, &info as *const LoopInfo64)
+        };
     }
 
-    const LOOP_CTL_GET_FREE: libc::c_int = 0x4C82;
-    let free_idx = unsafe { libc::ioctl(ctrl_fd, LOOP_CTL_GET_FREE) };
-    unsafe { libc::close(ctrl_fd) };
-
-    if free_idx < 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    let loop_dev = format!("/dev/loop{}", free_idx);
-
-    let loop_dev_c = CString::new(loop_dev.as_str())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let loop_fd = unsafe { libc::open(loop_dev_c.as_ptr(), libc::O_RDWR) };
-    if loop_fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    let img_c =
-        CString::new(image_path).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let img_fd = unsafe { libc::open(img_c.as_ptr(), libc::O_RDONLY) };
-    if img_fd < 0 {
-        let err = io::Error::last_os_error();
-        unsafe { libc::close(loop_fd) };
-        return Err(err);
-    }
-
-    const LOOP_SET_FD: libc::c_int = 0x4C00;
-    let ret = unsafe { libc::ioctl(loop_fd, LOOP_SET_FD, img_fd) };
-    unsafe { libc::close(img_fd) };
-
-    if ret < 0 {
-        let err = io::Error::last_os_error();
-        unsafe { libc::close(loop_fd) };
-        return Err(err);
+    // Keep loop_fd open across mount so LO_FLAGS_AUTOCLEAR does not detach the
+    // backing file before erofs takes a kernel reference.
+    let res = mount_filesystem(&loop_dev, target, "erofs", true);
+    if res.is_err() {
+        unsafe { libc::ioctl(loop_fd, LOOP_CLR_FD as _, 0) };
     }
     unsafe { libc::close(loop_fd) };
-
-    mount_filesystem(&loop_dev, target, "erofs", true)
+    res
 }
 
-/// Switch root to the new filesystem and exec init.
-///
-/// This performs:
-/// 1. chdir to new_root
-/// 2. mount --move . /
-/// 3. chroot .
-/// 4. exec init_path
-///
-/// This function does not return on success.
-pub fn switch_root(new_root: &str, init_path: &str) -> io::Result<()> {
-    switch_root_with_args(new_root, init_path, &[])
+/// Set up a loop device for the given image path and mount it as erofs.
+pub fn mount_loop(image_path: &str, target: &str) -> io::Result<()> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC)
+        .open(image_path)?;
+    mount_loop_file(&file, target)
+}
+
+fn open_dir_readonly(path: &CStr) -> io::Result<File> {
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn is_ramfs_or_tmpfs(dir: &File) -> Option<libc::dev_t> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(dir.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let st = unsafe { st.assume_init() };
+    let mut sfs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::fstatfs(dir.as_raw_fd(), sfs.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    const RAMFS_MAGIC: u64 = 0x8584_58f6;
+    let sfs = unsafe { sfs.assume_init() };
+    let ftype = sfs.f_type as u64;
+    if ftype == RAMFS_MAGIC || ftype == (libc::TMPFS_MAGIC as u64) {
+        Some(st.st_dev)
+    } else {
+        None
+    }
+}
+
+/// Remove entries inside the initramfs root directory strictly staying on
+/// `root_dev` so active mountpoints (`/sysroot`, `/proc`, `/sys`, `/dev`, `/z`)
+/// and child mounts are never crossed or modified.
+fn clean_dir_same_dev(dir: &File, root_dev: libc::dev_t) {
+    let dup_fd = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return;
+    }
+    let d = unsafe { libc::fdopendir(dup_fd) };
+    if d.is_null() {
+        unsafe { libc::close(dup_fd) };
+        return;
+    }
+    let mut entries = Vec::new();
+    loop {
+        let dent = unsafe { libc::readdir(d) };
+        if dent.is_null() {
+            break;
+        }
+        let name = unsafe { CStr::from_ptr((*dent).d_name.as_ptr()) };
+        let bytes = name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        entries.push(name.to_owned());
+    }
+    unsafe { libc::closedir(d) };
+
+    for name in entries {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            continue;
+        }
+        let st = unsafe { st.assume_init() };
+        if st.st_dev != root_dev {
+            continue;
+        }
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+            let sub_fd = unsafe {
+                libc::openat(
+                    dir.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if sub_fd >= 0 {
+                let sub = unsafe { File::from_raw_fd(sub_fd) };
+                clean_dir_same_dev(&sub, root_dev);
+            }
+            unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
+        } else {
+            unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+        }
+    }
 }
 
 /// Switch root to the new filesystem and exec init with additional arguments.
@@ -676,11 +814,23 @@ pub fn switch_root_with_args(new_root: &str, init_path: &str, args: &[&str]) -> 
     let env_cstrings = current_environment()?;
     let dot = CString::new(".").unwrap();
     let slash = CString::new("/").unwrap();
+    let old_root = open_dir_readonly(&slash).ok();
+    let old_ramfs_dev = old_root.as_ref().and_then(is_ramfs_or_tmpfs);
 
     if unsafe { libc::chdir(new_root_c.as_ptr()) } != 0 {
         let err = io::Error::last_os_error();
         eprintln!("initos: chdir failed: {}", err);
         return Err(err);
+    }
+
+    if let (Some(old_root), Some(old_dev)) = (old_root, old_ramfs_dev) {
+        let mut new_st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe { libc::stat(dot.as_ptr(), new_st.as_mut_ptr()) } == 0 {
+            let new_st = unsafe { new_st.assume_init() };
+            if new_st.st_dev != old_dev {
+                clean_dir_same_dev(&old_root, old_dev);
+            }
+        }
     }
 
     let fstype_null: *const libc::c_char = std::ptr::null();
@@ -727,8 +877,31 @@ pub fn switch_root_with_args(new_root: &str, init_path: &str, args: &[&str]) -> 
     Err(err)
 }
 
+fn should_forward_env(key: &OsStr) -> bool {
+    const STRIPPED_ENV: &[&[u8]] = &[
+        b"KEY",
+        b"FSCRYPT_KEY",
+        b"INITOS_SECRET",
+        b"ID",
+        b"KEY_FILE",
+        b"INITOS_PUB_KEY",
+        b"ENV",
+        b"LD_PRELOAD",
+        b"LD_LIBRARY_PATH",
+        b"INITOS_TEST_PROVISION",
+        b"INITOS_TEST_PROVISION_VERITY",
+        b"INITOS_TEST_PASSWORD_BUDGET_SECS",
+        b"INITOS_EFI_PATH",
+        b"INITOS_STATELESS",
+        b"INITOS_INIT",
+    ];
+    let bytes = key.as_bytes();
+    !STRIPPED_ENV.contains(&bytes)
+}
+
 fn current_environment() -> io::Result<Vec<CString>> {
     std::env::vars_os()
+        .filter(|(key, _)| should_forward_env(key))
         .map(|(key, value)| {
             let mut entry = Vec::new();
             entry.extend_from_slice(key.as_os_str().as_bytes());
@@ -782,5 +955,108 @@ mod tests {
                 .as_deref(),
             Some("533f3dd0-2bc1-0545-b816-0d636099dad7")
         );
+    }
+
+    #[test]
+    fn partition_numeric_sort_handles_nvme_bus_numbers() {
+        let mut parts = vec![
+            PathBuf::from("/dev/nvme0n1p101"),
+            PathBuf::from("/dev/nvme0n1p10"),
+            PathBuf::from("/dev/nvme10n1p1"),
+            PathBuf::from("/dev/nvme0n1p2"),
+            PathBuf::from("/dev/nvme0n1p1"),
+        ];
+        sort_partitions_with_numbers(&mut parts, |_| None);
+        assert_eq!(
+            parts,
+            vec![
+                PathBuf::from("/dev/nvme0n1p1"),
+                PathBuf::from("/dev/nvme10n1p1"),
+                PathBuf::from("/dev/nvme0n1p2"),
+                PathBuf::from("/dev/nvme0n1p10"),
+                PathBuf::from("/dev/nvme0n1p101"),
+            ]
+        );
+
+        // When sysfs partition numbers are available, they override name parsing.
+        let mut custom = vec![PathBuf::from("/dev/foo9"), PathBuf::from("/dev/foo2")];
+        sort_partitions_with_numbers(&mut custom, |path| match path.to_str()? {
+            "/dev/foo9" => Some(1),
+            "/dev/foo2" => Some(2),
+            _ => None,
+        });
+        assert_eq!(
+            custom,
+            vec![PathBuf::from("/dev/foo9"), PathBuf::from("/dev/foo2")]
+        );
+    }
+
+    #[test]
+    fn loop_info64_matches_linux_uapi_layout() {
+        assert_eq!(std::mem::size_of::<LoopInfo64>(), 232);
+        assert_eq!(std::mem::offset_of!(LoopInfo64, lo_flags), 52);
+    }
+
+    #[test]
+    fn clean_dir_same_dev_removes_nested_entries_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("keep"), b"keep").unwrap();
+
+        fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        fs::write(dir.path().join("a/file1"), b"one").unwrap();
+        fs::write(dir.path().join("a/b/file2"), b"two").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("a/link_dir")).unwrap();
+
+        let dir_fd = File::open(dir.path()).unwrap();
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        assert_eq!(unsafe { libc::fstat(dir_fd.as_raw_fd(), st.as_mut_ptr()) }, 0);
+        let dev = unsafe { st.assume_init() }.st_dev;
+
+        clean_dir_same_dev(&dir_fd, dev);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(outside.path().join("keep").is_file());
+    }
+
+    #[test]
+    fn switch_root_env_filter_strips_secrets_and_initrd_vars() {
+        for stripped in [
+            "KEY",
+            "FSCRYPT_KEY",
+            "INITOS_SECRET",
+            "ID",
+            "KEY_FILE",
+            "INITOS_PUB_KEY",
+            "ENV",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "INITOS_TEST_PROVISION",
+            "INITOS_TEST_PROVISION_VERITY",
+            "INITOS_TEST_PASSWORD_BUDGET_SECS",
+            "INITOS_EFI_PATH",
+            "INITOS_STATELESS",
+            "INITOS_INIT",
+        ] {
+            assert!(!should_forward_env(OsStr::new(stripped)), "{stripped}");
+        }
+        for preserved in [
+            "PATH",
+            "HOME",
+            "TERM",
+            "SYSTEMD_MASK",
+            "MESH_INIT_FALLBACK_DIR",
+            "INITOS_BOOT_DISK",
+            "INITOS_BOOT_PARTITION",
+            "INITOS_NIXOS_SYSTEM",
+            "INITOS_NIXOS_DEBUG",
+            "INITOS_MESH",
+            "INITOS_LOCKED_RESCUE",
+            "INITOS_ROOT",
+            "INITOS_IMG",
+            "INITOS_DATA",
+            "INITOS_TEST_MODE",
+        ] {
+            assert!(should_forward_env(OsStr::new(preserved)), "{preserved}");
+        }
     }
 }

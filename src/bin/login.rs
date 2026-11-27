@@ -6,7 +6,7 @@ fn main() {
         // Children re-enter the same authenticator, never a bare shell.
         recovery_pid1(&args);
     }
-    if let Err(error) = initos::state::console_login_args(&args) {
+    if let Err(error) = initos::login::console_login_args(&args) {
         eprintln!("initos-login: {error}");
         std::process::exit(1);
     }

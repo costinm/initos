@@ -3,7 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 // Field reports: five seconds was too short to type a choice on a real
@@ -15,6 +15,7 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Selection {
     Root(String),
+    Generation { root: String, system: PathBuf },
     Mesh,
     Recovery,
 }
@@ -91,7 +92,7 @@ fn prompt(
 ) -> io::Result<usize> {
     let deadline = Instant::now() + timeout;
     let mut banner = String::new();
-    banner.push_str("\ninitos: select OS root (number or exact name):\n");
+    banner.push_str("\ninitos: select boot entry (number or exact name):\n");
     for (index, name) in names.iter().enumerate() {
         banner.push_str(&format!(
             "  {}. {}{}\n",
@@ -112,6 +113,7 @@ fn prompt(
         let _ = console.flush();
     }
     let mut input = Vec::new();
+    let mut last_was_cr = false;
     loop {
         if consoles.is_empty() {
             return Err(io::Error::new(
@@ -121,7 +123,7 @@ fn prompt(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            eprintln!("initos: root menu timeout; using {}", names[default]);
+            crate::boot_eprintln!("initos: root menu timeout; using {}", names[default]);
             return Ok(default);
         }
         let mut fds: Vec<libc::pollfd> = consoles
@@ -159,14 +161,17 @@ fn prompt(
                 if readable.is_none() {
                     readable = Some(index);
                 }
-            } else if fd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            } else if fd.revents & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP) != 0 {
                 broken.push(index);
             }
         }
         for index in broken.iter().rev() {
             consoles.remove(*index);
         }
-        let Some(index) = readable.filter(|index| !broken.contains(index)) else {
+        let Some(index) = readable
+            .filter(|r| !broken.contains(r))
+            .map(|r| r - broken.iter().filter(|&&b| b < r).count())
+        else {
             continue;
         };
         let mut byte = [0];
@@ -175,10 +180,15 @@ fn prompt(
                 // This console is gone (hangup, closed peer); keep polling
                 // the rest rather than failing a choice that may be pending
                 // there.
-                eprintln!("initos: root console EOF on one input device");
+                crate::boot_eprintln!("initos: root console EOF on one input device");
                 consoles.remove(index);
+                last_was_cr = false;
+            }
+            Ok(_) if byte[0] == b'\n' && last_was_cr => {
+                last_was_cr = false;
             }
             Ok(_) if byte[0] == b'\n' || byte[0] == b'\r' => {
+                last_was_cr = byte[0] == b'\r';
                 if input.is_empty() {
                     return Ok(default);
                 }
@@ -192,7 +202,12 @@ fn prompt(
                 }
                 input.clear();
             }
+            Ok(_) if byte[0] == b'\x08' || byte[0] == b'\x7f' => {
+                last_was_cr = false;
+                input.pop();
+            }
             Ok(_) => {
+                last_was_cr = false;
                 // Bound memory even for a malicious or broken console.
                 if input.len() >= 256 {
                     return Err(io::Error::new(
@@ -227,9 +242,7 @@ fn console_inputs() -> Vec<fs::File> {
     use std::collections::HashSet;
     use std::os::unix::fs::MetadataExt;
 
-    let mut opened: Vec<fs::File> = Vec::new();
-    let mut seen: HashSet<u64> = HashSet::new();
-    let mut try_open = |path: &str| {
+    fn try_open(path: &str, seen: &mut HashSet<u64>, opened: &mut Vec<fs::File>) {
         let Ok(file) = OpenOptions::new()
             .read(true)
             .write(true)
@@ -244,17 +257,31 @@ fn console_inputs() -> Vec<fs::File> {
         if seen.insert(file.metadata().map(|m| m.rdev()).unwrap_or(u64::MAX)) {
             opened.push(file);
         }
-    };
-    try_open("/dev/console");
+    }
+
+    let mut opened: Vec<fs::File> = Vec::new();
+    let mut seen: HashSet<u64> = HashSet::new();
     if let Ok(active) = fs::read_to_string("/sys/class/tty/console/active") {
         for name in active.split_whitespace() {
-            try_open(&format!("/dev/{name}"));
+            try_open(&format!("/dev/{name}"), &mut seen, &mut opened);
         }
+    }
+    if opened.is_empty() {
+        try_open("/dev/console", &mut seen, &mut opened);
     }
     // The visible virtual terminal is where a physical keyboard's input
     // lands; console= lists frequently omit it on serial-first hosts.
-    try_open("/dev/tty1");
+    try_open("/dev/tty1", &mut seen, &mut opened);
     opened
+}
+
+fn valid_explicit_root(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\0')
+        && !name.chars().any(char::is_control)
 }
 
 pub(super) fn select(
@@ -262,40 +289,95 @@ pub(super) fn select(
     partition: Option<u32>,
     explicit: Option<String>,
 ) -> Option<Selection> {
-    // Preserve signed/test selectors, including legacy partition-scoped lookup.
-    if explicit.is_some() {
-        return explicit.map(selection);
+    select_with(roots, partition, explicit, console_inputs, TIMEOUT)
+}
+
+fn select_with(
+    roots: &Path,
+    partition: Option<u32>,
+    explicit: Option<String>,
+    open_consoles: impl FnOnce() -> Vec<fs::File>,
+    timeout: Duration,
+) -> Option<Selection> {
+    // Preserve signed/test selectors after rejecting path/control escapes.
+    if let Some(name) = explicit {
+        if !valid_explicit_root(&name) {
+            crate::boot_eprintln!("initos: ignoring invalid INITOS_ROOT {:?}", name);
+            return None;
+        }
+        return Some(selection(name));
     }
-    let mut names = match candidates(roots) {
+    let roots_names = match candidates(roots) {
         Ok(names) => names,
         Err(e) => {
-            eprintln!("initos: root candidates unavailable (non-critical): {e}");
+            crate::boot_eprintln!("initos: root candidates unavailable (non-critical): {e}");
             return None;
         }
     };
-    let default = default_index(&names, partition)?;
+    let root_default = default_index(&roots_names, partition)?;
+    let nix = roots.parent()?.join("nix");
+    let (mut rows, default) = menu_rows(roots, &nix, &roots_names, root_default);
     // No distro roots: preserve immediate default-image boot, without a pause.
     // The reserved built-in choice can never resolve to a STATE directory.
-    names.push(MESH.to_string());
-    names.push(RECOVERY.to_string());
+    rows.push((MESH.to_string(), Selection::Mesh));
+    rows.push((RECOVERY.to_string(), Selection::Recovery));
+    let names: Vec<String> = rows.iter().map(|(name, _)| name.clone()).collect();
     let mut selected = default;
-    if names.len() > 1 {
-        let mut consoles = console_inputs();
+    if rows.len() > 1 {
+        let mut consoles = open_consoles();
         let result = if consoles.is_empty() {
             Err(io::Error::other("no interactive console available"))
         } else {
-            prompt(&mut consoles, &names, default, TIMEOUT)
+            prompt(&mut consoles, &names, default, timeout)
         };
         match result {
             Ok(index) => selected = index,
-            Err(e) => eprintln!(
+            Err(e) => crate::boot_eprintln!(
                 "initos: root menu unavailable (non-critical): {e}; using {}",
-                names[default]
+                rows[default].0
             ),
         }
     }
-    eprintln!("initos: selected OS root {}", names[selected]);
-    Some(selection(names[selected].clone()))
+    let (name, choice) = rows.swap_remove(selected);
+    crate::boot_eprintln!("initos: selected OS root {name}");
+    Some(choice)
+}
+
+fn menu_rows(
+    roots: &Path,
+    nix: &Path,
+    roots_names: &[String],
+    root_default: usize,
+) -> (Vec<(String, Selection)>, usize) {
+    let mut rows = Vec::new();
+    let mut default = 0;
+    for (index, root) in roots_names.iter().enumerate() {
+        if index == root_default {
+            default = rows.len();
+        }
+        // The exact root name still selects its default generation. Older
+        // generations are adjacent rows in this same, single-deadline menu.
+        match crate::nixos_boot::menu_entries(&roots.join(root), nix) {
+            Ok(entries) if !entries.is_empty() => {
+                for (generation, (label, system)) in entries.into_iter().enumerate() {
+                    let name = if generation == 0 {
+                        root.clone()
+                    } else {
+                        format!("{root}: {label}")
+                    };
+                    rows.push((
+                        name,
+                        Selection::Generation {
+                            root: root.clone(),
+                            system,
+                        },
+                    ));
+                }
+            }
+            _ => rows.push((root.clone(), Selection::Root(root.clone()))),
+        }
+    }
+    (rows, default)
 }
 
 #[cfg(test)]
@@ -344,11 +426,24 @@ mod tests {
     #[test]
     fn one_none_and_explicit_override_never_need_console() {
         let temp = tempfile::tempdir().unwrap();
-        assert_eq!(select(temp.path(), None, None), None);
-        fs::create_dir(temp.path().join("ROOT101")).unwrap();
-        assert_eq!(select(temp.path(), None, None), Some(Selection::Root("ROOT101".into())));
+        let panic_console = || -> Vec<fs::File> { panic!("must not open host consoles") };
         assert_eq!(
-            select(temp.path(), Some(101), Some("legacy".into())),
+            select_with(temp.path(), None, None, panic_console, TIMEOUT),
+            None
+        );
+        fs::create_dir(temp.path().join("ROOT101")).unwrap();
+        assert_eq!(
+            select_with(temp.path(), None, None, Vec::new, Duration::from_millis(10)),
+            Some(Selection::Root("ROOT101".into()))
+        );
+        assert_eq!(
+            select_with(
+                temp.path(),
+                Some(101),
+                Some("legacy".into()),
+                panic_console,
+                TIMEOUT
+            ),
             Some(Selection::Root("legacy".into()))
         );
     }
@@ -390,7 +485,7 @@ mod tests {
     #[test]
     fn timeout_bad_input_partial_input_and_eof_are_bounded() {
         let all = names(&["ROOT101", "ROOTA"]);
-        let (mut console, mut peer) = console_pair();
+        let (console, mut peer) = console_pair();
         peer.write_all(b"invalid\npartial").unwrap();
         let start = Instant::now();
         let mut consoles = vec![console];
@@ -411,7 +506,7 @@ mod tests {
     #[test]
     fn console_accepts_index_name_and_empty_line() {
         for (input, expected) in [("1\n", 0), ("ROOTA\n", 1), ("\n", 1), ("bad\n1\n", 0)] {
-            let (mut console, mut peer) = console_pair();
+            let (console, mut peer) = console_pair();
             peer.write_all(input.as_bytes()).unwrap();
             let mut consoles = vec![console];
             assert_eq!(
@@ -419,6 +514,75 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn generation_menu_selects_only_snapshot_entries() {
+        let labels = names(&[
+            "default generation 7 (2026-11-25 12:00 UTC)",
+            "generation 6 (2026-11-24 12:00 UTC)",
+            "generation 5 (2026-11-23 12:00 UTC)",
+        ]);
+        let (console, mut peer) = console_pair();
+        peer.write_all(b"ROOT102\n/nix/var/nix/profiles/system\n2\n").unwrap();
+        assert_eq!(prompt(&mut vec![console], &labels, 0, TIMEOUT).unwrap(), 1);
+    }
+
+    #[test]
+    fn combined_rows_keep_root_defaults_and_pin_generations_in_one_prompt() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let roots = temp.path().join("roots");
+        let nix = temp.path().join("nix");
+        let profiles = nix.join("var/nix/profiles/initos");
+        fs::create_dir_all(&profiles).unwrap();
+        for root in ["Debian", "ROOT101", "ROOTA"] {
+            fs::create_dir_all(roots.join(root).join("etc/initos")).unwrap();
+        }
+        fs::write(roots.join("ROOT101/etc/initos/nixos-profile"),
+            "/nix/var/nix/profiles/initos/ROOT101\n").unwrap();
+        for number in 1..=3 {
+            let system = nix.join(format!("store/system-{number}"));
+            fs::create_dir_all(system.join("systemd/lib/systemd")).unwrap();
+            for executable in ["activate", "systemd/lib/systemd/systemd"] {
+                fs::write(system.join(executable), "#!/bin/sh\nexit 0\n").unwrap();
+                fs::set_permissions(system.join(executable),
+                    fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            symlink(format!("/nix/store/system-{number}"),
+                profiles.join(format!("ROOT101-{number}-link"))).unwrap();
+        }
+        symlink("ROOT101-3-link", profiles.join("ROOT101")).unwrap();
+        let roots_names = candidates(&roots).unwrap();
+        let (rows, default) =
+            menu_rows(&roots, &nix, &roots_names, default_index(&roots_names, Some(101)).unwrap());
+        let labels: Vec<String> = rows.iter().map(|(label, _)| label.clone()).collect();
+        assert_eq!(default, 1);
+        assert_eq!(rows[0].1, Selection::Root("Debian".into()));
+        assert_eq!(rows[4].1, Selection::Root("ROOTA".into()));
+        assert_eq!(rows[default].1, Selection::Generation {
+            root: "ROOT101".into(), system: "/nix/store/system-3".into(),
+        });
+        assert!(labels[2].contains("generation 2"));
+        // A later profile change cannot redirect any already listed row.
+        fs::remove_file(profiles.join("ROOT101-2-link")).unwrap();
+        symlink("/nix/store/system-1", profiles.join("ROOT101-2-link")).unwrap();
+        for (input, expected) in [(b"3\n".as_slice(), 2), (b"\n", default),
+            (b"Debian\n", 0), (b"ROOTA\n", 4), (b"ROOT101\n", default)] {
+            let (console, mut peer) = console_pair();
+            peer.write_all(input).unwrap();
+            assert_eq!(prompt(&mut vec![console], &labels, default, TIMEOUT).unwrap(), expected);
+        }
+        assert_eq!(rows[2].1, Selection::Generation {
+            root: "ROOT101".into(), system: "/nix/store/system-2".into(),
+        });
+        // No console is an immediate error/default, not another timed prompt.
+        let start = Instant::now();
+        assert!(prompt(&mut Vec::new(), &labels, default, TIMEOUT).is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let (rows_none, default_none) =
+            menu_rows(&roots, &nix, &roots_names, default_index(&roots_names, None).unwrap());
+        assert_eq!(rows_none[default_none].1, Selection::Root("ROOTA".into()));
     }
 
     #[test]
@@ -430,7 +594,7 @@ mod tests {
     #[test]
     fn delayed_input_within_budget_selects_the_typed_root_not_the_default() {
         let all = names(&["ROOT101", "ROOTA"]);
-        let (mut console, mut peer) = console_pair();
+        let (console, mut peer) = console_pair();
         let mut consoles = vec![console];
         let writer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
@@ -449,7 +613,7 @@ mod tests {
     #[test]
     fn hard_deadline_is_never_reset_by_invalid_input() {
         let all = names(&["ROOT101", "ROOTA"]);
-        let (mut console, mut peer) = console_pair();
+        let (console, mut peer) = console_pair();
         // Two bad choices plus a late good one: the good choice lands inside
         // the budget, so selection still works; the deadline itself stays
         // fixed (total time <= budget + slack, never budget per attempt).
@@ -471,7 +635,7 @@ mod tests {
         let all = names(&["ROOT101", "ROOTA"]);
         let (dead, dead_peer) = console_pair();
         dead_peer.shutdown(std::net::Shutdown::Write).unwrap();
-        let (mut live, mut live_peer) = console_pair();
+        let (live, mut live_peer) = console_pair();
         let mut consoles = vec![dead, live];
         live_peer.write_all(b"1\n").unwrap();
         // The EOF'd console is dropped (closing it), the choice on the live
@@ -482,5 +646,61 @@ mod tests {
         );
         // Only the dead console was dropped; the live one still exists.
         assert_eq!(consoles.len(), 1);
+    }
+
+    #[test]
+    fn broken_console_at_index_zero_does_not_shift_readable_console() {
+        let all = names(&["ROOT101", "ROOTA"]);
+        // A pipe write-end whose read-end is closed reports POLLERR without
+        // POLLIN on Linux, triggering `broken` removal at index 0.
+        let mut fds = [0 as libc::c_int; 2];
+        unsafe { assert_eq!(libc::pipe(fds.as_mut_ptr()), 0) };
+        let broken = unsafe { fs::File::from_raw_fd(fds[1]) };
+        unsafe { libc::close(fds[0]) };
+
+        let (live, mut live_peer) = console_pair();
+        live_peer.write_all(b"1\n").unwrap();
+        let mut consoles = vec![broken, live];
+        assert_eq!(prompt(&mut consoles, &all, 1, TIMEOUT).unwrap(), 0);
+        assert_eq!(consoles.len(), 1);
+    }
+
+    #[test]
+    fn pollhup_only_console_is_dropped_immediately() {
+        let all = names(&["ROOT101", "ROOTA"]);
+        let mut fds = [0 as libc::c_int; 2];
+        unsafe { assert_eq!(libc::pipe(fds.as_mut_ptr()), 0) };
+        let hung_up = unsafe { fs::File::from_raw_fd(fds[0]) };
+        unsafe { libc::close(fds[1]) };
+
+        let start = Instant::now();
+        let mut consoles = vec![hung_up];
+        assert_eq!(
+            prompt(&mut consoles, &all, 0, TIMEOUT).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn crlf_and_backspace_are_handled_without_false_default() {
+        let all = names(&["ROOT101", "ROOTA"]);
+        let (console, mut peer) = console_pair();
+        // After invalid "9\r", the trailing '\n' must not accept default; "1\x7f2\n" picks "2".
+        peer.write_all(b"9\r\n1\x7f2\n").unwrap();
+        let mut consoles = vec![console];
+        assert_eq!(prompt(&mut consoles, &all, 0, TIMEOUT).unwrap(), 1);
+    }
+
+    #[test]
+    fn invalid_explicit_roots_are_ignored() {
+        let temp = tempfile::tempdir().unwrap();
+        for bad in ["", ".", "..", "/etc", "../ROOTA", "a/b", "foo\0", "foo\nbar"] {
+            assert_eq!(
+                select(temp.path(), None, Some(bad.to_string())),
+                None,
+                "bad={bad:?}"
+            );
+        }
     }
 }

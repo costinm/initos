@@ -96,12 +96,17 @@ pub fn verify_signature(
 /// * `Err` on I/O or format errors
 pub fn verify_image<P: AsRef<Path>>(img_path: P, pub_key_b64: &str) -> io::Result<bool> {
     let img = img_path.as_ref();
+    let file = fs::File::open(img)?;
+    verify_image_fd(&file, img, pub_key_b64)
+}
 
-    // Get verity digest from the kernel
-    let (_alg, digest) = measure_or_enable_verity(img)?;
+/// Verify an already-opened file's fs-verity digest against `{img_path}.sig`
+/// so callers can hand the same verified descriptor to loop/mount setup.
+pub fn verify_image_fd(file: &fs::File, img_path: &Path, pub_key_b64: &str) -> io::Result<bool> {
+    let (_alg, digest) = measure_or_enable_verity_fd(file)?;
 
     // Read signature file
-    let sig_path = signature_path(img, "sig");
+    let sig_path = signature_path(img_path, "sig");
     let signature_bytes = fs::read(&sig_path).map_err(|e| {
         io::Error::new(
             e.kind(),
@@ -120,7 +125,18 @@ pub fn verify_image<P: AsRef<Path>>(img_path: P, pub_key_b64: &str) -> io::Resul
 /// RSA/SHA256 signature over the fs-verity digest bytes.
 pub fn verify_image_db<P: AsRef<Path>>(img_path: P, efi_base_path: &str) -> io::Result<bool> {
     let img = img_path.as_ref();
-    let (_alg, digest) = measure_or_enable_verity(img)?;
+    let file = fs::File::open(img)?;
+    verify_image_db_fd(&file, img, efi_base_path)
+}
+
+/// Verify an already-opened file's fs-verity digest against UEFI `db` certificates
+/// so callers can mount the exact verified file descriptor.
+pub fn verify_image_db_fd(
+    file: &fs::File,
+    img_path: &Path,
+    efi_base_path: &str,
+) -> io::Result<bool> {
+    let (_alg, digest) = measure_or_enable_verity_fd(file)?;
     let certs = crate::efi::read_db(efi_base_path)?;
     let mut digest_hasher = Sha256::new();
     digest_hasher.update(&digest);
@@ -130,7 +146,7 @@ pub fn verify_image_db<P: AsRef<Path>>(img_path: P, efi_base_path: &str) -> io::
         if cert.rsa_public_key_b64.is_empty() {
             continue;
         }
-        let sig_path = signature_path(img, &format!("{}.db.sig", cert.key_id));
+        let sig_path = signature_path(img_path, &format!("{}.db.sig", cert.key_id));
         let signature_bytes = match fs::read(&sig_path) {
             Ok(sig) => sig,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -171,37 +187,37 @@ pub fn verify_image_db<P: AsRef<Path>>(img_path: P, efi_base_path: &str) -> io::
     Ok(false)
 }
 
-fn measure_or_enable_verity(img: &Path) -> io::Result<(u16, Vec<u8>)> {
-    match crate::verity::measure_verity(img) {
-        Ok(v) => Ok(v),
-        Err(e) => {
-            // Try enabling fs-verity by opening RO and calling the enable ioctl.
-            // (Linux requires O_RDONLY, because any writable FD causes ETXTBSY)
-            match std::fs::OpenOptions::new().read(true).open(img) {
-                Ok(file) => {
-                    if let Err(enable_err) = crate::verity::enable_verity_fd(&file) {
-                        eprintln!(
-                            "initos: dynamically enabling fs-verity failed: {}",
-                            enable_err
-                        );
-                        Err(io::Error::new(
-                            e.kind(),
-                            format!("Measure failed: {}, Enable failed: {}", e, enable_err),
-                        ))
-                    } else {
-                        crate::verity::measure_verity(img)
-                    }
-                }
-                Err(open_err) => {
+fn measure_or_enable_verity_fd(file: &fs::File) -> io::Result<(u16, Vec<u8>)> {
+    let (alg, digest) = match crate::verity::measure_verity_fd(file) {
+        Ok(v) => v,
+        Err(e) if e.raw_os_error() == Some(libc::ENODATA) => {
+            // Enable fs-verity using the existing O_RDONLY handle so we
+            // never re-open the path after verification.
+            match crate::verity::enable_verity_fd(file) {
+                Ok(()) => {}
+                Err(en) if en.raw_os_error() == Some(libc::EEXIST) => {}
+                Err(enable_err) => {
                     eprintln!(
-                        "initos: failed to open image for verity enable: {}",
-                        open_err
+                        "initos: dynamically enabling fs-verity failed: {}",
+                        enable_err
                     );
-                    Err(e)
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("Measure failed: {}, Enable failed: {}", e, enable_err),
+                    ));
                 }
             }
+            crate::verity::measure_verity_fd(file)?
         }
+        Err(e) => return Err(e),
+    };
+    if alg != crate::verity::FS_VERITY_HASH_ALG_SHA256 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported fs-verity hash algorithm {alg}"),
+        ));
     }
+    Ok((alg, digest))
 }
 
 fn signature_path(img: &Path, suffix: &str) -> std::path::PathBuf {

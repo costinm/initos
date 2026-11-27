@@ -11,7 +11,6 @@ mod uefi_bin {
     use alloc::format;
     use alloc::string::{String, ToString};
     use alloc::vec::Vec;
-    use core::arch::asm;
     use core::fmt::Write;
     use core::ptr::addr_of;
     use rsa::{pkcs1::DecodeRsaPublicKey, Pkcs1v15Sign, RsaPublicKey};
@@ -88,9 +87,6 @@ mod uefi_bin {
         let st = uefi::table::system_table_raw()
             .expect("No system table")
             .as_ptr();
-
-        #[cfg(target_arch = "x86_64")]
-        asm!("cli", options(nomem, nostack));
 
         let handover: HandoverFn = core::mem::transmute(handover_addr);
 
@@ -191,62 +187,77 @@ mod uefi_bin {
         }
     }
 
-    fn load_file_to_memory(path: &str) -> uefi::Result<Vec<u8>> {
+    fn try_open_esp_file(
+        path: &str,
+    ) -> uefi::Result<Option<(uefi::proto::media::file::RegularFile, usize)>> {
         let mut path_buf = [0u16; 128];
         let path_cstr = uefi::CStr16::from_str_with_buf(path, &mut path_buf)
             .map_err(|_| Status::INVALID_PARAMETER)?;
 
         let image_handle = boot::image_handle();
         let loaded_image = boot::open_protocol_exclusive::<LoadedImage>(image_handle)?;
-        let dev_handle = loaded_image.device().expect("No device handle");
+        let dev_handle = loaded_image.device().ok_or(Status::NOT_FOUND)?;
 
         let mut fs = boot::open_protocol_exclusive::<SimpleFileSystem>(dev_handle)?;
         let mut root = fs.open_volume()?;
 
-        let handle = root.open(path_cstr, FileMode::Read, FileAttribute::empty())?;
+        let handle = match root.open(path_cstr, FileMode::Read, FileAttribute::empty()) {
+            Ok(handle) => handle,
+            Err(e) if e.status() == Status::NOT_FOUND => return Ok(None),
+            Err(e) => return Err(e),
+        };
         let mut file = match handle.into_type()? {
             uefi::proto::media::file::FileType::Regular(f) => f,
-            _ => return Err(Status::NOT_FOUND.into()),
+            _ => return Err(Status::UNSUPPORTED.into()),
         };
 
         let mut info_buf = [0u8; 512];
         let info = file
             .get_info::<FileInfo>(&mut info_buf)
             .map_err(|e| e.status())?;
-        let size = info.file_size() as usize;
+        let size = usize::try_from(info.file_size()).map_err(|_| Status::BAD_BUFFER_SIZE)?;
+        Ok(Some((file, size)))
+    }
 
-        let mut data = Vec::with_capacity(size);
-        unsafe { data.set_len(size) };
-        file.read(&mut data).map_err(|e| e.status())?;
+    fn open_esp_file(path: &str) -> uefi::Result<(uefi::proto::media::file::RegularFile, usize)> {
+        try_open_esp_file(path)?.ok_or_else(|| Status::NOT_FOUND.into())
+    }
 
+    fn read_exact_efi(
+        file: &mut uefi::proto::media::file::RegularFile,
+        mut buf: &mut [u8],
+    ) -> uefi::Result<()> {
+        while !buf.is_empty() {
+            let n = file.read(buf).map_err(|e| e.status())?;
+            if n == 0 {
+                return Err(Status::END_OF_FILE.into());
+            }
+            let Some(rest) = buf.get_mut(n..) else {
+                return Err(Status::DEVICE_ERROR.into());
+            };
+            buf = rest;
+        }
+        Ok(())
+    }
+
+    fn load_file_to_memory(path: &str) -> uefi::Result<Vec<u8>> {
+        let (mut file, size) = open_esp_file(path)?;
+        let mut data = alloc::vec![0u8; size];
+        read_exact_efi(&mut file, &mut data)?;
         Ok(data)
     }
 
-    fn load_kernel_to_address(path: &str) -> uefi::Result<(usize, usize)> {
-        let mut path_buf = [0u16; 128];
-        let path_cstr = uefi::CStr16::from_str_with_buf(path, &mut path_buf)
-            .map_err(|_| Status::INVALID_PARAMETER)?;
-
-        let image_handle = boot::image_handle();
-        let loaded_image = boot::open_protocol_exclusive::<LoadedImage>(image_handle)?;
-        let dev_handle = loaded_image.device().expect("No device handle");
-
-        let mut fs = boot::open_protocol_exclusive::<SimpleFileSystem>(dev_handle)?;
-        let mut root = fs.open_volume()?;
-
-        let handle = root.open(path_cstr, FileMode::Read, FileAttribute::empty())?;
-        let mut file = match handle.into_type()? {
-            uefi::proto::media::file::FileType::Regular(f) => f,
-            _ => return Err(Status::NOT_FOUND.into()),
+    fn load_optional_file_to_address(path: &str) -> uefi::Result<Option<(usize, usize)>> {
+        let Some((mut file, size)) = try_open_esp_file(path)? else {
+            return Ok(None);
         };
-
-        let mut info_buf = [0u8; 512];
-        let info = file
-            .get_info::<FileInfo>(&mut info_buf)
-            .map_err(|e| e.status())?;
-        let size = info.file_size() as usize;
-
-        let pages_needed = (size + 4095) / 4096;
+        if size == 0 {
+            return Err(Status::LOAD_ERROR.into());
+        }
+        let pages_needed = size
+            .checked_add(4095)
+            .ok_or(Status::BAD_BUFFER_SIZE)?
+            / 4096;
         let addr = boot::allocate_pages(
             AllocateType::MaxAddress(0x40000000),
             MemoryType::LOADER_DATA,
@@ -254,13 +265,14 @@ mod uefi_bin {
         )?;
 
         let dest = unsafe { core::slice::from_raw_parts_mut(addr.as_ptr(), size) };
-        file.read(dest).map_err(|e| e.status())?;
+        read_exact_efi(&mut file, dest)?;
 
-        Ok((addr.as_ptr() as usize, size))
+        Ok(Some((addr.as_ptr() as usize, size)))
     }
 
     fn read_u32_le(data: &[u8], offset: usize) -> Option<u32> {
-        if offset + 4 > data.len() {
+        let end = offset.checked_add(4)?;
+        if end > data.len() {
             return None;
         }
         Some(u32::from_le_bytes([
@@ -277,7 +289,8 @@ mod uefi_bin {
         }
 
         let pe_offset = read_u32_le(data, 0x3c)? as usize;
-        if pe_offset + 0x5c > data.len() || data.get(pe_offset..pe_offset + 4) != Some(b"PE\0\0") {
+        let opt_end = pe_offset.checked_add(0x5c)?;
+        if opt_end > data.len() || data.get(pe_offset..pe_offset + 4) != Some(b"PE\0\0") {
             return None;
         }
 
@@ -287,8 +300,14 @@ mod uefi_bin {
     fn load_pe_kernel_to_address(path: &str) -> uefi::Result<(usize, usize, usize)> {
         let data = load_file_to_memory(path)?;
         let file_size = data.len();
+        if file_size == 0 {
+            return Err(Status::LOAD_ERROR.into());
+        }
         let image_size = pe_size_of_image(&data).unwrap_or(file_size).max(file_size);
-        let pages_needed = (image_size + 4095) / 4096;
+        let pages_needed = image_size
+            .checked_add(4095)
+            .ok_or(Status::BAD_BUFFER_SIZE)?
+            / 4096;
 
         let addr = boot::allocate_pages(
             AllocateType::MaxAddress(0x40000000),
@@ -308,12 +327,24 @@ mod uefi_bin {
     fn linux_exec(
         cmdline: &str,
         kernel_addr: usize,
+        kernel_size: usize,
         initrd_addr: usize,
         initrd_size: usize,
         timer: &EfiTimer,
         bzimage_load_ms: Option<u64>,
         initrd_load_ms: Option<u64>,
     ) -> ! {
+        if kernel_size < core::mem::size_of::<SetupHeader>() {
+            fail_and_reboot(&format!(
+                "Kernel handover failed: kernel size {} smaller than setup header",
+                kernel_size
+            ));
+        }
+
+        if cmdline.as_bytes().contains(&0) {
+            fail_and_reboot("Kernel handover failed: cmdline contains embedded NUL byte");
+        }
+
         let image_setup = kernel_addr as *const SetupHeader;
 
         let sig = unsafe { core::ptr::read_unaligned(addr_of!((*image_setup).signature)) };
@@ -345,6 +376,55 @@ mod uefi_bin {
             ));
         }
 
+        let max_cmdline =
+            unsafe { core::ptr::read_unaligned(addr_of!((*image_setup).cmdline_size)) } as usize;
+        if max_cmdline > 0 && cmdline.len() > max_cmdline {
+            fail_and_reboot(&format!(
+                "Kernel handover failed: cmdline length {} exceeds kernel limit {}",
+                cmdline.len(),
+                max_cmdline
+            ));
+        }
+
+        let raw_setup_secs = unsafe { core::ptr::read_unaligned(addr_of!((*image_setup).setup_secs)) };
+        // Per the Linux x86 Boot Protocol, setup_secs == 0 means 4 sectors.
+        let setup_secs = if raw_setup_secs == 0 {
+            4usize
+        } else {
+            raw_setup_secs as usize
+        };
+        let ramdisk_max =
+            unsafe { core::ptr::read_unaligned(addr_of!((*image_setup).ramdisk_max)) };
+        let handover_offset =
+            unsafe { core::ptr::read_unaligned(addr_of!((*image_setup).handover_offset)) };
+
+        let handover_rel = setup_secs
+            .checked_add(1)
+            .and_then(|s| s.checked_mul(512))
+            .and_then(|code32_rel| code32_rel.checked_add(512))
+            .and_then(|v| v.checked_add(handover_offset as usize))
+            .filter(|&rel| rel < kernel_size);
+        let Some(handover_addr) = handover_rel.and_then(|rel| kernel_addr.checked_add(rel)) else {
+            fail_and_reboot("Kernel handover failed: handover offset out of kernel bounds");
+        };
+
+        if initrd_size > 0 {
+            if initrd_addr > u32::MAX as usize || initrd_size > u32::MAX as usize {
+                fail_and_reboot("Kernel handover failed: initrd exceeds 32-bit boot_params range");
+            }
+            if ramdisk_max != 0 {
+                let end_ok = initrd_addr
+                    .checked_add(initrd_size - 1)
+                    .is_some_and(|end| end <= ramdisk_max as usize);
+                if !end_ok {
+                    fail_and_reboot(&format!(
+                        "Kernel handover failed: initrd end exceeds ramdisk_max=0x{:x}",
+                        ramdisk_max
+                    ));
+                }
+            }
+        }
+
         let pages_needed = 4;
         let boot_setup_addr = match boot::allocate_pages(
             AllocateType::MaxAddress(0x40000000),
@@ -364,21 +444,30 @@ mod uefi_bin {
 
         unsafe {
             core::ptr::write_bytes(boot_setup_ptr as *mut u8, 0, pages_needed * 4096);
+
+            let jump = core::ptr::read_unaligned(addr_of!((*image_setup).jump));
+            let hdr_end = (0x202usize + ((jump >> 8) as usize))
+                .max(core::mem::size_of::<SetupHeader>())
+                .min(kernel_size)
+                .min(pages_needed * 4096);
+            core::ptr::copy_nonoverlapping(
+                (kernel_addr as *const u8).add(0x1f1),
+                (boot_setup_ptr as *mut u8).add(0x1f1),
+                hdr_end - 0x1f1,
+            );
+
             let setup = &mut *boot_setup_ptr;
-
-            let setup_secs = core::ptr::read_unaligned(addr_of!((*image_setup).setup_secs));
-            let ramdisk_max = core::ptr::read_unaligned(addr_of!((*image_setup).ramdisk_max));
-            let handover_offset =
-                core::ptr::read_unaligned(addr_of!((*image_setup).handover_offset));
-            let code32_start = kernel_addr + (setup_secs as usize + 1) * 512;
-            let handover_addr = code32_start + 512 + handover_offset as usize;
-
             setup.loader_id = 0x21;
             setup.ramdisk_max = ramdisk_max;
 
             let cmdline_len = cmdline.len();
-            let cmdline_pool = match boot::allocate_pool(MemoryType::LOADER_DATA, cmdline_len + 1) {
-                Ok(pool) => pool,
+            let cmdline_pages = (cmdline_len + 1 + 4095) / 4096;
+            let cmdline_addr = match boot::allocate_pages(
+                AllocateType::MaxAddress(0x40000000),
+                MemoryType::LOADER_DATA,
+                cmdline_pages,
+            ) {
+                Ok(addr) => addr,
                 Err(e) => {
                     fail_and_reboot(&format!(
                         "Kernel handover failed: cmdline allocation failed: {:?}",
@@ -386,13 +475,16 @@ mod uefi_bin {
                     ));
                 }
             };
-            core::ptr::copy_nonoverlapping(cmdline.as_ptr(), cmdline_pool.as_ptr(), cmdline_len);
-            *cmdline_pool.as_ptr().add(cmdline_len) = 0;
-            setup.cmd_line_ptr = cmdline_pool.as_ptr() as u32;
+            core::ptr::copy_nonoverlapping(cmdline.as_ptr(), cmdline_addr.as_ptr(), cmdline_len);
+            *cmdline_addr.as_ptr().add(cmdline_len) = 0;
+            setup.cmd_line_ptr = cmdline_addr.as_ptr() as u32;
 
             if initrd_size > 0 {
                 setup.ramdisk_start = initrd_addr as u32;
                 setup.ramdisk_len = initrd_size as u32;
+            } else {
+                setup.ramdisk_start = 0;
+                setup.ramdisk_len = 0;
             }
 
             println!(
@@ -435,7 +527,19 @@ mod uefi_bin {
             if list_size == 0 {
                 break;
             }
-            if offset + list_size > db_data.len() {
+            if list_size < 28 {
+                return Err(format!(
+                    "malformed db: signature list at offset {} smaller than 28-byte header (size={})",
+                    offset, list_size
+                ));
+            }
+            let Some(sigs_end) = offset.checked_add(list_size) else {
+                return Err(format!(
+                    "malformed db: signature list at offset {} overflows usize",
+                    offset
+                ));
+            };
+            if sigs_end > db_data.len() {
                 return Err(format!(
                     "malformed db: signature list at offset {} extends past db size {}",
                     offset,
@@ -444,12 +548,17 @@ mod uefi_bin {
             }
 
             if sig_type != EFI_CERT_X509_GUID {
-                offset += list_size;
+                offset = sigs_end;
                 continue;
             }
 
-            let sigs_start = offset + 28 + header_size;
-            let sigs_end = offset + list_size;
+            let Some(sigs_start) = offset.checked_add(28).and_then(|v| v.checked_add(header_size))
+            else {
+                return Err(format!(
+                    "malformed db: signature header size overflow at offset {}",
+                    offset
+                ));
+            };
             if sig_size < 16 || sigs_start > sigs_end {
                 return Err(format!(
                     "malformed db: invalid X.509 list at offset {} header_size={} sig_size={}",
@@ -460,14 +569,21 @@ mod uefi_bin {
             let cert_data_size = sig_size - 16;
 
             let mut sig_offset = sigs_start;
-            while sig_offset + sig_size <= sigs_end {
+            while let Some(next_sig_offset) = sig_offset.checked_add(sig_size) {
+                if next_sig_offset > sigs_end {
+                    break;
+                }
                 let der_bytes = &db_data[sig_offset + 16..sig_offset + 16 + cert_data_size];
                 if let Ok(cert) = x509_cert::Certificate::from_der(der_bytes) {
                     cert_count += 1;
                     let tbs = &cert.tbs_certificate;
 
                     use x509_cert::der::Encode;
-                    let spki_der_bytes = tbs.subject_public_key_info.to_der().unwrap_or_default();
+                    let Ok(spki_der_bytes) = tbs.subject_public_key_info.to_der() else {
+                        unsupported_count += 1;
+                        sig_offset = next_sig_offset;
+                        continue;
+                    };
                     let pub_key_bytes = tbs
                         .subject_public_key_info
                         .subject_public_key
@@ -513,9 +629,9 @@ mod uefi_bin {
                         }
                     }
                 }
-                sig_offset += sig_size;
+                sig_offset = next_sig_offset;
             }
-            offset += list_size;
+            offset = sigs_end;
         }
 
         if cert_count == 0 {
@@ -540,7 +656,9 @@ mod uefi_bin {
 
     #[entry]
     fn main() -> Status {
-        uefi::helpers::init().unwrap();
+        if let Err(e) = uefi::helpers::init() {
+            return e.status();
+        }
         let timer = EfiTimer::new();
         start_message();
 
@@ -556,7 +674,7 @@ mod uefi_bin {
         let config_str = String::from_utf8_lossy(&config_data);
         let cmdline = config_str.lines().next().unwrap_or("").trim().to_string();
 
-        // 2. Check Secure Boot status
+        // 2. Check Secure Boot status (treat missing/unreadable/malformed SecureBoot as enabled)
         let mut sb_name_buf = [0u16; 16];
         let sb_name = uefi::CStr16::from_str_with_buf("SecureBoot", &mut sb_name_buf).unwrap();
         let mut sb_buf = [0u8; 1];
@@ -565,23 +683,36 @@ mod uefi_bin {
             &VariableVendor::GLOBAL_VARIABLE,
             &mut sb_buf,
         ) {
-            Ok((data, _)) => data.get(0).copied().unwrap_or(0) == 1,
-            Err(_) => false,
+            Ok((data, _)) if data.len() == 1 && data[0] == 0 => false,
+            Ok((data, _)) if data.len() == 1 && data[0] == 1 => true,
+            Ok((data, _)) => {
+                println!(
+                    "Unexpected SecureBoot value len={}; treating SecureBoot as enabled",
+                    data.len()
+                );
+                true
+            }
+            Err(e) => {
+                println!(
+                    "SecureBoot variable unreadable ({:?}); treating SecureBoot as enabled",
+                    e.status()
+                );
+                true
+            }
         };
 
         // 3. Read db (Signature Database) to get certs for config/initrd verification.
         // When Secure Boot is enabled, a missing/unreadable/empty db is a hard
         // failure: we refuse to boot an unsigned kernel/initrd rather than
         // silently skipping verification.
-        let mut db_buf = [0u8; 4096];
-        let db_slice: &[u8] = if secure_boot {
+        let db_data = if secure_boot {
             let mut db_name_buf = [0u16; 16];
             let db_name = uefi::CStr16::from_str_with_buf("db", &mut db_name_buf).unwrap();
 
             // db uses the Image Security Database GUID, not the global GUID
             let db_vendor = VariableVendor(uefi::guid!("d719b2cb-3d3a-4596-a3bc-dad00e67656f"));
-            match uefi::runtime::get_variable(db_name, &db_vendor, &mut db_buf) {
-                Ok((data, _)) if !data.is_empty() => data,
+            match uefi::runtime::get_variable_boxed(db_name, &db_vendor) {
+                Ok((data, _)) if !data.is_empty() => Some(data),
                 Ok(_) => {
                     fail_and_reboot(
                         "db variable is empty; refusing to boot without a usable signature database",
@@ -596,8 +727,9 @@ mod uefi_bin {
                 }
             }
         } else {
-            &[]
+            None
         };
+        let db_slice: &[u8] = db_data.as_deref().unwrap_or(&[]);
         let db_sha = if secure_boot {
             sha256_hex(db_slice)
         } else {
@@ -639,33 +771,38 @@ mod uefi_bin {
             }
         }
 
-        // 6. Load initrd (optional)
+        // 6. Load initrd (optional for built-in initramfs kernels; fail closed on read/format errors)
         let initrd_load_start = timer.now();
         let mut initrd_load_ms = None;
-        let (initrd_addr, initrd_size) = match load_kernel_to_address("\\EFI\\BOOT\\INITRD.IMG") {
-            Ok((addr, size)) => {
-                initrd_load_ms = initrd_load_start.and_then(|start| timer.elapsed_ms_since(start));
-                // Verify initrd signature if secure boot is enabled
-                if secure_boot && !db_slice.is_empty() {
-                    let initrd_data =
-                        unsafe { core::slice::from_raw_parts(addr as *const u8, size) };
-                    if let Err(detail) = verify_data_signature(
-                        initrd_data,
-                        db_slice,
-                        "\\EFI\\BOOT\\{}.initrd.sig",
-                        "initrd",
-                    ) {
-                        fail_signature("initrd", &db_sha, detail);
+        let (initrd_addr, initrd_size) =
+            match load_optional_file_to_address("\\EFI\\BOOT\\INITRD.IMG") {
+                Ok(Some((addr, size))) => {
+                    initrd_load_ms = initrd_load_start.and_then(|start| timer.elapsed_ms_since(start));
+                    if secure_boot {
+                        let initrd_data =
+                            unsafe { core::slice::from_raw_parts(addr as *const u8, size) };
+                        if let Err(detail) = verify_data_signature(
+                            initrd_data,
+                            db_slice,
+                            "\\EFI\\BOOT\\{}.initrd.sig",
+                            "initrd",
+                        ) {
+                            fail_signature("initrd", &db_sha, detail);
+                        }
                     }
+                    (addr, size)
                 }
-                (addr, size)
-            }
-            Err(_) => (0, 0),
-        };
+                Ok(None) => (0, 0),
+                Err(e) => {
+                    println!("Failed to load initrd: {:?}", e);
+                    fail_and_reboot("Initrd load failed");
+                }
+            };
 
         linux_exec(
             &cmdline,
             kernel_addr,
+            kernel_size,
             initrd_addr,
             initrd_size,
             &timer,

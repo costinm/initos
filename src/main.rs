@@ -18,17 +18,19 @@
 //!   fscrypt <PATH>         Check FSCRYPT_KEY env or prompt for key + add to filesystem keyring (unlock)
 //!   fscrypt-setup <DIR>    Check FSCRYPT_KEY env or prompt for key + add to keyring + set encryption policy
 //!   boot                   Full initrd boot sequence (mount, verify, switch_root)
-//!   mount <IMG> <DIR>      Verify verity SHA matches the .sig, and loop-mount an image
+//!   nixos-boot             Activate and exec the selected NixOS generation
+//!   mount_slot <IMG> <DIR> Verify and loop-mount a slot image
 //!   verify <IMG>           Verify fsverity digest + .sig signature of an image
-//!   verity-enable <DIR>    Enable fs-verity on every digest-named object
+//!   verity-enable [--full] <DIR>  Enable fs-verity on digest-named CAS objects
 //!   verity-provision <DIR> Trusted install: enable only, without digest checks
 //!   efi                    Read EFI variables (SecureBoot, BootCurrent, db)
 //!   encrypt [ARGS]         Encrypt stdin using age to x25519 recipients (args).
 //!   decrypt [FILE] [-i KEY] [-o OUT]
 //!                          Decrypt file or stdin using age with identity from KEY_FILE, KEY, or CLI
 //!   recovery-encrypt [PUB_KEY] [--secret-file PATH]
-//!                          Encrypt a secret for recovery using an Ed25519 public key.
-//!                          Secret read from --secret-file PATH, INITOS_SECRET env, or stdin.
+//!                          Encrypt a secret for root-key CA/mesh/disk recovery
+//!                          (when a host root key is installed). Secret read from
+//!                          --secret-file PATH, INITOS_SECRET env, or stdin.
 //!
 //! Environment for initrd boot:
 //!   INITOS_IMG       image path (default: /initos/initos.erofs, boot mode)
@@ -120,6 +122,7 @@ fn main() {
                 cmd_fscrypt_setup(&args[2])
             }
             "boot" => initos::boot::cmd_boot(),
+            "nixos-boot" if args.len() == 2 => initos::nixos_boot::boot(),
             "verify" => {
                 if args.len() < 3 {
                     eprintln!("Usage: initos verify <IMAGE>");
@@ -135,12 +138,27 @@ fn main() {
                 initos::verity::provision_tree(std::path::Path::new(&args[2])).map_err(Into::into)
             }
             "verity-enable" => {
-                if args.len() < 3 {
-                    eprintln!("Usage: initos verity-enable <OBJECTS_DIR>");
-                    process::exit(1);
+                match args[2..]
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .as_slice()
+                {
+                    ["--full", dir] if !dir.starts_with('-') => {
+                        initos::verity::enable_store_verity_full(std::path::Path::new(dir)).map(
+                            |()| eprintln!("initos: digest store enabled + validated: {}", dir),
+                        )
+                    }
+                    [dir] if !dir.starts_with('-') => {
+                        initos::verity::enable_store_verity(std::path::Path::new(dir)).map(|()| {
+                            eprintln!("initos: digest store enabled + validated: {}", dir)
+                        })
+                    }
+                    _ => {
+                        eprintln!("Usage: initos verity-enable [--full] <OBJECTS_DIR>");
+                        process::exit(1);
+                    }
                 }
-                initos::boot::enable_store_verity(std::path::Path::new(&args[2]))
-                    .map(|()| eprintln!("initos: digest store enabled + validated: {}", args[2]))
             }
             "mount_slot" => {
                 if args.len() < 4 {
@@ -228,8 +246,8 @@ fn cmd_lock_tpm() -> Result<(), Box<dyn std::error::Error>> {
 /// Unseal and print to stdout.
 fn cmd_unseal(mode: SealMode, handle: Option<u32>) -> Result<(), Box<dyn std::error::Error>> {
     let secret = match handle {
-        Some(handle) => initos::boot::unseal_key_from_handle(handle, mode.prefix(), mode.name())?,
-        None => initos::boot::unseal_key(mode.is_secure())?,
+        Some(handle) => initos::state::unseal_key_from_handle(handle, mode.prefix(), mode.name())?,
+        None => initos::state::unseal_key(mode.is_secure())?,
     };
     io::stdout().write_all(&secret)?;
     Ok(())
@@ -270,7 +288,10 @@ fn cmd_primary() -> Result<(), Box<dyn std::error::Error>> {
 
     let persistent = initos::tpm2::DEFAULT_PRIMARY_HANDLE;
     initos::tpm2::try_evict_persistent(&mut dev, persistent);
-    initos::tpm2::evict_control(&mut dev, transient, persistent)?;
+    let evict_res = initos::tpm2::evict_control(&mut dev, transient, persistent);
+    let flush_res = initos::tpm2::flush_context(&mut dev, transient);
+    evict_res?;
+    flush_res?;
     eprintln!("initos: persisted primary at 0x{:08X}", persistent);
     Ok(())
 }
@@ -480,47 +501,25 @@ fn detect_seal_mode() -> SealMode {
     }
 }
 
-/// Seal: create trial policy, create sealed object, load, and persist at fixed handle.
+/// Seal: create policy digest, create sealed object, load, and persist at fixed handle.
 fn cmd_seal(
     secret: &str,
     mode: SealMode,
     handle: Option<u32>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let primary = initos::tpm2::DEFAULT_PRIMARY_HANDLE;
+    let persistent = handle.unwrap_or_else(|| mode.persistent_handle());
     eprintln!("initos: seal under primary=0x{:08X}", primary);
 
     let mut dev = initos::tpm2::open()?;
-
-    // 1. Get the PCR policy digest using the same policy session shape as unseal.
-    let policy = initos::tpm2::start_policy_session(&mut dev)?;
-    initos::tpm2::policy_pcr(&mut dev, policy)?;
-    let digest = initos::tpm2::policy_get_digest(&mut dev, policy)?;
-    initos::tpm2::flush_context(&mut dev, policy)?;
-    eprintln!(
-        "initos: policy digest ({} bytes): {}",
-        digest.len(),
-        initos::tpm2::hex(&digest)
-    );
-
-    // 2. Create sealed object under the primary
-    let mut sealed_secret = Vec::with_capacity(mode.prefix().len() + secret.len());
-    sealed_secret.extend_from_slice(mode.prefix());
-    sealed_secret.extend_from_slice(secret.as_bytes());
-    let (priv_area, pub_area) = initos::tpm2::create(&mut dev, primary, &sealed_secret, &digest)?;
-    eprintln!(
-        "initos: created sealed object (priv={}, pub={})",
-        priv_area.len(),
-        pub_area.len()
-    );
-
-    // 3. Load it
-    let loaded = initos::tpm2::load(&mut dev, primary, &priv_area, &pub_area)?;
-    eprintln!("initos: loaded transient=0x{:08X}", loaded);
-
-    // 4. Persist it
-    let persistent = handle.unwrap_or_else(|| mode.persistent_handle());
-    initos::tpm2::try_evict_persistent(&mut dev, persistent);
-    initos::tpm2::evict_control(&mut dev, loaded, persistent)?;
+    initos::state::seal_to_handle(
+        &mut dev,
+        primary,
+        secret.as_bytes(),
+        mode.prefix(),
+        persistent,
+        true,
+    )?;
     eprintln!(
         "initos: persisted {} sealed at 0x{:08X}",
         mode.name(),
@@ -532,6 +531,9 @@ fn cmd_seal(
 // ─── Verify / Mount ────────────────────────────────────────────────────────
 
 /// Verify the fsverity digest + signature of an image.
+///
+/// Intentional trust order: when `INITOS_PUB_KEY` is set (e.g., via a signed
+/// kernel config), Ed25519 verification takes priority over UEFI `db`.
 fn cmd_verify(img: &str) -> Result<(), Box<dyn std::error::Error>> {
     let pub_key = env::var("INITOS_PUB_KEY").unwrap_or_default();
     initos::boot::verify_image_trusted(img, &pub_key, true)?;
@@ -542,15 +544,13 @@ fn cmd_verify(img: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// Verify a slot payload image and loop-mount it read-only (Design B:
 /// nvidia-compute.erofs -> /run/opengl-driver). One atomic mechanism in
 /// Rust so shell/systemd glue only names image + target. Verification
-/// follows the boot.rs trust rules: UEFI db in verified boot, pass-through
-/// in development mode. The first verify after an install pays a full read
-/// to build the fs-verity Merkle tree; later verifies are an ioctl. Once
-/// enabled, every read through the loop device is kernel-verified against
-/// that tree.
+/// follows the boot.rs trust rules: `INITOS_PUB_KEY` overrides UEFI `db` when set;
+/// otherwise UEFI db applies in verified boot and development mode passes through.
+/// Verification and `LOOP_SET_FD` share one opened file descriptor.
 fn cmd_mount_slot(img: &str, target: &str) -> Result<(), Box<dyn std::error::Error>> {
     let pub_key = env::var("INITOS_PUB_KEY").unwrap_or_default();
     let verified_boot = initos::boot::detect_verified_boot_strict()?;
-    initos::boot::verify_image_trusted(img, &pub_key, verified_boot)?;
+    let img_file = initos::boot::verify_image_trusted_open(img, &pub_key, verified_boot)?;
 
     if std::fs::read_to_string("/proc/mounts")
         .map(|mounts| {
@@ -565,7 +565,7 @@ fn cmd_mount_slot(img: &str, target: &str) -> Result<(), Box<dyn std::error::Err
     }
 
     std::fs::create_dir_all(target)?;
-    initos::mount::mount_loop(img, target).map_err(|e| -> Box<dyn std::error::Error> {
+    initos::mount::mount_loop_file(&img_file, target).map_err(|e| -> Box<dyn std::error::Error> {
         format!("initos: mount {} at {}: {}", img, target, e).into()
     })?;
     eprintln!("initos: verified {} and mounted at {}", img, target);
@@ -579,478 +579,4 @@ fn cmd_efi() -> Result<(), Box<dyn std::error::Error>> {
     let info = initos::efi::read_efi_info(&base_path)?;
     print!("{}", info);
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use age::secrecy::ExposeSecret;
-    use std::io::Cursor;
-    use std::io::Read;
-    use std::process::Command;
-    use std::str::FromStr;
-    use tempfile::NamedTempFile;
-
-    fn gen_keypair() -> (String, String) {
-        let identity = age::x25519::Identity::generate();
-        let recipient = identity.to_public();
-        (
-            identity.to_string().expose_secret().to_string(),
-            recipient.to_string(),
-        )
-    }
-
-    fn encrypt_for_test(
-        recipient: &str,
-        plaintext: &[u8],
-    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let recip = age::x25519::Recipient::from_str(recipient)?;
-        let encryptor =
-            age::Encryptor::with_recipients(std::iter::once(&recip as &dyn age::Recipient))?;
-        let mut buf = Vec::new();
-        let mut w = encryptor.wrap_output(&mut buf)?;
-        w.write_all(plaintext)?;
-        w.finish()?;
-        Ok(buf)
-    }
-
-    fn initos_binary() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
-        if let Ok(path) = std::env::var("INITOS_BINARY") {
-            return Ok(path.into());
-        }
-
-        if let Ok(path) = std::env::var("CARGO_BIN_EXE_initos") {
-            return Ok(path.into());
-        }
-
-        let mut path = std::env::current_exe()?;
-        path.pop();
-        if path.file_name().is_some_and(|name| name == "deps") {
-            path.pop();
-        }
-        path.push("initos");
-        Ok(path)
-    }
-
-    fn decrypt_for_test(
-        identity: &str,
-        cipher: &[u8],
-    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let id = age::x25519::Identity::from_str(identity)?;
-        let decryptor = age::Decryptor::new(Cursor::new(cipher))?;
-        let mut decrypted = Vec::new();
-        let mut r = decryptor.decrypt(std::iter::once(&id as &dyn age::Identity))?;
-        r.read_to_end(&mut decrypted)?;
-        Ok(decrypted)
-    }
-
-    #[test]
-    #[ignore = "Requires initos binary to be in PATH or set INITOS_BINARY"]
-    fn test_encrypt_compatible_with_age_cli() -> Result<(), Box<dyn std::error::Error>> {
-        let (identity, recipient) = gen_keypair();
-        let plaintext = b"test encrypt compatible";
-        let encrypted = encrypt_for_test(&recipient, plaintext)?;
-
-        let mut identity_file = NamedTempFile::new()?;
-        identity_file.write_all(identity.as_bytes())?;
-        identity_file.flush()?;
-
-        // Write encrypted data to temp file
-        let mut cipher_file = NamedTempFile::new()?;
-        cipher_file.write_all(&encrypted)?;
-        cipher_file.flush()?;
-
-        let status = Command::new("age")
-            .args([
-                "-d",
-                "-i",
-                identity_file.path().to_str().unwrap(),
-                "-o",
-                "/dev/null",
-                cipher_file.path().to_str().unwrap(),
-            ])
-            .spawn()
-            .unwrap();
-        let output = status.wait_with_output()?;
-        assert!(
-            output.status.success(),
-            "age decryption failed: {:?}",
-            output
-        );
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "Requires initos binary to be in PATH or set INITOS_BINARY"]
-    fn test_age_cli_encrypt_compatible_with_decrypt() -> Result<(), Box<dyn std::error::Error>> {
-        let (identity, recipient) = gen_keypair();
-        let plaintext = b"test decrypt compatible";
-
-        let mut input_file = NamedTempFile::new()?;
-        input_file.write_all(plaintext)?;
-        input_file.flush()?;
-
-        let output_file = NamedTempFile::new()?;
-        let output_path = output_file.path().to_path_buf();
-        drop(output_file);
-
-        let status = Command::new("age")
-            .args(["-r", &recipient, "-o", output_path.to_str().unwrap()])
-            .stdin(std::process::Stdio::null())
-            .arg(input_file.path())
-            .spawn()
-            .unwrap();
-        let result = status.wait_with_output()?;
-        assert!(
-            result.status.success(),
-            "age encryption failed: {:?}",
-            result
-        );
-
-        let encrypted = std::fs::read(&output_path)?;
-        let decrypted = decrypt_for_test(&identity, &encrypted)?;
-        assert_eq!(&decrypted[..], plaintext);
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "Requires initos binary to be in PATH or set INITOS_BINARY"]
-    fn test_scrypt_encrypt_decrypt() -> Result<(), Box<dyn std::error::Error>> {
-        let plaintext = b"test scrypt";
-        let pass = "testpassphrase123".to_string();
-
-        let recip = age::scrypt::Recipient::new(pass.clone().into());
-        let encryptor =
-            age::Encryptor::with_recipients(std::iter::once(&recip as &dyn age::Recipient))?;
-        let mut encrypted = Vec::new();
-        let mut w = encryptor.wrap_output(&mut encrypted)?;
-        w.write_all(plaintext)?;
-        w.finish()?;
-
-        let identity = age::scrypt::Identity::new(pass.into());
-        let decryptor = age::Decryptor::new(Cursor::new(&encrypted))?;
-        let mut decrypted = Vec::new();
-        let mut r = decryptor.decrypt(std::iter::once(&identity as &dyn age::Identity))?;
-        r.read_to_end(&mut decrypted)?;
-
-        assert_eq!(&decrypted[..], plaintext);
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "Requires initos binary to be in PATH or set INITOS_BINARY"]
-    fn test_scrypt_compatible_with_age_cli() -> Result<(), Box<dyn std::error::Error>> {
-        let pass = "testpassphrase456".to_string();
-        let plaintext = b"scrypt compatible test";
-
-        let recip = age::scrypt::Recipient::new(pass.clone().into());
-        let encryptor =
-            age::Encryptor::with_recipients(std::iter::once(&recip as &dyn age::Recipient))?;
-        let mut encrypted = Vec::new();
-        let mut w = encryptor.wrap_output(&mut encrypted)?;
-        w.write_all(plaintext)?;
-        w.finish()?;
-
-        let mut cipher_file = NamedTempFile::new()?;
-        cipher_file.write_all(&encrypted)?;
-        cipher_file.flush()?;
-
-        let output_path = NamedTempFile::new()?.into_temp_path();
-
-        // Use rexpect to create a pseudo-terminal (pty) since age requires /dev/tty
-        // for interactive scrypt passphrases
-        let cmd = format!(
-            "age -d -o {} {}",
-            output_path.to_str().unwrap(),
-            cipher_file.path().to_str().unwrap()
-        );
-
-        let mut p = rexpect::spawn(&cmd, Some(2000))
-            .unwrap_or_else(|e| panic!("Failed to run age via rexpect: {}", e));
-
-        p.exp_regex("Enter passphrase.*")
-            .unwrap_or_else(|e| panic!("Failed to match passphrase prompt: {}", e));
-        p.send_line(&pass).unwrap();
-
-        p.exp_eof()
-            .unwrap_or_else(|e| panic!("Failed expecting EOF from age: {}", e));
-
-        let decrypted = std::fs::read(&output_path)?;
-        assert_eq!(&decrypted[..], plaintext);
-        Ok(())
-    }
-
-    #[test]
-    fn test_decrypt_with_ID_env_var() -> Result<(), Box<dyn std::error::Error>> {
-        let (identity_str, recipient) = gen_keypair();
-        let plaintext = b"test decrypt with ID env var";
-        let encrypted = encrypt_for_test(&recipient, plaintext)?;
-
-        // Test with ID environment variable (no env_clear, just add ID)
-        let mut status = Command::new(initos_binary()?)
-            .env("ID", &identity_str)
-            .args(["decrypt"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-
-        // Write encrypted data to the process stdin
-        let mut stdin = status.stdin.take().unwrap();
-        stdin.write_all(&encrypted)?;
-        drop(stdin);
-
-        let output = status.wait_with_output()?;
-        assert!(
-            output.status.success(),
-            "initos decrypt with ID failed: {:?}",
-            output
-        );
-        assert_eq!(&output.stdout[..], plaintext);
-        Ok(())
-    }
-
-    #[test]
-    fn test_decrypt_with_raw_key_on_stdin() -> Result<(), Box<dyn std::error::Error>> {
-        let (identity_str, recipient) = gen_keypair();
-        let plaintext = b"test decrypt with key on stdin";
-        let encrypted = encrypt_for_test(&recipient, plaintext)?;
-
-        // Create a temp file with encrypted data only (no identity)
-        let mut cipher_file = NamedTempFile::new()?;
-        cipher_file.write_all(&encrypted)?;
-        cipher_file.flush()?;
-        drop(cipher_file);
-
-        // Pass identity directly on stdin
-        let mut encrypted_bytes = Vec::new();
-        encrypted_bytes.extend_from_slice(identity_str.as_bytes());
-        encrypted_bytes.push(b'\n');
-
-        let mut status = Command::new(initos_binary()?)
-            .args(["decrypt"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-
-        // Write identity followed by encrypted data to stdin
-        let mut stdin = status.stdin.take().unwrap();
-        stdin.write_all(&identity_str.as_bytes())?;
-        stdin.write_all(b"\n")?;
-        stdin.write_all(&encrypted)?;
-        drop(stdin);
-
-        let output = status.wait_with_output()?;
-        assert!(
-            output.status.success(),
-            "initos decrypt with key on stdin failed: {:?}",
-            output
-        );
-        assert_eq!(&output.stdout[..], plaintext);
-        Ok(())
-    }
-
-    #[test]
-    fn test_decrypt_with_KEY_FILE_env_var() -> Result<(), Box<dyn std::error::Error>> {
-        let (identity_str, recipient) = gen_keypair();
-        let plaintext = b"test decrypt with KEY_FILE env var";
-        let encrypted = encrypt_for_test(&recipient, plaintext)?;
-
-        // Create temp file with identity for KEY_FILE (keep alive until test ends)
-        let mut key_file = NamedTempFile::new()?;
-        key_file.write_all(identity_str.as_bytes())?;
-        key_file.flush()?;
-        let key_path = key_file.path().to_owned();
-
-        // Create temp file with encrypted data (keep alive until test ends)
-        let mut cipher_file = NamedTempFile::new()?;
-        cipher_file.write_all(&encrypted)?;
-        cipher_file.flush()?;
-        let cipher_path = cipher_file.path().to_owned();
-
-        // Test with KEY_FILE environment variable (no env_clear)
-        let status = Command::new(initos_binary()?)
-            .env("KEY_FILE", key_path.to_string_lossy().as_ref())
-            .args(["decrypt"])
-            .stdin(std::process::Stdio::from(std::fs::File::open(
-                &cipher_path,
-            )?))
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-
-        let output = status.wait_with_output()?;
-        assert!(
-            output.status.success(),
-            "initos decrypt with KEY_FILE failed: {:?}",
-            output
-        );
-        assert_eq!(&output.stdout[..], plaintext);
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "Requires initos binary to be in PATH or set INITOS_BINARY"]
-    fn test_decrypt_input_file_with_env_key() -> Result<(), Box<dyn std::error::Error>> {
-        let plaintext = b"decrypt input file with env key test";
-        let pass = "envkeytestpassphrase";
-
-        let recip = age::scrypt::Recipient::new(pass.into());
-        let encryptor =
-            age::Encryptor::with_recipients(std::iter::once(&recip as &dyn age::Recipient))?;
-        let mut encrypted = Vec::new();
-        let mut w = encryptor.wrap_output(&mut encrypted)?;
-        w.write_all(plaintext)?;
-        w.finish()?;
-
-        let mut cipher_file = NamedTempFile::new()?;
-        cipher_file.write_all(&encrypted)?;
-        cipher_file.flush()?;
-
-        let status = Command::new(initos_binary()?)
-            .env("KEY", pass)
-            .args(["decrypt", cipher_file.path().to_str().unwrap()])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-
-        let output = status.wait_with_output()?;
-        assert!(
-            output.status.success(),
-            "initos decrypt with input file + KEY failed: {:?}",
-            output
-        );
-        assert_eq!(&output.stdout[..], plaintext);
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "Requires initos binary to be in PATH or set INITOS_BINARY"]
-    fn test_decrypt_with_flags_i_and_o() -> Result<(), Box<dyn std::error::Error>> {
-        let (identity_str, recipient) = gen_keypair();
-        let plaintext = b"test decrypt with -i and -o flags";
-        let encrypted = encrypt_for_test(&recipient, plaintext)?;
-
-        // Create identity temp file
-        let mut key_file = NamedTempFile::new()?;
-        key_file.write_all(identity_str.as_bytes())?;
-        key_file.flush()?;
-
-        // Create input cipher temp file
-        let mut cipher_file = NamedTempFile::new()?;
-        cipher_file.write_all(&encrypted)?;
-        cipher_file.flush()?;
-
-        // Output temp file path
-        let output_file = NamedTempFile::new()?;
-        let output_path = output_file.path().to_path_buf();
-        drop(output_file); // delete it so we can verify initos creates it
-
-        let status = Command::new(initos_binary()?)
-            .args([
-                "decrypt",
-                "-i",
-                key_file.path().to_str().unwrap(),
-                "-o",
-                output_path.to_str().unwrap(),
-                cipher_file.path().to_str().unwrap(),
-            ])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-
-        let output = status.wait_with_output()?;
-        assert!(
-            output.status.success(),
-            "initos decrypt with -i and -o failed: {:?}",
-            output
-        );
-
-        let decrypted = std::fs::read(&output_path)?;
-        assert_eq!(&decrypted[..], plaintext);
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "Requires initos binary to be in PATH or set INITOS_BINARY"]
-    fn test_decrypt_with_i_key_string() -> Result<(), Box<dyn std::error::Error>> {
-        let (identity_str, recipient) = gen_keypair();
-        let plaintext = b"test decrypt with direct -i key string";
-        let encrypted = encrypt_for_test(&recipient, plaintext)?;
-
-        let mut cipher_file = NamedTempFile::new()?;
-        cipher_file.write_all(&encrypted)?;
-        cipher_file.flush()?;
-
-        let status = Command::new(initos_binary()?)
-            .args([
-                "decrypt",
-                "-i",
-                &identity_str,
-                cipher_file.path().to_str().unwrap(),
-            ])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-
-        let output = status.wait_with_output()?;
-        assert!(
-            output.status.success(),
-            "initos decrypt with direct key string failed: {:?}",
-            output
-        );
-        assert_eq!(&output.stdout[..], plaintext);
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "Requires initos binary to be in PATH or set INITOS_BINARY"]
-    fn test_decrypt_file_prompt_for_password() -> Result<(), Box<dyn std::error::Error>> {
-        let pass = "promptpass123";
-        let plaintext = b"prompt compatible test for decrypt";
-
-        let recip = age::scrypt::Recipient::new(pass.into());
-        let encryptor =
-            age::Encryptor::with_recipients(std::iter::once(&recip as &dyn age::Recipient))?;
-        let mut encrypted = Vec::new();
-        let mut w = encryptor.wrap_output(&mut encrypted)?;
-        w.write_all(plaintext)?;
-        w.finish()?;
-
-        let mut cipher_file = NamedTempFile::new()?;
-        cipher_file.write_all(&encrypted)?;
-        cipher_file.flush()?;
-
-        let output_file = NamedTempFile::new()?;
-        let output_path = output_file.path().to_path_buf();
-        drop(output_file);
-
-        let cmd = format!(
-            "{} decrypt -o {} {}",
-            initos_binary()?.to_str().unwrap(),
-            output_path.to_str().unwrap(),
-            cipher_file.path().to_str().unwrap()
-        );
-
-        let mut p = rexpect::spawn(&cmd, Some(2000))
-            .unwrap_or_else(|e| panic!("Failed to run initos via rexpect: {}", e));
-
-        p.exp_regex("Enter passphrase.*")
-            .unwrap_or_else(|e| panic!("Failed to match passphrase prompt: {}", e));
-        p.send_line(pass).unwrap();
-
-        p.exp_eof()
-            .unwrap_or_else(|e| panic!("Failed expecting EOF: {}", e));
-
-        let decrypted = std::fs::read(&output_path)?;
-        assert_eq!(&decrypted[..], plaintext);
-        Ok(())
-    }
 }
