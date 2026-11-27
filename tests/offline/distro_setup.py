@@ -259,9 +259,12 @@ class OfflineDistroSetupTest(unittest.TestCase):
                               "mnt/initos/opt/initos/bin", "mnt/initos/opt/busybox/bin",
                               "mnt/initos/opt/ssh-mesh/bin"):
                 (guest / directory).mkdir(parents=True)
-            boot = launcher.read_text()
-            for prefix in ("/mnt/initos", "/nix/var", "/run", "/usr/lib/systemd", "/etc/initos", "/home/system/etc"):
-                boot = boot.replace(prefix, str(guest) + prefix)
+            prefixes = ("/mnt/initos", "/nix/var", "/run", "/usr/lib/systemd", "/etc/initos", "/home/system/etc")
+            boot = re.sub(
+                "|".join(re.escape(p) for p in prefixes),
+                lambda match: str(guest) + match.group(),
+                launcher.read_text(),
+            )
             script = work / "launcher"
             script.write_text(boot)
             (guest / "mnt/initos/opt/busybox/bin/sh").symlink_to(shutil.which("sh"))
@@ -314,11 +317,21 @@ class NixosReapplyTest(unittest.TestCase):
     def test_identity_only_reapply(self):
         with tempfile.TemporaryDirectory(prefix="nixos-reapply.", dir=TMP_ROOT) as directory:
             work = Path(directory)
-            script = (REPO / "sidecar/bin/setup-nixos").read_text()
-            for path in ("/z/c/roots", "/z/c/initos/etc", "/nix/var/nix/profiles/initos",
-                         "/nix/store", "/proc/1/root"):
-                script = script.replace(path, str(work) + path)
-            script = script.replace(" /etc/initos/nixos-profile", f" {work}/etc/initos/nixos-profile")
+            paths = (
+                "/z/c/roots",
+                "/z/c/initos/etc",
+                "/nix/var/nix/profiles/initos",
+                "/nix/store",
+                "/proc/1/root",
+                " /etc/initos/nixos-profile",
+            )
+            script = re.sub(
+                "|".join(re.escape(p) for p in paths),
+                lambda match: (
+                    f" {work}{match.group()[1:]}" if match.group().startswith(" ") else str(work) + match.group()
+                ),
+                (REPO / "sidecar/bin/setup-nixos").read_text(),
+            )
             command = work / "setup-nixos"
             command.write_text(script)
             root = work / "z/c/roots/ROOT102"

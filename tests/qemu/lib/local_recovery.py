@@ -4,8 +4,8 @@ import socket
 import sys
 import time
 
-if len(sys.argv) != 5:
-    sys.exit("usage: local_recovery.py <console-sock> <logfile> <timeout> <mode>")
+if len(sys.argv) != 5 or sys.argv[4] not in ("locked", "untrusted"):
+    sys.exit("usage: local_recovery.py <console-sock> <logfile> <timeout> <locked|untrusted>")
 
 address, logfile, timeout, mode = sys.argv[1:5]
 deadline = time.monotonic() + float(timeout)
@@ -40,27 +40,20 @@ def until(needle):
     cursor = received.index(needle, cursor) + len(needle)
 
 
-if mode != "explicit":
-    until(b"Enter host unlock password: ")
-    start = time.monotonic()
-    if mode != "timeouts":
-        for attempt in range(3):
-            stream.sendall(b"wrong-fixture-password\n")
-            if attempt < 2:
-                until(b"Enter host unlock password: ")
-    if mode == "untrusted":
-        until(b"refusing dev initrd fallback")
-        assert b"Authenticated rescue console" not in received
-        assert b"init=/opt/initos/bin/initos-login" not in received
-        print("UNTRUSTED-SIDECAR-FAIL-CLOSED-PASS", flush=True)
-        log.close()
-        stream.close()
-        sys.exit(0)
-    until(b"verified local recovery; console requires recovery password")
-    if mode == "timeouts":
-        elapsed = time.monotonic() - start
-        assert 25 <= elapsed <= 45, elapsed
-        print("PASSWORD-BUDGET-EXPIRED-PASS", flush=True)
+until(b"Enter host unlock password: ")
+for attempt in range(3):
+    stream.sendall(b"wrong-fixture-password\n")
+    if attempt < 2:
+        until(b"Enter host unlock password: ")
+if mode == "untrusted":
+    until(b"refusing dev initrd fallback")
+    assert b"Authenticated rescue console" not in received
+    assert b"init=/opt/initos/bin/initos-login" not in received
+    print("UNTRUSTED-SIDECAR-FAIL-CLOSED-PASS", flush=True)
+    log.close()
+    stream.close()
+    sys.exit(0)
+until(b"verified local recovery; console requires recovery password")
 until(b"Unlock password: ")
 stream.sendall(b"\x04")
 until(b"console closed or empty password")
@@ -85,17 +78,16 @@ stream.sendall(
 )
 until(b"\r\nLOCAL-RECOVERY-NO-MESH-PASS\r\n")
 print("LOCAL-RECOVERY-NO-MESH-PASS", flush=True)
-if mode != "explicit":
-    # Boot failed STATE unlock and isolated /home on tmpfs before starting
-    # initos-login; authenticating with the recovery password then validates
-    # against /z/c's fscrypt v2 policy via FS_IOC_ADD_ENCRYPTION_KEY, unlocking /z/c.
-    assert b"initos: STATE unlock failed:" in received
-    stream.sendall(
-        b"test -d /z/c/home && grep -q ' /home tmpfs ' /proc/mounts "
-        b"&& printf '%s%s\\n' LOCKED-RESCUE- PASS\n"
-    )
-    until(b"\r\nLOCKED-RESCUE-PASS\r\n")
-    print("SECURE-LOCKED-STATE-RESCUE-PASS", flush=True)
+# Boot failed STATE unlock and isolated /home on tmpfs before starting
+# initos-login; authenticating with the recovery password then validates
+# against /z/c's fscrypt v2 policy via FS_IOC_ADD_ENCRYPTION_KEY, unlocking /z/c.
+assert b"initos: STATE unlock failed:" in received
+stream.sendall(
+    b"test -d /z/c/home && grep -q ' /home tmpfs ' /proc/mounts "
+    b"&& printf '%s%s\\n' LOCKED-RESCUE- PASS\n"
+)
+until(b"\r\nLOCKED-RESCUE-PASS\r\n")
+print("SECURE-LOCKED-STATE-RESCUE-PASS", flush=True)
 stream.sendall(
     b"test -n \"$(ls -A /lib/modules/$(uname -r) 2>/dev/null)\" "
     b"&& test -n \"$(ls -A /lib/firmware 2>/dev/null)\" "

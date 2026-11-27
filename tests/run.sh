@@ -20,7 +20,7 @@ Tiers:
   offline      bash -n + 8 pure offline suites (NO QEMU, NO Nix builds)
   package      6 package/sandbox/Nix-eval suites (NO QEMU)
   qemu-kernel  Direct-kernel targeted VM suite (tests/qemu/kernel.py, NOT E2E, 8 boots)
-  qemu-e2e     Full UEFI Secure Boot + TPM + GPT + OCI E2E (tests/qemu/e2e.sh, 7 boots)
+  qemu-e2e     Full UEFI Secure Boot + TPM + GPT + OCI E2E (tests/qemu/e2e.sh, 4 boots)
   qemu         qemu-kernel + qemu-e2e
   non-qemu     unit + offline + package (default if no tier is passed)
   all          non-qemu + qemu

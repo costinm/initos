@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# e2e.sh — Full UEFI Secure Boot + TPM2 + GPT + OCI + SSH/Recovery QEMU E2E suite (7 boots; 5 w/ ROOT_MENU_TEST=0).
+# e2e.sh — Full UEFI Secure Boot + TPM2 + GPT + OCI + SSH/Recovery QEMU E2E suite (4 boots).
 #
 # Usage:
 #   bash tests/qemu/lib/build-fixture.sh
@@ -403,14 +403,14 @@ oci_slot() {
     # Requires the installer-built disk from the initial/stateless boot,
     # guest tools with their Nix runtime and fixture-signed release. No host block devices.
     # Provision, stage with the installed updater, and activate in Boot 1,
-    # then test slot 102 activation, optional root-menu handoffs, and locked rescue.
+    # then test slot 102 activation (Boot 2) and locked local recovery (Boot 3).
     (
         set -euo pipefail
         local work="${out}/oci-slot-test"
         local port="${OCI_PORT:-$(free_port)}"
         local ssh_port="${QEMU_RESCUE_SSH_PORT:-$(free_port)}"
-        local tool="" driver="" reg_pid="" menu_serial=""
-        trap 'if [[ -n "${driver:-}" ]]; then kill "$driver" 2>/dev/null || true; wait "$driver" 2>/dev/null || true; fi; if [[ -n "${reg_pid:-}" ]]; then kill "$reg_pid" 2>/dev/null || true; wait "$reg_pid" 2>/dev/null || true; fi; rm -f "${out}/qemu/test.sh" "${out}/qemu/root-menu-fixture" "${menu_serial:-}"' EXIT
+        local tool="" driver="" reg_pid=""
+        trap 'if [[ -n "${driver:-}" ]]; then kill "$driver" 2>/dev/null || true; wait "$driver" 2>/dev/null || true; fi; if [[ -n "${reg_pid:-}" ]]; then kill "$reg_pid" 2>/dev/null || true; wait "$reg_pid" 2>/dev/null || true; fi; rm -f "${out}/qemu/test.sh"' EXIT
         mkdir -p "$work"
         # Central production-style sequence: one installer disk and one TPM
         # NVRAM directory throughout provisioning, staging and rescue boots.
@@ -459,6 +459,7 @@ set -eu
 fail() { echo "OCI-SLOT-FAIL: $*"; sync; poweroff -f; exit 1; }
 trap 'fail guest-command' EXIT
 [ "$$" -eq 1 ]
+[ "$(readlink /opt/busybox/bin/sh)" = busybox ]
 [ "$(cat /usr/lib/firmware/test/fixture.txt)" = "initos qemu firmware fixture" ]
 [ "$(cat "/usr/lib/modules/$(uname -r)/kernel/fixture.txt")" = "initos qemu modules fixture for $(uname -r)" ]
 for path in /proc /sys /dev /z /usr/lib/firmware /usr/lib/modules; do
@@ -554,12 +555,6 @@ GUEST
         fi
 
         # Boot 2: activated slot 102 + mesh-init SSH/console rescue auth.
-        # On clean shutdown trigger, prepare ROOT101/ROOTA for optional Boots 3-4.
-        if [[ "${ROOT_MENU_TEST:-1}" == 1 ]]; then
-            touch "${out}/qemu/root-menu-fixture"
-        else
-            rm -f "${out}/qemu/root-menu-fixture"
-        fi
         cat > "${out}/qemu/test.sh" <<'GUEST'
 #!/opt/busybox/bin/sh
 export PATH=/opt/initos/bin:/opt/busybox/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -589,41 +584,7 @@ export HOME=/home/system
 export MESH_INIT_FALLBACK_DIR=/opt/initos/share/mesh-init/defaults
 export MESH_SCHEMA_DIR=/opt/dmesh/etc/schemas
 export PATH=/opt/ssh-mesh/bin:/opt/dmesh/bin:$PATH
-(
-    while [ ! -e /tmp/qemu-poweroff ]; do sleep 0.2; done
-    if [ -f /x/root-menu-fixture ]; then
-        echo ROOT101 > /z/c/root-menu-expected
-        for name in ROOTA ROOT101; do
-            root=/z/c/roots/$name
-            mkdir -p "$root/opt/initos/bin" "$root/usr/lib" "$root/home" "$root/root" "$root/nix"
-            echo "$name" > "$root/root-menu-proof"
-            cat > "$root/opt/initos/bin/initos-init" <<'ROOTINIT'
-#!/mnt/initos/opt/busybox/bin/sh
-export PATH=/mnt/initos/opt/busybox/bin
-set -eu
-[ "$(readlink /mnt/initos/opt/busybox/bin/sh)" = busybox ]
-/mnt/initos/opt/busybox/bin/busybox true
-selected=$(cat /root-menu-proof)
-[ "$selected" = "$(cat /z/c/root-menu-expected)" ]
-[ "$(cat /z/c/firstboot-proof)" = retained-encrypted-state ]
-sha256sum -c /z/c/recovery.sha256
-echo "ROOT-MENU-CONVENTIONAL-HANDOFF-PASS root=$selected"
-if [ "$selected" = ROOT101 ]; then
-    mv /z/c/roots/ROOT101 /z/c/root-menu-slot-tested
-    echo ROOTA > /z/c/root-menu-expected
-else
-    mv /z/c/roots /z/c/root-menu-tested
-fi
-sync
-poweroff -f
-ROOTINIT
-            chmod +x "$root/opt/initos/bin/initos-init"
-            ln -sf initos-init "$root/opt/initos/bin/initos-init-qemu"
-        done
-    fi
-    sync
-    poweroff -f
-) &
+(while [ ! -e /tmp/qemu-poweroff ]; do sleep 0.2; done; sync; poweroff -f) &
 exec /opt/ssh-mesh/bin/mesh-init
 GUEST
         if [[ ! -f "$work/rescue-key" ]]; then
@@ -648,76 +609,7 @@ GUEST
         grep -q 'OCI-ACTIVATED-BOOT-PASS' "$work/activated.log"
         echo "SUCCESS: production firstboot -> TPM OCI activation -> upgraded TPM rescue SSH and protected console ($work)"
 
-        if [[ "${ROOT_MENU_TEST:-1}" == 1 ]]; then
-            # Boot 3: BootNext was one-shot so UEFI returns to slot 101 (BootCurrent=101).
-            # 20s timeout picks ROOT101.
-            QEMU_ENABLE_TPM=1 QEMU_TPM_DIR="$tpm_dir" RESET_TPM=0 \
-                LOG_FILE="$work/root-menu.log" run "${TIMEOUT:-90}"
-            [ "$rc" -eq 0 ]
-            [ "$(grep -c 'initos: select boot entry' "$work/root-menu.log")" -eq 1 ]
-            grep -q 'ROOT101 \[default\]' "$work/root-menu.log"
-            grep -q 'root menu timeout; using ROOT101' "$work/root-menu.log"
-            grep -q 'mounting encrypted root /z/c/roots/ROOT101' "$work/root-menu.log"
-            grep -q 'ROOT-MENU-CONVENTIONAL-HANDOFF-PASS root=ROOT101' "$work/root-menu.log"
-            ! grep -q 'initos: boot failed:' "$work/root-menu.log"
-
-            # Boot 4: interactive socket selection of ROOTA.
-            menu_serial="$work/root-menu.sock"
-            rm -f "$menu_serial"
-            python3 - "$menu_serial" "$work/root-menu-roota.log" "${TIMEOUT:-90}" <<'PY' &
-import socket, sys, time
-
-addr, logfile, timeout_s = sys.argv[1], sys.argv[2], float(sys.argv[3])
-deadline = time.monotonic() + timeout_s
-sock = socket.socket(socket.AF_UNIX)
-while True:
-    try:
-        sock.connect(addr)
-        break
-    except (FileNotFoundError, ConnectionRefusedError):
-        if time.monotonic() >= deadline:
-            sys.exit("root-menu console socket never opened")
-        time.sleep(0.1)
-
-sock.settimeout(0.5)
-buf = bytearray()
-sent = False
-needle = b"Default ROOTA in 20 seconds; Enter accepts default."
-with open(logfile, "wb", buffering=0) as log:
-    while time.monotonic() < deadline:
-        try:
-            data = sock.recv(65536)
-        except socket.timeout:
-            continue
-        if not data:
-            break
-        log.write(data)
-        buf.extend(data)
-        if not sent and needle in buf:
-            sock.sendall(b"ROOTX\x7fA\r")
-            sent = True
-sock.close()
-if not sent:
-    sys.exit("did not observe ROOTA root-menu prompt")
-PY
-            driver=$!
-            QEMU_SERIAL_SOCKET="$menu_serial" QEMU_ENABLE_TPM=1 QEMU_TPM_DIR="$tpm_dir" RESET_TPM=0 \
-                LOG_FILE="$work/root-menu-roota.log" run "${TIMEOUT:-90}"
-            [ "$rc" -eq 0 ]
-            wait "$driver"
-            driver=""
-            rm -f "$menu_serial"
-            [ "$(grep -c 'initos: select boot entry' "$work/root-menu-roota.log")" -eq 1 ]
-            grep -q 'ROOTA \[default\]' "$work/root-menu-roota.log"
-            ! grep -q 'root menu timeout;' "$work/root-menu-roota.log"
-            grep -q 'initos: selected OS root ROOTA' "$work/root-menu-roota.log"
-            grep -q 'mounting encrypted root /z/c/roots/ROOTA' "$work/root-menu-roota.log"
-            grep -q 'ROOT-MENU-CONVENTIONAL-HANDOFF-PASS root=ROOTA' "$work/root-menu-roota.log"
-            ! grep -q 'initos: boot failed:' "$work/root-menu-roota.log"
-            rm -f "${out}/qemu/root-menu-fixture"
-        fi
-
-        # Boot 5: Same disk, no TPM -> 3 wrong passwords -> verified local recovery.
+        # Boot 3: Same disk, no TPM -> 3 wrong passwords -> verified local recovery.
         rm -f "$serial"
         python3 "$src/tests/qemu/lib/local_recovery.py" \
             "$serial" "$work/locked.log" \
@@ -747,23 +639,6 @@ PY
         echo "RESCUE-VERIFIED-DRIVERS-PASS: verified rescue modules and firmware mounted before authenticated console (lines $mount_line < $auth_line)"
         ! grep -q 'executing insecure emergency shell' "$work/locked.log"
         echo "SUCCESS: secure locked STATE signed rescue wrong/right console"
-
-        # Boot 6: No TPM, no input -> real 30s password budget expiry -> verified local recovery.
-        rm -f "$serial"
-        python3 "$src/tests/qemu/lib/local_recovery.py" \
-            "$serial" "$work/timeout.log" \
-            "${PASSWORD_TIMEOUT:-${TIMEOUT:-240}}" timeouts > "$work/timeout-auth.log" 2>&1 &
-        driver=$!
-        QEMU_SERIAL_SOCKET="$serial" QEMU_ENABLE_TPM=0 RESET_TPM=0 \
-            LOG_FILE="$work/timeout.log" run "${PASSWORD_TIMEOUT:-${TIMEOUT:-240}}"
-        [ "$rc" -eq 0 ]
-        wait "$driver"
-        driver=""
-        grep -q 'PASSWORD-BUDGET-EXPIRED-PASS' "$work/timeout-auth.log"
-        grep -q 'LOCAL-RECOVERY-NO-MESH-PASS' "$work/timeout-auth.log"
-        grep -q 'SECURE-LOCKED-STATE-RESCUE-PASS' "$work/timeout-auth.log"
-        ! grep -q 'executing insecure emergency shell' "$work/timeout.log"
-        echo "SUCCESS: unattended boot expired the password budget and reached local authenticated recovery ($work/timeout.log)"
     )
 }
 

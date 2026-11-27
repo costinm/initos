@@ -7,7 +7,7 @@ Run everything through the single tiered driver [`tests/run.sh`](file:///ws/init
 ./tests/run.sh              # default: unit + offline + package (NO QEMU)
 ./tests/run.sh offline      # pure offline checks (CI pre-kernel gate)
 ./tests/run.sh qemu-kernel  # fast direct-kernel VM checks (8 boots, NOT E2E)
-./tests/run.sh qemu-e2e     # full UEFI Secure Boot + TPM + GPT + OCI E2E (7 boots)
+./tests/run.sh qemu-e2e     # full UEFI Secure Boot + TPM + GPT + OCI E2E (4 boots)
 ./tests/run.sh all          # every tier including QEMU
 ```
 
@@ -19,7 +19,7 @@ Run everything through the single tiered driver [`tests/run.sh`](file:///ws/init
 | `tests/offline/` (`offline`) | **No** | No | Pure host/mocked checks (`bash -n`, CLI validation, mocks) with no Nix builds, namespaces, or QEMU |
 | `tests/package/` (`package`) | **No** | No | Real Nix packages (`initos-signer`, `host-tools`, `bwrap`, `ssh-mesh`), `bwrap`/`unshare` sandboxes, NixOS module eval |
 | `tests/qemu/kernel.py` (`qemu-kernel`) | **Yes** | **No** | Fast direct-kernel targeted checks (8 boots: no OVMF, no TPM, no full installer GPT partition sequence) |
-| `tests/qemu/e2e.sh` (`qemu-e2e`) | **Yes** | **Yes** | Full UEFI Secure Boot (`OVMF.fd`) + `swtpm` TPM2 + GPT ESP `101`/`102` + OCI upgrade + SSH & locked-state recovery (7 boots; 5 with `ROOT_MENU_TEST=0`) |
+| `tests/qemu/e2e.sh` (`qemu-e2e`) | **Yes** | **Yes** | Full UEFI Secure Boot (`OVMF.fd`) + `swtpm` TPM2 + GPT ESP `101`/`102` + OCI upgrade + SSH & locked-state recovery (4 boots) |
 
 ## Suite Ownership Index
 
@@ -42,13 +42,11 @@ Run everything through the single tiered driver [`tests/run.sh`](file:///ws/init
 - `nixos_eval.sh` — Real Nix evaluation of `examples/etc/nixos/configuration.nix` via `tests/package/nix/{account_ids,nixos_base}.nix` + `systemd-analyze`, and `setup-nixos` install-root (`account_ids`, `mesh_unit`, `install_root`)
 
 ### `tests/qemu/` (Everything that boots QEMU)
-- `e2e.sh` — Full UEFI + TPM + GPT E2E suite (7 boots):
+- `e2e.sh` — Full UEFI + TPM + GPT E2E suite (4 boots; root-menu & password-timeout timers are unit-tested in `src/root_menu.rs`, `src/state.rs`, and `src/cmd.rs`):
   - Boot 1: `firstboot` + TPM provisioning + OCI `upgrade 102` + `activate`
   - Boot 2: activated slot `102` (`BootNext=0102`) + `mesh-init` SSH & UID 1000 console (`lib/rescue_auth.py`)
-  - Boot 3–4 (optional, `ROOT_MENU_TEST=1`): root menu `ROOT101` timeout + interactive `ROOTA` selection (`#!/mnt/initos/opt/busybox/bin/sh`)
-  - Boot 5: locked STATE (no TPM) + 3 wrong passwords -> verified local rescue (`lib/local_recovery.py`)
-  - Boot 6: unattended password budget expiry -> verified local rescue (`lib/local_recovery.py`)
-  - Boot 7: `untrusted_rescue` with unsigned sidecar failing closed
+  - Boot 3: locked STATE (no TPM) + 3 wrong passwords -> verified local rescue (`lib/local_recovery.py`)
+  - Boot 4: `untrusted_rescue` with unsigned sidecar failing closed
 - `kernel.py` — Fast direct-kernel targeted VM suite (8 boots, **not E2E**):
   `login-policy`, `firmware-zstd`, `dev-unlock-and-binary-split`, `secure-refuse-fallback`, `unknown-efi-refuse-fallback`, `distro-erofs-handoff`, `distro-no-init`, `missing-sidecar`
 - `lib/` — `build-fixture.sh`, `rescue_auth.py`, `local_recovery.py`
