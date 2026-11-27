@@ -325,7 +325,7 @@
           # runtime ("overlayfs: lazy lowerdata lookup failed") - e.g.
           # iwlwifi reporting "no suitable firmware" though the ucodes
           # are visible. Ship them with the payload; hosts merge them
-          # content-addressed into /z/img/composefs/objects.
+          # content-addressed into /z/initos/boot-cfs/objects.
           mkdir -p "$imageOut/composefs-objects"
           cp -aL "${firmwareImages}/objects/." "$imageOut/composefs-objects/"
 

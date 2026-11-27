@@ -28,7 +28,7 @@ ARG SCRIPT=kernel_build_tools
 FROM ${BASE} AS sidecar
 
 ARG SCRIPT
-COPY ./sidecar/bin/setup-deb /opt/initos/bin/setup-deb
+COPY ./examples/bin/setup-deb /opt/initos/bin/setup-deb
 
 RUN --mount=type=cache,target=/var/lib/apt/lists,id=aptlist \
   --mount=target=/var/cache/apt/archives,id=varcache,type=cache \

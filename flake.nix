@@ -13,6 +13,11 @@
       url = "github:costinm/ssh-mesh";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # dmesh's Cargo.lock still uses the pre-release crypto dependencies.
+    dmesh-ssh-mesh = {
+      url = "github:costinm/ssh-mesh/bb60aa21a34b6c61ea016cb7d90f4c9f98ee19a2";
+      flake = false;
+    };
     nix-composefs = {
       url = "github:costinm/nix-composefs";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -23,7 +28,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, rust-overlay, crane, flake-utils, ssh-mesh, nix-composefs, dmesh }:
+  outputs = { self, nixpkgs, rust-overlay, crane, flake-utils, ssh-mesh, nix-composefs, dmesh, dmesh-ssh-mesh }:
     let
        system = "x86_64-linux";
       muslTarget = "x86_64-unknown-linux-musl";
@@ -129,24 +134,22 @@
       sshMesh = ssh-mesh.packages.${system}.default;
       # Upstream now supplies the static musl package.
       dmeshPkg = dmesh.packages.${system}.dmesh.overrideAttrs (old: {
-        # ecca51b's lockfile records local ssh-mesh crates, while its
-        # manifests still request git dependencies and its flake supplies
-        # a stale git output hash. Align all workspace members (including
-        # Android) with the same immutable ssh-mesh input used by InitOS.
+        # Match the ssh-mesh workspace in dmesh's Cargo.lock. The deployed
+        # ssh-mesh package can move independently of dmesh's build input.
         cargoDeps = pkgs.rustPlatform.importCargoLock {
           lockFile = "${dmesh}/Cargo.lock";
         };
         postPatch = (old.postPatch or "") + ''
           cat >> Cargo.toml <<'EOF'
           [patch."https://github.com/costinm/ssh-mesh"]
-          ssh-mesh = { path = "${ssh-mesh}/crates/ssh-mesh" }
-          mesh = { path = "${ssh-mesh}/crates/mesh" }
-          mesh-api = { path = "${ssh-mesh}/crates/mesh-api" }
-          quic-base = { path = "${ssh-mesh}/crates/quic-base" }
-          quic-link = { path = "${ssh-mesh}/crates/quic-link" }
-          quic-mux = { path = "${ssh-mesh}/crates/quic-mux" }
-          quic-relay = { path = "${ssh-mesh}/crates/quic-relay" }
-          quic-tools = { path = "${ssh-mesh}/crates/quic-tools" }
+          ssh-mesh = { path = "${dmesh-ssh-mesh}/crates/ssh-mesh" }
+          mesh = { path = "${dmesh-ssh-mesh}/crates/mesh" }
+          mesh-api = { path = "${dmesh-ssh-mesh}/crates/mesh-api" }
+          quic-base = { path = "${dmesh-ssh-mesh}/crates/quic-base" }
+          quic-link = { path = "${dmesh-ssh-mesh}/crates/quic-link" }
+          quic-mux = { path = "${dmesh-ssh-mesh}/crates/quic-mux" }
+          quic-relay = { path = "${dmesh-ssh-mesh}/crates/quic-relay" }
+          quic-tools = { path = "${dmesh-ssh-mesh}/crates/quic-tools" }
           EOF
         '';
         nativeBuildInputs = (old.nativeBuildInputs or []) ++ [ pkgs.binutils ];
@@ -266,12 +269,11 @@
         chmod u+w "$out/bin"
         cp ${initos}/bin/initos "$out/bin/"
         cp --remove-destination ${pkgs.pkgsStatic.rsync}/bin/rsync "$out/bin/"
-        cp --remove-destination ${pkgs.lib.getBin pkgs.pkgsStatic.util-linux}/bin/flock "$out/bin/"
-        for script in setup-initos-host setup-deb setup-nixos initos-init-nixos; do
+        for script in setup-initos-host initos-init-nixos; do
           cp ${./sidecar/bin}/"$script" "$out/bin/$script"
         done
         # Working OS entrypoints must not require the boot-only /opt shell.
-        sed -i '1c#!/usr/bin/env sh' "$out/bin/setup-initos-host" "$out/bin/setup-deb"
+        sed -i '1c#!/usr/bin/env sh' "$out/bin/setup-initos-host"
         chmod 755 "$out/bin/"*
       '';
       docker-host-tools-image = pkgs.dockerTools.buildLayeredImage {
@@ -545,7 +547,7 @@
           swtpm
           qemu_kvm
           (pkgs.lib.lowPrio systemdMinimal)
-          python3
+          (python3.withPackages (ps: [ ps.pyyaml ]))
           python3Packages.virt-firmware
           cpio
           gzip
@@ -727,30 +729,16 @@
 
     in
     {
-      nixosConfigurations.initos = nixpkgs.lib.nixosSystem {
-        inherit system;
-        modules = [
-          ./examples/etc/nixos/configuration.nix
-          { system.copySystemConfiguration = nixpkgs.lib.mkForce false; }
-        ];
-      };
-
       # Pinned flake re-exports for build tooling and external consumers.
-      # The standalone NixOS example uses the signed slot runtime instead.
       # Single source of
       # truth is THIS flake.lock; moving a dependency to head is exactly
       # `nix flake update <name>` here, never a literal rev in the config.
       initosDeps.${system} = { inherit ssh-mesh dmesh nix-composefs; };
 
       packages.${system} = {
-        nixos-root = self.nixosConfigurations.initos.config.system.build.toplevel;
-        # Optional mutable user selection; never a boot/supervisor dependency.
-        initos-system-user = import ./examples/profiles/system {
-          inherit pkgs initos sshMesh dmeshPkg;
-        };
         inherit initos-bwrap;
         inherit (vmFlake.packages.${system}) vm-image;
-        inherit initos efi initos-signer initos-install-tools initos-host-tools initos-registry-tools initos-registry-service docker-host-tools-image directBootInitrd linux-direct-efi kernel-host-direct-efi docker-image docker-nix-sync-image docker-signer-tools-image docker-kernel-artifacts-image docker-kernel-artifacts-gpu-image docker-signer-kernel-image docker-host-runtime-image deps dev-deps dev-inputs qemu-activation-tools rust-sdk ssh-mesh-runtime-deps initos-host vm nixComposefs cfsctl cfsMkcomposefs composefsTools ociCrane ociRegctl ociUmoci dmeshPkg;
+        inherit initos efi sshMesh initos-signer initos-install-tools initos-host-tools initos-registry-tools initos-registry-service docker-host-tools-image directBootInitrd linux-direct-efi kernel-host-direct-efi docker-image docker-nix-sync-image docker-signer-tools-image docker-kernel-artifacts-image docker-kernel-artifacts-gpu-image docker-signer-kernel-image docker-host-runtime-image deps dev-deps dev-inputs qemu-activation-tools rust-sdk ssh-mesh-runtime-deps initos-host vm nixComposefs cfsctl cfsMkcomposefs composefsTools ociCrane ociRegctl ociUmoci dmeshPkg;
         default = initos-signer;
       };
     };

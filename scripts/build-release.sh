@@ -5,7 +5,7 @@
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-output_dir="${1:-${repo_root}/target/release}"
+output_dir="${1:-${repo_root}/target/packed}"
 revision="${REVISION:-$(git -C "${repo_root}" rev-parse HEAD)}"
 secrets_dir="${SECRETS:-}"
 
