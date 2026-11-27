@@ -1,0 +1,112 @@
+name: Sign InitOS Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        type: choice
+        options: [cpu, gpu]
+        default: cpu
+      signer_tag:
+        description: Unsigned signer tag (defaults to latest)
+        type: string
+        default: latest
+      kernel_tag:
+        description: Unsigned kernel tag (defaults to latest or latest-gpu)
+        type: string
+
+concurrency:
+  group: sign-initos-${{ inputs.variant }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  sign:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: signing
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull unsigned inputs
+        env:
+          VARIANT: ${{ inputs.variant }}
+          SIGNER_TAG: ${{ inputs.signer_tag }}
+          KERNEL_TAG: ${{ inputs.kernel_tag }}
+        run: |
+          owner="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
+          channel=latest
+          tag="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if [[ "$VARIANT" == gpu ]]; then channel=latest-gpu; tag="gpu-$tag"; fi
+          KERNEL_TAG=${KERNEL_TAG:-$channel}
+          for input in "$SIGNER_TAG" "$KERNEL_TAG"; do
+            [[ "$input" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]
+          done
+          signer="$owner/initos-signer:$SIGNER_TAG"
+          kernel="$owner/initos-kernel-artifacts:$KERNEL_TAG"
+          auth="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
+          podman pull --authfile "$auth" "$signer"
+          podman pull --authfile "$auth" "$kernel"
+          echo "SIGNER_IMAGE=$(podman image inspect "$signer" --format '{{.Id}}')" >> "$GITHUB_ENV"
+          echo "KERNEL_IMAGE=$(podman image inspect "$kernel" --format '{{.Id}}')" >> "$GITHUB_ENV"
+          echo "REGISTRY=$owner/initos" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          echo "CHANNEL=$channel" >> "$GITHUB_ENV"
+          for image in "$signer" "$kernel"; do
+            printf '%s: %s\n' "$image" "$(podman image inspect "$image" --format '{{.Digest}}')" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Sign and pack offline
+        env:
+          INITOS_SIGNING_KEYS_B64: ${{ secrets.INITOS_SIGNING_KEYS_B64 }}
+        run: |
+          keys=$(mktemp -d "$RUNNER_TEMP/uefi-keys.XXXXXX")
+          trap 'rm -rf -- "$keys"' EXIT
+          umask 077
+          printf '%s' "${INITOS_SIGNING_KEYS_B64:?configure signing environment}" |
+            base64 --decode | tar -xz -C "$keys" --no-same-owner --no-same-permissions
+          unset INITOS_SIGNING_KEYS_B64
+          podman run --rm --network=none -e SECRETS=/keys \
+            -v "$keys:/keys:ro" -v "$GITHUB_WORKSPACE:/work" \
+            --mount "type=image,source=$KERNEL_IMAGE,target=/kernel,rw=false" \
+            "$SIGNER_IMAGE" sign-boot /work/signed /kernel/opt/kernel-image /
+          podman run --rm --network=none --entrypoint /opt/initos/bin/initos-oci \
+            -e SECRETS=/keys -v "$keys:/keys:ro" -v "$GITHUB_WORKSPACE:/work" \
+            --mount "type=image,source=$KERNEL_IMAGE,target=/kernel,rw=false" \
+            "$SIGNER_IMAGE" pack /work/signed /kernel/opt/kernel-image/composefs-objects /work/packed
+
+      - name: Publish signed OCI release
+        run: |
+          podman run --rm --entrypoint /opt/initos/bin/initos-oci \
+            -e DOCKER_CONFIG=/registry -v "${DOCKER_CONFIG:-$HOME/.docker}:/registry:ro" \
+            -v "$GITHUB_WORKSPACE:/work" "$SIGNER_IMAGE" \
+            publish /work/packed "$REGISTRY" "$RELEASE_TAG"
+          printf 'Release: `%s:%s` (also `%s:%s`)\n' "$REGISTRY" "$RELEASE_TAG" "$REGISTRY" "$CHANNEL" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Archive signed slot
+        run: |
+          archive=initos-signed-slot.tar.gz
+          if [[ "$CHANNEL" == latest-gpu ]]; then archive=initos-signed-slot-gpu.tar.gz; fi
+          tar -C packed/img -czf "$archive" .
+          sha256sum "$archive" > "SHA256SUMS-${{ inputs.variant }}"
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.variant == 'gpu' && 'signed-rolling-gpu' || 'signed-rolling' }}
+          prerelease: true
+          make_latest: false
+          files: |
+            ${{ env.ARCHIVE }}
+            SHA256SUMS-${{ inputs.variant }}
+          body: "Signed InitOS boot release: `${{ env.REGISTRY }}:${{ env.RELEASE_TAG }}`. Rolling tag: `${{ env.REGISTRY }}:${{ env.CHANNEL }}`."

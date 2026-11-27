@@ -1,17 +1,20 @@
-name: Nix Build
+name: InitOS Signer Build
 on:
   push:
     branches: [ main ]
+    paths-ignore:
+      - 'examples/**'
   pull_request:
     branches: [ main ]
+    paths-ignore:
+      - 'examples/**'
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    environment: signing
     permissions:
-      contents: write
+      contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
@@ -34,45 +37,27 @@ jobs:
           cargo check --all-targets
           cargo test -p initos
 
-      - name: Run offline and signer package tests
+      - name: Run offline and package tests
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
           dev_deps=$(nix build .#dev-deps --no-link --print-out-paths)
           mkdir -p "$RUNNER_TEMP/ci-bin"
           ln -sf "$PWD/result-signer/bin/busybox" "$RUNNER_TEMP/ci-bin/busybox"
-          export PATH="$dev_deps/bin:$RUNNER_TEMP/ci-bin:$PATH"
+          export PATH="$dev_deps/bin:$PWD/result-signer/bin:$RUNNER_TEMP/ci-bin:$PATH"
           export BUSYBOX="$PWD/result-signer/bin/busybox"
           export INITOS_BINARY="$PWD/result-signer/bin/initos"
+          export SIGNER="$PWD/result-signer"
+          export INITOS_TEST_TOOLS="$PWD/result-signer/bin"
           ./tests/run.sh offline
-          echo "=== Running signer artifact tests ==="
-          SIGNER="$PWD/result-signer" \
-            bash tests/package/signer_artifacts.sh binary_package signing_boundary
-
-      - name: Restore kernel rolling release NAR cache
-        continue-on-error: true
-        run: |
-          curl -fL --retry 3 \
-            -o "$RUNNER_TEMP/initos-kernel-host.nar" \
-            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/rolling-release/initos-kernel-host.nar"
-          nix-store --import < "$RUNNER_TEMP/initos-kernel-host.nar"
-
-      - name: Build host kernel
-        run: nix build ./linux#kernel-host -o result-kernel-host
-
-      - name: Verify composefs kernel support
-        run: |
-          kernel_config=result-kernel-host/opt/kernel-image/config
-          for setting in \
-            CONFIG_EROFS_FS=y \
-            CONFIG_EROFS_FS_XATTR=y \
-            CONFIG_EROFS_FS_BACKED_BY_FILE=y \
-            CONFIG_OVERLAY_FS=y \
-            CONFIG_OVERLAY_FS_METACOPY=y \
-            CONFIG_FS_VERITY=y
-          do
-            grep -qx "$setting" "$kernel_config"
-          done
+          echo "=== Running package tests ==="
+          bash tests/package/signer_artifacts.sh
+          python3 tests/package/oci_registry.py
+          bash tests/package/oci_flow.sh
+          INITOS_OCI_PACKAGE="$(nix build path:.#initos-registry-tools --no-link --print-out-paths)" \
+            bash tests/package/oci_flow.sh
+          bash tests/package/mesh_runtime.sh
 
       - name: Package signer artifacts
         run: |
@@ -86,55 +71,8 @@ jobs:
           path: |
             initos-signer.tar.gz
 
-      # Always exercise signing. Protected keys are used only for trusted main
-      # pushes; all other builds use the conspicuously insecure checked-in keys.
-      - name: Prepare signing keys
-        env:
-          INITOS_SIGNING_KEYS_B64: ${{ secrets.INITOS_SIGNING_KEYS_B64 }}
-        run: |
-          install -d -m 0700 "$RUNNER_TEMP/uefi-keys"
-          if [ "${GITHUB_EVENT_NAME}" = push ] && \
-             [ "${GITHUB_REF}" = refs/heads/main ] && \
-             [ -n "${INITOS_SIGNING_KEYS_B64}" ]; then
-            printf '%s' "${INITOS_SIGNING_KEYS_B64}" | base64 --decode | \
-              tar -xz -C "$RUNNER_TEMP/uefi-keys" --no-same-owner
-            echo "release_signed=true" >> "$GITHUB_ENV"
-          else
-            cp -a prebuilt/testdata/uefi-keys/. "$RUNNER_TEMP/uefi-keys/"
-            echo "release_signed=false" >> "$GITHUB_ENV"
-            echo "WARNING: signing with checked-in test keys; outputs are not trusted"
-          fi
-          find "$RUNNER_TEMP/uefi-keys" -type f -name '*.key' -exec chmod 0600 {} +
-
-        
-      - name: Sign and package release payloads
-        env:
-          SECRETS: ${{ runner.temp }}/uefi-keys
-          REVISION: ${{ github.sha }}
-          EXPORT_OCI: ${{ env.release_signed == 'true' && '1' || '0' }}
-        run: |
-          scripts/build-release.sh target/release
-          # GPU slots are built and signed in the separate GPU Kernel Build
-          # workflow (gpu-kernel.yml) - the NVIDIA closure is slow/large and
-          # most testing uses the normal kernel.
-
-      - name: Remove signing keys
-        if: always()
-        run: |
-          find "$RUNNER_TEMP/uefi-keys" -type f -delete 2>/dev/null || true
-          rmdir "$RUNNER_TEMP/uefi-keys" 2>/dev/null || true
-
-      - name: Upload signed release artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: initos-signed-${{ github.sha }}
-          retention-days: 14
-          path: |
-            target/release/initos-signed-slot.tar.gz
-            target/release/SHA256SUMS
-
       - name: Log in to GitHub Container Registry
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -142,69 +80,12 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Load and Push Docker/OCI images to GHCR
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         run: |
-          owner_lc=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-
-          # Stable publication tags (no timestamp tags):
-          #   initos-signer:latest           - tools-only signer, no kernel
-          #   initos-kernel-artifacts:latest - CPU kernel payload (/opt/kernel-image)
-          # The combined docker-image / docker-signer-kernel-image stay
-          # optional local outputs; they are not published by default.
-          #
-          # dockerTools must materialize its archive in the Nix store, but it
-          # can be streamed into Docker without a result link or another copy.
-          tools_image=$(nix build .#docker-signer-tools-image --no-link --print-out-paths)
-          docker load < "$tools_image"
-          docker tag initos-signer-tools:latest "ghcr.io/${owner_lc}/initos-signer:latest"
-          docker push "ghcr.io/${owner_lc}/initos-signer:latest"
-
-          # Reuses the result-kernel-host store path built above.
-          kernel_image=$(nix build .#docker-kernel-artifacts-image --no-link --print-out-paths)
-          docker load < "$kernel_image"
-          docker tag initos-kernel-artifacts:latest "ghcr.io/${owner_lc}/initos-kernel-artifacts:latest"
-          docker push "ghcr.io/${owner_lc}/initos-kernel-artifacts:latest"
-
-      - name: Publish signed OCI release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && env.release_signed == 'true'
-        run: |
-          regctl="$(nix build .#ociRegctl --no-link --print-out-paths)/bin/regctl"
-          registry="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/initos"
-          layout="$PWD/target/release/release-oci"
-          "$regctl" image copy "ocidir://$layout:firmware" "$registry-firmware:$GITHUB_SHA"
-          "$regctl" image copy "ocidir://$layout:release" "$registry:$GITHUB_SHA"
-          "$regctl" image copy "$registry-firmware:$GITHUB_SHA" "$registry-firmware:latest"
-          "$regctl" image copy "$registry:$GITHUB_SHA" "$registry:latest"
-          echo "ref=$registry:latest" >> "$GITHUB_OUTPUT"
-        id: signed-oci
-
-      - name: Create Release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: rolling-release
-          name: Rolling Release
-          draft: false
-          prerelease: true
-          make_latest: true
-          files: |
-            initos-signer.tar.gz
-          body: "Unsigned InitOS signer and kernel images for ${{ github.sha }}. See docs/0-build.md and docs/1-sign.md."
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Create Signed Rolling Release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && env.release_signed == 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: signed-rolling
-          name: Signed Rolling Release
-          draft: false
-          prerelease: true
-          make_latest: false
-          files: |
-            target/release/initos-signed-slot.tar.gz
-            target/release/SHA256SUMS
-          body: "Signed InitOS boot release: `${{ steps.signed-oci.outputs.ref }}`. Use this reference with prepare_oci (docs/2-boot-upgrade.md). Commit tag: `${{ github.sha }}`."
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/initos-signer"
+          archive=$(nix build .#docker-signer-tools-image --no-link --print-out-paths)
+          docker load -i "$archive"
+          docker tag initos-signer-tools:latest "$image:$GITHUB_SHA"
+          docker push "$image:$GITHUB_SHA"
+          docker tag initos-signer-tools:latest "$image:latest"
+          docker push "$image:latest"

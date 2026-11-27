@@ -13,8 +13,7 @@ jobs:
   build-latest:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      packages: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -44,9 +43,7 @@ jobs:
           # Signer tarball
           tar -C result-signer -czf initos-signer.tar.gz .
 
-          # Kernel NAR + tarball. The NAR is the CI store cache (restored by
-          # nix.yml / gpu-kernel.yml) - not an operator distribution channel;
-          # published on rolling-release so each run's import stays cheap.
+          # Keep experimental binaries as workflow artifacts, not stable images.
           STORE_PATH=$(readlink -f result-kernel-host)
           nix-store --export "$STORE_PATH" > initos-kernel-host.nar
           tar -C result-kernel-host -czf initos-kernel-host.tar.gz .
@@ -68,37 +65,3 @@ jobs:
             initos-signer.tar.gz
             initos-kernel-host.nar
             initos-kernel-host.tar.gz
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Load and Push Docker/OCI images to GHCR
-        run: |
-          owner_lc=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          # Same stable split as nix.yml: tools-only signer and CPU kernel payload.
-          docker load -i "$(readlink -f result-docker-signer-tools)"
-          docker tag initos-signer-tools:latest "ghcr.io/${owner_lc}/initos-signer:latest"
-          docker push "ghcr.io/${owner_lc}/initos-signer:latest"
-          docker load -i "$(readlink -f result-docker-kernel-artifacts)"
-          docker tag initos-kernel-artifacts:latest "ghcr.io/${owner_lc}/initos-kernel-artifacts:latest"
-          docker push "ghcr.io/${owner_lc}/initos-kernel-artifacts:latest"
-
-      - name: Create Rolling Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: rolling-release
-          name: Rolling Release
-          draft: false
-          prerelease: true
-          make_latest: true
-          files: |
-            initos-signer.tar.gz
-            initos-kernel-host.nar
-            initos-kernel-host.tar.gz
-          body: "Rolling Release built against latest Nixpkgs. Docker images: ghcr.io/costinm/initos-signer:latest (tools-only) and ghcr.io/costinm/initos-kernel-artifacts:latest (CPU kernel payload)."
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

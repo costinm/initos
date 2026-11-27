@@ -24,7 +24,7 @@ concurrency:
 jobs:
   build-gpu:
     runs-on: ubuntu-latest
-    environment: signing
+    if: github.ref == 'refs/heads/main'
     permissions:
       contents: write
       packages: write
@@ -82,6 +82,9 @@ jobs:
           docker load < "$kernel_image"
           docker tag initos-kernel-artifacts:latest-gpu \
             "ghcr.io/${owner_lc}/initos-kernel-artifacts:latest-gpu"
+          docker tag initos-kernel-artifacts:latest-gpu \
+            "ghcr.io/${owner_lc}/initos-kernel-artifacts:gpu-$GITHUB_SHA"
+          docker push "ghcr.io/${owner_lc}/initos-kernel-artifacts:gpu-$GITHUB_SHA"
           docker push "ghcr.io/${owner_lc}/initos-kernel-artifacts:latest-gpu"
 
       - name: Package GPU kernel artifacts
@@ -105,80 +108,3 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       # Use protected signing keys only on the trusted main branch.
-      - name: Prepare signing keys
-        env:
-          INITOS_SIGNING_KEYS_B64: ${{ secrets.INITOS_SIGNING_KEYS_B64 }}
-        run: |
-          install -d -m 0700 "$RUNNER_TEMP/uefi-keys"
-          if [ "$GITHUB_REF" = refs/heads/main ] && [ -n "${INITOS_SIGNING_KEYS_B64}" ]; then
-            printf '%s' "${INITOS_SIGNING_KEYS_B64}" | base64 --decode | \
-              tar -xz -C "$RUNNER_TEMP/uefi-keys" --no-same-owner
-            echo "release_signed=true" >> "$GITHUB_ENV"
-          else
-            echo "release_signed=false" >> "$GITHUB_ENV"
-            echo "No protected keys in this environment - skipping signing"
-          fi
-          find "$RUNNER_TEMP/uefi-keys" -type f -name '*.key' -exec chmod 0600 {} +
-
-      - name: Sign GPU release payload
-        if: env.release_signed == 'true'
-        env:
-          SECRETS: ${{ runner.temp }}/uefi-keys
-          REVISION: ${{ github.sha }}
-          KERNEL_HOST_ATTR: kernel-host-nvidia
-          EXPORT_OCI: "1"
-        run: |
-          # GPU slot payload: NVIDIA modules merged into modules-*.erofs
-          # plus the signed nvidia-compute.erofs userspace bundle
-          # signed by sign-boot, then packaged by initos-oci pack. Distinct names keep
-          # this release independent of the generic signed-rolling one.
-          scripts/build-release.sh target/release-gpu
-          mv target/release-gpu/initos-signed-slot.tar.gz \
-             target/release-gpu/initos-signed-slot-gpu.tar.gz
-          (cd target/release-gpu && \
-           sha256sum initos-signed-slot-gpu.tar.gz > SHA256SUMS-gpu)
-
-      - name: Remove signing keys
-        if: always()
-        run: |
-          find "$RUNNER_TEMP/uefi-keys" -type f -delete 2>/dev/null || true
-          rmdir "$RUNNER_TEMP/uefi-keys" 2>/dev/null || true
-
-      - name: Upload workflow artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: gpu-kernel-${{ github.run_number }}
-          retention-days: 14
-          path: |
-            initos-kernel-host-nvidia.nar
-            initos-kernel-host-nvidia.tar.gz
-
-      - name: Publish signed GPU OCI release
-        if: env.release_signed == 'true'
-        id: signed-oci
-        run: |
-          regctl="$(nix build .#ociRegctl --no-link --print-out-paths)/bin/regctl"
-          registry="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/initos"
-          tag="gpu-$GITHUB_SHA"
-          layout="$PWD/target/release-gpu/release-oci"
-          "$regctl" image copy "ocidir://$layout:firmware" "$registry-firmware:$tag"
-          "$regctl" image copy "ocidir://$layout:release" "$registry:$tag"
-          "$regctl" image copy "$registry-firmware:$tag" "$registry-firmware:latest-gpu"
-          "$regctl" image copy "$registry:$tag" "$registry:latest-gpu"
-          echo "ref=$registry:latest-gpu" >> "$GITHUB_OUTPUT"
-
-      - name: Create Signed GPU Rolling Release
-        if: env.release_signed == 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: signed-rolling-gpu
-          name: Signed GPU Rolling Release
-          draft: false
-          prerelease: true
-          make_latest: false
-          files: |
-            target/release-gpu/initos-signed-slot-gpu.tar.gz
-            target/release-gpu/SHA256SUMS-gpu
-          body: "Signed GPU InitOS boot release: `${{ steps.signed-oci.outputs.ref }}`. Use this reference with prepare_oci (docs/2-boot-upgrade.md). Commit tag: `gpu-${{ github.sha }}`."
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
