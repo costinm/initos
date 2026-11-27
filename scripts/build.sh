@@ -345,7 +345,8 @@ Usage: scripts/build.sh [FUNCTION [ARGS...]]
       Keep signing keys outside target, in $HOME/.config/initos/signing/<keyid>.
   build_rust | build_initos | build_boot | build_bin
 Without arguments: iterative unsigned build.
-For QEMU fixtures: bash tests/build-qemu.sh
+For QEMU fixtures: bash tests/qemu/lib/build-fixture.sh
+To run tests:      ./tests/run.sh [unit|offline|package|qemu-kernel|qemu-e2e|all]
 EOF
 }
 

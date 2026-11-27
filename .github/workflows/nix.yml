@@ -44,62 +44,10 @@ jobs:
           export PATH="$dev_deps/bin:$RUNNER_TEMP/ci-bin:$PATH"
           export BUSYBOX="$PWD/result-signer/bin/busybox"
           export INITOS_BINARY="$PWD/result-signer/bin/initos"
-          bash -n env.sh scripts/*.sh sidecar/bin/* tests/*.sh tests/lib/*.sh
-          for test_script in \
-            tests/test_boot_install_cas.sh \
-            tests/test_boot_trial.sh \
-            tests/test_cfsctl_compat.sh \
-            tests/test_composefs_staging.sh \
-            tests/test_console_login_unit.sh \
-            tests/test_encrypt_decrypt.sh \
-            tests/test_firmware_cas.sh \
-            tests/test_host_boot_update.sh \
-            tests/test_initrd_staging.sh \
-            tests/test_installer.sh \
-            tests/test_installer_busybox.sh \
-            tests/test_installer_config.sh \
-            tests/test_installer_raw.sh \
-            tests/test_installer_state.sh \
-            tests/test_mesh_boot.sh \
-            tests/test_mesh_slot_staging.sh \
-            tests/test_nix_composefs_staging.sh \
-            tests/test_nix_push_daemon.sh \
-            tests/test_nixos_local_etc.sh \
-            tests/test_no_shell_gc.sh \
-            tests/test_oci_extract.sh \
-            tests/test_oci_quarantine.sh \
-            tests/test_pack_prerequisites.sh \
-            tests/test_qemu_boot_smoke.sh \
-            tests/test_qemu_fixture_selection.sh \
-            tests/test_qemu_state_staging.sh \
-            tests/test_recovery_stage.sh \
-            tests/test_release_cli.sh \
-            tests/test_scheduled_update.sh \
-            tests/test_setup_nixos_push.sh \
-            tests/test_sign_modules_cache.sh \
-            tests/test_slot_guards.sh \
-            tests/test_slot_paths.sh \
-            tests/test_two_stage_update.sh \
-            tests/test_update_boundaries.sh; do
-            echo "=== Running $test_script ==="
-            bash "$test_script"
-          done
-          for test_py in \
-            tests/test_account_ids.py \
-            tests/test_firmware_compression.py \
-            tests/test_host_setup.py \
-            tests/test_nixos_reapply.py \
-            tests/test_offline_distro_setup.py \
-            tests/test_registry_serve.py; do
-            echo "=== Running $test_py ==="
-            python3 "$test_py"
-          done
-          echo "=== Running tests/test_binary_package.sh ==="
-          bash tests/test_binary_package.sh "$PWD/result-signer"
-          echo "=== Running tests/test_signing_boundary.sh ==="
-          INITOS_TEST_EFI="$PWD/result-signer/img/initos.EFI" \
-            PATH="$PWD/result-signer/bin:$PATH" \
-            bash tests/test_signing_boundary.sh
+          ./tests/run.sh offline
+          echo "=== Running signer artifact tests ==="
+          SIGNER="$PWD/result-signer" \
+            bash tests/package/signer_artifacts.sh binary_package signing_boundary
 
       - name: Restore kernel rolling release NAR cache
         continue-on-error: true

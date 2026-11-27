@@ -562,7 +562,7 @@
         ]);
       };
 
-      # Package-directory inputs expected by scripts/build.sh and tests/build-qemu.sh.
+      # Package-directory inputs expected by scripts/build.sh and tests/qemu/lib/build-fixture.sh.
       dev-inputs = pkgs.runCommand "initos-dev-inputs" {} ''
         mkdir -p "$out"
         ln -s ${pkgs.pkgsStatic.busybox}/bin/busybox "$out/busybox"

@@ -32,7 +32,7 @@ jobs:
           verity=$(nix build --impure --expr \
             'let f = builtins.getFlake (toString ./.); p = import f.inputs.nixpkgs { system = "x86_64-linux"; }; in p.pkgsStatic.fsverity-utils' \
             --no-link --print-out-paths)
-          PATH="${verity}/bin:${tool}/bin:$PATH" bash tests/test_oci.sh
+          PATH="${verity}/bin:${tool}/bin:$PATH" bash tests/package/oci_flow.sh
 
       - name: Build composefs-rs firmware CAS OCI baseline or bounded delta
         run: |

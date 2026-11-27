@@ -519,7 +519,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn test_data_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/efi")
     }
 
     #[test]
