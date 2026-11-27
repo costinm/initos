@@ -147,10 +147,8 @@ mount_composefs() {
     { echo "INITOS-VM: composefs metadata mount failed"; return 1; }
   mount -t tmpfs tmpfs /run/cfs/rw || return 1
   mkdir -p /run/cfs/rw/upper /run/cfs/rw/work || return 1
-  local verity=off
-  [ "${initos_cfs_test_require_verity:-0}" != 1 ] || verity=require
   if mount -t overlay initos-composefs-vm -o \
-    "metacopy=on,redirect_dir=on,xino=auto,lowerdir=/run/cfs/meta::${objects},upperdir=/run/cfs/rw/upper,workdir=/run/cfs/rw/work,verity=${verity}" \
+    "metacopy=on,redirect_dir=on,xino=auto,lowerdir=/run/cfs/meta::${objects},upperdir=/run/cfs/rw/upper,workdir=/run/cfs/rw/work,verity=off" \
     /run/cfs/root; then
     echo "INITOS-VM: composefs mounted on /run/cfs/root (objects ${objects})"
   else
@@ -173,13 +171,6 @@ mount_vm_state() {
 initos_selftest() {
   [ "${initos_selftest:-0}" = 1 ] || return 0
   echo "INITOS-VM-TEST: uptime $(cut -d' ' -f1 /proc/uptime)s at selftest"
-  if [ -n "${initos_cfs_measure:-}" ]; then
-    if output=$(/opt/initos/bin/fsverity measure "/run/cfs/store/objects/${initos_cfs_measure}" 2>&1); then
-      echo "INITOS-VM-TEST: CAS measure succeeded: ${output}"
-    else
-      echo "INITOS-VM-TEST: CAS measure failed: ${output}"
-    fi
-  fi
   local root=/run/cfs/root
   if mountpoint -q "${root}" && [ -x /opt/initos/bin/initos ]; then
     # Read real file content through overlay metacopy -> objects lower.
@@ -353,10 +344,10 @@ initramfs_1st() {
   mount -t devtmpfs -o exec,nosuid,mode=0755,size=2M devtmpfs /dev 2>/dev/null \
     || mount -t tmpfs -o exec,nosuid,mode=0755,size=2M tmpfs /dev && mdev -f -s
 
-  [ -c /dev/kmsg ] || mknod -m 660 /dev/kmsg c 1 11u
+  [ -c /dev/kmsg ] || mknod -m 660 /dev/kmsg c 1 11
 
   mount -t proc -o noexec,nosuid,nodev proc /proc
-  [ -c /dev/ptmx ] || mknod -m 666 /dev/ptmx c 5 uub
+  [ -c /dev/ptmx ] || mknod -m 666 /dev/ptmx c 5 2
   [ -d /dev/pts ] || mkdir -m 755 /dev/pts
 
   mount -t devpts -o gid=5,mode=0620,noexec,nosuid devpts /dev/pts  

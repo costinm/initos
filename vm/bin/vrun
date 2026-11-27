@@ -464,10 +464,15 @@ virt_resolve_layout() {
     echo "Missing VM kernel. Set VIRT to a Nix VM profile or set VIRT_KERNEL." >&2
     exit 1
   }
-  [ "${CMD:-}" = start_mounted ] || [ -n "${VIRT_BUSYBOX}" ] || {
-    echo "Missing busybox. Set VIRT to a Nix VM profile or set VIRT_BUSYBOX." >&2
-    exit 1
-  }
+  case "${CMD:-}" in
+    start_mounted|start_composefs) ;;
+    *)
+      [ -n "${VIRT_BUSYBOX}" ] || {
+        echo "Missing busybox. Set VIRT to a Nix VM profile or set VIRT_BUSYBOX." >&2
+        exit 1
+      }
+      ;;
+  esac
 }
 
 virt_binary_available() {
@@ -800,21 +805,42 @@ chvirt() {
   exec ${VIRT_CLOUD_HYPERVISOR} $OPTS --cmdline "${CMD_OPTS}"
 }
 
-# Boot an already mounted workload and a dedicated persistent state share.
-# The host must verify the workload before launch; this never exports its CAS.
-start_mounted() {
-  set -eu
-  : "${VM_TREE:?set VM_TREE to the host mountpoint}"
+# Shared VM launch helper for start_mounted and start_composefs.
+vm_launch_shares() {
+  tree=$1
+  share_mode=$2
+  cfs_opts=$3
+  meta_disk=${4:-}
+
   : "${VM_STATE_DIR:?set VM_STATE_DIR to a dedicated per-VM directory}"
   virt_resolve_layout
   : "${VIRT_ROOTFS:?set VIRT_ROOTFS to the InitOS sidecar}"
-  : "${VIRT_VIRTIOFSD:?virtiofsd is required}"
+  case "${virt:-ch}" in
+    ch|cloud-hypervisor)
+      : "${VIRT_CLOUD_HYPERVISOR:?cloud-hypervisor is required}"
+      : "${VIRT_VIRTIOFSD:?virtiofsd is required}"
+      ;;
+    crosvm)
+      : "${VIRT_CROSVM:?crosvm is required}"
+      : "${VIRT_VIRTIOFSD:?virtiofsd is required}"
+      ;;
+    qemu|qemu9p)
+      : "${VIRT_QEMU:?qemu-system-x86_64 is required}"
+      ;;
+    *)
+      echo "Unsupported hypervisor '${virt:-}' (expected ch, crosvm, or qemu9p)" >&2
+      exit 2
+      ;;
+  esac
+
   umask 077
   mkdir -p "$WORK" "$VM_STATE_DIR"
-  tree=$(realpath "$VM_TREE")
+  tree=$(realpath "$tree")
   state=$(realpath "$VM_STATE_DIR")
   work=$(realpath "$WORK")
-  mountpoint -q "$tree" || { echo "Not a host mountpoint: $tree" >&2; exit 1; }
+  if [ -n "$meta_disk" ]; then
+    meta_disk=$(realpath "$meta_disk")
+  fi
   # Never make the workload or launcher sockets reachable via the RW share.
   for pair in "$tree/" "$work/"; do
     case "$pair" in "$state/"*) echo "State overlaps workload or launcher directory" >&2; exit 1;; esac
@@ -835,54 +861,136 @@ start_mounted() {
   trap 'exit 143' TERM
   trap 'exit 130' INT
   rm -f "$work/tree.sock" "$work/state.sock" "$work/vsock.sock"
-  set -- --readonly
+
+  cmd="root=/dev/vda rootfstype=erofs rootwait ro console=ttyS0 quiet init=/opt/initos/bin/initos-init-vm"
+  cmd="$cmd initos_cfs_tag=cfs $cfs_opts initos_vm_state=1 initos_vm_hooks=${VM_HOOKS:-0} initos_mesh=${VM_MESH:-1}"
+
+  case "${virt:-ch}" in
+    ch|cloud-hypervisor|crosvm)
+      set --
+      [ "$share_mode" != ro ] || set -- --readonly
+      "$VIRT_VIRTIOFSD" --socket-path="$work/tree.sock" --shared-dir="$tree" --tag=cfs \
+        --sandbox "${VM_FS_SANDBOX:-namespace}" "$@" 8>&- 9>&- >"$work/tree.log" 2>&1 &
+      tree_pid=$!
+      "$VIRT_VIRTIOFSD" --socket-path="$work/state.sock" --shared-dir="$state" --tag=state \
+        --sandbox "${VM_FS_SANDBOX:-namespace}" 8>&- 9>&- >"$work/state.log" 2>&1 &
+      state_pid=$!
+      for pair in "tree:$tree_pid" "state:$state_pid"; do
+        tag=${pair%:*}
+        pid=${pair#*:}
+        n=0
+        until [ -S "$work/$tag.sock" ]; do
+          n=$((n + 1))
+          if [ "$n" -ge 100 ] || ! kill -0 "$pid" 2>/dev/null; then
+            cat "$work/$tag.log" >&2 || true
+            exit 1
+          fi
+          sleep 0.05
+        done
+      done
+      ;;
+  esac
+
+  case "${virt:-ch}" in
+    ch|cloud-hypervisor)
+      set -- --kernel "$VIRT_KERNEL" --cmdline "$cmd" \
+        --memory "size=${vm_mem:-512M},shared=on" --cpus "boot=${vm_cpu:-1}" \
+        --disk "path=$VIRT_ROOTFS,image_type=raw,readonly=on"
+      if [ -n "$meta_disk" ]; then
+        set -- "$@" "path=$meta_disk,image_type=raw,readonly=on"
+      fi
+      set -- "$@" --fs "tag=cfs,socket=$work/tree.sock" "tag=state,socket=$work/state.sock" \
+        --serial tty --console off
+      if [ -n "${VSOCK_CID:-}" ]; then
+        set -- "$@" --vsock "cid=$VSOCK_CID,socket=$work/vsock.sock"
+      fi
+      "$VIRT_CLOUD_HYPERVISOR" "$@" 8>&- 9>&- &
+      ;;
+    crosvm)
+      serial="type=stdout,hardware=serial,console=true"
+      if [ "${VM_MESH:-1}" = 1 ]; then
+        serial="${serial},stdin=true"
+      fi
+      set -- run --mem "${vm_mem_mb:-512}" --cpus "${vm_cpu:-1}"
+      if [ "${VM_CROSVM_SANDBOX:-1}" = 0 ]; then
+        set -- "$@" --disable-sandbox
+      fi
+      set -- "$@" --block "$VIRT_ROOTFS,ro=true"
+      if [ -n "$meta_disk" ]; then
+        set -- "$@" --block "$meta_disk,ro=true"
+      fi
+      set -- "$@" --vhost-user "type=fs,socket=$work/tree.sock" \
+        --vhost-user "type=fs,socket=$work/state.sock" \
+        --serial "$serial" -p "$cmd"
+      if [ -n "${VSOCK_CID:-}" ]; then
+        set -- "$@" --vsock "cid=$VSOCK_CID"
+      fi
+      "$VIRT_CROSVM" "$@" "$VIRT_KERNEL" 8>&- 9>&- &
+      ;;
+    qemu|qemu9p)
+      ro_opt=""
+      [ "$share_mode" != ro ] || ro_opt=",readonly=on"
+      if virt_kvm_available; then
+        set -- -enable-kvm -cpu host
+      else
+        set -- -machine accel=tcg -cpu max
+      fi
+      set -- "$@" -m "${vm_mem:-512M}" -smp "${vm_cpu:-1}" \
+        -nographic -nic none -no-reboot -kernel "$VIRT_KERNEL" \
+        -append "$cmd initos_cfs_proto=9p" \
+        -drive "file=$VIRT_ROOTFS,if=virtio,readonly=on,format=raw"
+      if [ -n "$meta_disk" ]; then
+        set -- "$@" -drive "file=$meta_disk,if=virtio,readonly=on,format=raw"
+      fi
+      set -- "$@" -fsdev "local,id=cfs,path=$tree,security_model=none${ro_opt}" \
+        -device virtio-9p-pci,fsdev=cfs,mount_tag=cfs \
+        -fsdev "local,id=state,path=$state,security_model=none" \
+        -device virtio-9p-pci,fsdev=state,mount_tag=state
+      if [ -n "${VSOCK_CID:-}" ]; then
+        set -- "$@" -device "vhost-vsock-pci,guest-cid=$VSOCK_CID"
+      fi
+      "$VIRT_QEMU" "$@" 8>&- 9>&- &
+      ;;
+  esac
+  vm_pid=$!
+  wait "$vm_pid"
+}
+
+# Boot an already mounted workload and a dedicated persistent state share.
+# The host must verify the workload before launch; this never exports its CAS.
+start_mounted() {
+  set -eu
+  : "${VM_TREE:?set VM_TREE to the host mountpoint}"
+  tree=$(realpath "$VM_TREE")
+  mountpoint -q "$tree" || { echo "Not a host mountpoint: $tree" >&2; exit 1; }
+  mode=ro
   case "${VM_TREE_WRITABLE:-0}" in
     0) ;;
     1)
       [ "$(findmnt -n -o FSTYPE --mountpoint "$tree")" = overlay ] ||
         { echo "Writable workload requires a dedicated host overlay" >&2; exit 1; }
-      set -- ;;
+      mode=rw ;;
     *) exit 2 ;;
   esac
-  "$VIRT_VIRTIOFSD" --socket-path="$work/tree.sock" --shared-dir="$tree" --tag=cfs \
-    --sandbox "${VM_FS_SANDBOX:-namespace}" "$@" 8>&- 9>&- >"$work/tree.log" 2>&1 &
-  tree_pid=$!
-  "$VIRT_VIRTIOFSD" --socket-path="$work/state.sock" --shared-dir="$state" --tag=state \
-    --sandbox "${VM_FS_SANDBOX:-namespace}" 8>&- 9>&- >"$work/state.log" 2>&1 &
-  state_pid=$!
-  for tag in tree state; do
-    n=0
-    until [ -S "$work/$tag.sock" ]; do
-      n=$((n + 1))
-      if [ "$n" -ge 100 ]; then cat "$work/$tag.log" >&2; exit 1; fi
-      sleep 0.05
-    done
-  done
-  cmd="root=/dev/vda rootfstype=erofs rootwait ro console=ttyS0 quiet init=/opt/initos/bin/initos-init-vm"
-  cmd="$cmd initos_cfs_mounted=1 initos_vm_state=1 initos_cfs_writable=${VM_TREE_WRITABLE:-0}"
-  cmd="$cmd initos_vm_hooks=${VM_HOOKS:-0} initos_mesh=${VM_MESH:-1}"
-  set --
-  case "${virt:-ch}" in
-    ch|cloud-hypervisor)
-      if [ -n "$VSOCK_CID" ]; then set -- --vsock "cid=$VSOCK_CID,socket=$work/vsock.sock"; fi
-      "$VIRT_CLOUD_HYPERVISOR" --kernel "$VIRT_KERNEL" --cmdline "$cmd" \
-        --memory "size=${vm_mem:-512M},shared=on" --cpus "boot=${vm_cpu:-1}" \
-        --disk "path=$VIRT_ROOTFS,image_type=raw,readonly=on" \
-        --fs "tag=cfs,socket=$work/tree.sock" "tag=state,socket=$work/state.sock" \
-        --serial tty --console off "$@" 8>&- 9>&- &
-      ;;
-    crosvm)
-      if [ -n "$VSOCK_CID" ]; then set -- --vsock "cid=$VSOCK_CID"; fi
-      if [ "${VM_CROSVM_SANDBOX:-1}" = 0 ]; then set -- --disable-sandbox "$@"; fi
-      "$VIRT_CROSVM" run --mem "${vm_mem_mb:-512}" --cpus "${vm_cpu:-1}" \
-        --block "$VIRT_ROOTFS,ro=true" --vhost-user "type=fs,socket=$work/tree.sock" \
-        --vhost-user "type=fs,socket=$work/state.sock" \
-        --serial type=stdout,hardware=serial,console=true -p "$cmd" "$@" "$VIRT_KERNEL" 8>&- 9>&- &
-      ;;
-    *) echo "start_mounted supports ch or crosvm" >&2; exit 2 ;;
+  vm_launch_shares "$tree" "$mode" "initos_cfs_mounted=1 initos_cfs_writable=${VM_TREE_WRITABLE:-0}"
+}
+
+# Boot with raw composefs metadata + CAS store composed inside the VM alongside a state share.
+start_composefs() {
+  set -eu
+  : "${VM_CFS_DIR:?set VM_CFS_DIR to the composefs store directory}"
+  : "${VM_CFS_REF:?set VM_CFS_REF to the composefs image ref}"
+  [ -d "$VM_CFS_DIR" ] || { echo "Missing composefs store dir: $VM_CFS_DIR" >&2; exit 1; }
+  case "$VM_CFS_REF" in
+    ''|*[!A-Za-z0-9._-]*) echo "Invalid VM_CFS_REF: $VM_CFS_REF" >&2; exit 2 ;;
   esac
-  vm_pid=$!
-  wait "$vm_pid"
+  if [ "${VM_CFS_META_FILE:-0}" = 1 ]; then
+    vm_launch_shares "$VM_CFS_DIR" ro "initos_cfs_meta=/run/cfs/store/images/refs/$VM_CFS_REF"
+    return
+  fi
+  meta_disk=$(realpath "$VM_CFS_DIR/images/refs/$VM_CFS_REF")
+  [ -f "$meta_disk" ] || { echo "Missing composefs metadata image: $meta_disk" >&2; exit 1; }
+  vm_launch_shares "$VM_CFS_DIR" ro "initos_cfs_meta=/dev/vdb" "$meta_disk"
 }
 
 start() {

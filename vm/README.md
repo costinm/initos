@@ -67,10 +67,16 @@ vm/
 │   ├── net.fragment
 │   ├── cloud.fragment
 │   └── virtio.fragment
-└── bin/               # scripts shipped in the vm-scripts package
-    ├── initos-init-vm  # VM PID-1 init (busybox sh; no initrd required)
-    ├── vrun            # multi-hypervisor VM launcher (qemu/cloud-hv/crosvm)
-    └── run_bwrap.sh    # bwrap-based container launcher helper
+├── bin/               # scripts shipped in the vm-scripts package
+│   ├── initos-init-vm  # VM PID-1 init (busybox sh; no initrd required)
+│   ├── vrun            # multi-hypervisor VM launcher (qemu/cloud-hv/crosvm)
+│   └── run_bwrap.sh    # bwrap-based container launcher helper
+└── tests/             # VM config and smoke tests
+    ├── check_kernel_config.sh      # asserts required built-in kernel symbols
+    ├── vmrun_composefs.sh          # unified single-boot suite via vm/bin/vrun
+    └── guest/                      # scripts copied to writable state share (/x)
+        ├── init.sh                 # guest mount/ro verification hook
+        └── run.sh                  # guest loopback & payload SHA-256 verification hook
 ```
 
 ## Opinionated choices
@@ -122,16 +128,22 @@ flake inputs before its weekly build. To refresh the local pin, run
 ```sh
 nix build ./vm#kernel-cloud -o target/nix/vm-kernel
 nix build ./vm#vm-tools -o target/nix/vm-tools
-SIDECAR=/path/to/initos.erofs CFS_DIR=/path/to/cas CFS_REF=my.composefs \
-  vm/tests/vmrun_composefs.sh cloud-hypervisor
+vm/tests/vmrun_composefs.sh all
 ```
 
-This smoke test replaces the old echo launchers. It boots the sidecar over
-virtio-blk, composes the metadata disk with shared CAS objects, and asserts that
-the guest reads a file. This mode does **not** enforce verity. The test also
-supports `crosvm` (virtiofs) and `qemu9p` (9p); `fsck.erofs` and `mkfs.erofs`
-must be on `PATH` or in `EROFS_BIN`. Set `CFS_META_FILE=1` to exercise the
-guest loop driver with metadata taken from the same share as the objects.
+`vm/tests/vmrun_composefs.sh` launches VMs through `vm/bin/vrun`
+(`start_composefs` or `start_mounted`) across `cloud-hypervisor`, `crosvm`, or
+`qemu9p` (or `all` to run the same suite once per hypervisor, with TCG fallback for
+QEMU when KVM is unavailable). It boots the sidecar over virtio-blk using
+`bzImage` by default (matching `vm-image`, with `vmlinux` fallback), attaches
+both the read-only workload tree (`cfs` -> `/run/cfs/root`) and a writable state
+share (`state` -> `/x`), and in a single boot runs `vm/tests/guest/init.sh` and
+`vm/tests/guest/run.sh` to verify mountpoints, read-only rootfs and workload
+enforcement, loopback networking, and payload SHA-256 hashes (omitting
+`CFS_DIR`/`CFS_REF`/`CFS_MOUNT` auto-generates a disposable composefs CAS).
+Set `REPACK_INIT_VM=1` (with `fsck.erofs`/`mkfs.erofs` on `PATH` or `EROFS_BIN`)
+to repack `SIDECAR` with local `vm/bin/initos-init-vm` edits, `CFS_META_FILE=1`
+to exercise the guest loop driver, or `MESH=1` to boot `mesh-init` interactively.
 The old mesh-init hardening runner was also retired: it exercised a removed
 supervisor CLI. This composefs smoke test does not replace those policy checks.
 
@@ -141,14 +153,14 @@ export the **resulting mount**, not its lower directory:
 
 ```sh
 SIDECAR=/path/to/initos.erofs CFS_MOUNT=/mnt/verified-tree CFS_PROBE=path/to/file \
-  vm/tests/vmrun_composefs.sh cloud-hypervisor
+  vm/tests/vmrun_composefs.sh all
 ```
 
 The guest sees the tree read-only at `/run/cfs/root`. Its kernel does not verify
 the data: the host enforces verity on the composefs lower. A host-side overlay
 can add or replace files, but those upper-layer bytes are **not** covered by
 the lower's verity guarantees. Prefer a read-only verified view when the guest
-must see only verified files. Run `bash vm/tests/test_host_verity_share.sh`
-as root in a private mount namespace for the disposable ext4/verity test,
-which checks the lower and a host-local upper. It additionally needs the C
-composefs tools, `fsverity`, and e2fsprogs.
+must see only verified files.
+
+CI also runs `vm/tests/check_kernel_config.sh <config>` (built-in kernel
+symbols) alongside `sh -n` / `bash -n` on VM scripts.
