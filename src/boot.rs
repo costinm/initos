@@ -131,6 +131,14 @@ fn root_image_path(
     Ok(requested)
 }
 
+fn valid_mnt_stem(stem: &str) -> bool {
+    !stem.is_empty()
+        && !stem.starts_with('.')
+        && !stem.contains('/')
+        && !stem.contains('\0')
+        && !matches!(stem, "initos" | "firmware" | "modules")
+}
+
 /// Stage the INITOS_IMG root image read-only under /mnt when it did not
 /// win the root mount (a distro ROOTA is the live root). Composefs images
 /// get the full metadata + digest-store overlay view (upperless, ro);
@@ -193,8 +201,22 @@ fn stage_root_image(
         }
     };
 
-    let stem = file_name.trim_end_matches(".composefs");
+    let stem = file_name.strip_suffix(".composefs").unwrap_or(&file_name);
+    if !valid_mnt_stem(stem) {
+        eprintln!(
+            "initos: invalid staged image stem {:?} - skipping staging",
+            stem
+        );
+        return;
+    }
     let target = Path::new(root_mount).join("mnt").join(stem);
+    if target.symlink_metadata().is_ok() {
+        eprintln!(
+            "initos: staged target {} already exists - skipping staging",
+            target.display()
+        );
+        return;
+    }
     let target_str = match target.to_str() {
         Some(s) => s,
         None => return,
@@ -223,9 +245,14 @@ fn stage_root_image(
             if verified_boot { ",verity=require" } else { "" }
         );
         crate::mount::mount_loop_file(&image_file, &meta).and_then(|()| {
-            crate::mount::mount_filesystem_with_options(
+            let res = crate::mount::mount_filesystem_with_options(
                 "overlay", target_str, "overlay", true, &options,
-            )
+            );
+            if res.is_err() {
+                crate::mount::umount_best_effort(&meta);
+                let _ = fs::remove_dir(&meta);
+            }
+            res
         })
     } else {
         crate::mount::mount_loop_file(&image_file, target_str)
@@ -246,8 +273,8 @@ fn stage_root_image(
 
 /// Best-effort: mount any signed composefs image from the OS store's refs
 /// (/z/composefs/images/refs/*.composefs) read-only at /mnt/<stem>. The OS
-/// store is provisioned and signed at staging time (setup-deb /
-/// setup-nixos); boot never mutates it. Non-fatal: a missing, unverified or
+/// store is provisioned and signed externally at image-staging time (for
+/// example by distro helpers); boot never mutates it. Non-fatal: a missing, unverified or
 /// unmountable image only warns. Images already exposed by stage_root_image
 /// (same stem) are skipped.
 fn mount_os_store_images(
@@ -274,17 +301,23 @@ fn mount_os_store_images(
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if !name.ends_with(".composefs") {
+        let Some(stem) = name.strip_suffix(".composefs") else {
             continue; // signature sidecars live next to the images
+        };
+        if !valid_mnt_stem(stem) {
+            eprintln!(
+                "initos: OS store image {} has invalid stem {:?} - skipping",
+                name, stem
+            );
+            continue;
         }
-        let stem = name.trim_end_matches(".composefs").to_string();
         let image = entry.path();
         let image_str = match image.to_str() {
             Some(s) => s.to_string(),
             None => continue,
         };
         let target = format!("{}/mnt/{}", root_mount, stem);
-        if Path::new(&target).exists() {
+        if Path::new(&target).symlink_metadata().is_ok() {
             continue; // already staged under this name
         }
         let meta = format!("{}/mnt/.os-meta/{}", root_mount, stem);
@@ -298,14 +331,18 @@ fn mount_os_store_images(
                 objects_str,
                 if verified_boot { ",verity=require" } else { "" }
             );
-            crate::mount::mount_filesystem_with_options(
+            if let Err(e) = crate::mount::mount_filesystem_with_options(
                 "composefs",
                 &target,
                 "overlay",
                 true,
                 &options,
-            )
-            .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })
+            ) {
+                crate::mount::umount_best_effort(&meta);
+                let _ = fs::remove_dir(&meta);
+                return Err(Box::new(e));
+            }
+            Ok(())
         })();
         match res {
             Ok(()) => eprintln!(
@@ -426,7 +463,7 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
             env::set_var("INITOS_BOOT_PARTITION", part.to_string_lossy().to_string());
         }
 
-        let dev = find_data_device(&data, boot_disk.as_ref().map(|v| &**v))?;
+        let dev = find_data_device(&data, boot_disk.as_ref().map(|v| &**v), verified_boot)?;
         eprintln!("initos: found data device: {:?}", dev);
 
         let state_mount = "/z";
@@ -445,7 +482,10 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
                 None
             }
         };
-        crate::mount::mount_filesystem(dev.to_str().unwrap(), state_mount, "ext4", false)?;
+        let dev_str = dev
+            .to_str()
+            .ok_or_else(|| format!("data device path is not valid UTF-8: {}", dev.display()))?;
+        crate::mount::mount_filesystem(dev_str, state_mount, "ext4", false)?;
         if let Err(e) = boot_log::mounted_state() {
             eprintln!("initos: cannot pin mounted STATE for failure diagnostics: {e}");
         }
@@ -515,10 +555,22 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
             explicit_root,
         );
         if selected_root == Some(root_menu::Selection::Mesh) {
-            return boot_signed_sidecar(state_mount, boot_partition_id, false, &pub_key);
+            return boot_signed_sidecar(
+                state_mount,
+                boot_partition_id,
+                false,
+                verified_boot,
+                &pub_key,
+            );
         }
         if selected_root == Some(root_menu::Selection::Recovery) {
-            return boot_signed_sidecar(state_mount, boot_partition_id, true, &pub_key);
+            return boot_signed_sidecar(
+                state_mount,
+                boot_partition_id,
+                true,
+                verified_boot,
+                &pub_key,
+            );
         }
         let selected_root = match selected_root {
             Some(root_menu::Selection::Root(name)) => Some(name),
@@ -558,10 +610,9 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
         }
         // Distro-independent component access: even when a distro root won
         // (encrypted NixOS/Debian root or a composefs OS image), the signed
-        // boot sidecar is mounted at /mnt/initos so its verified tools are
-        // always reachable, and hosts that do not carry /opt payloads
-        // themselves get them bind-mounted from it.
-        let signed_sidecar_mounted = match mount_sidecar(
+        // boot sidecar is mounted at /mnt/initos so its tools remain
+        // reachable without initrd patching distro unit files.
+        if let Err(e) = mount_sidecar(
             state_mount,
             root_mount,
             root_image.as_deref(),
@@ -569,12 +620,8 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
             boot_partition_id,
             &pub_key,
         ) {
-            Ok(verified) => verified,
-            Err(e) => {
-                eprintln!("initos: boot sidecar not available (continuing): {}", e);
-                false
-            }
-        };
+            eprintln!("initos: boot sidecar not available (continuing): {}", e);
+        }
         // ROOTA hosts: make the INITOS_IMG payload visible at /mnt/<stem>
         // for the machine-local init script to inspect, chroot or cut over.
         stage_root_image(
@@ -595,9 +642,6 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
         let init = select_init(state_mount, root_mount, boot_partition_id)?;
         if init.systemd {
             boot_handoff::prepare_environment(Path::new(root_mount))?;
-            if let Err(e) = boot_handoff::link_mesh_unit(Path::new(root_mount), signed_sidecar_mounted) {
-                eprintln!("initos: optional mesh unit not linked: {e}; read-only roots must prepackage unit links");
-            }
         }
         eprintln!(
             "initos: switching root to {} init={} args={:?}",
@@ -611,22 +655,30 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("initos: boot failed: {}", e);
         boot_log::save_failure();
         if allow_dev_fallback(verified_boot_mode.get()) {
-            let dev_init_path = "/opt/busybox/bin/sh";
+            let primary = select_dev_emergency_shell(Path::new("/"));
             let boot_error = e.to_string().replace('\0', "\\0");
             env::set_var("INITOS_BOOT_ERROR", &boot_error);
             eprintln!(
                 "initos: executing insecure emergency shell: {} error={}",
-                dev_init_path, boot_error
+                primary, boot_error
             );
-            let init_c = std::ffi::CString::new(dev_init_path).unwrap();
             let interactive = std::ffi::CString::new("-i").unwrap();
-            let argv = [init_c.as_ptr(), interactive.as_ptr(), std::ptr::null()];
-            unsafe { libc::execv(init_c.as_ptr(), argv.as_ptr()) };
+            for dev_init_path in std::iter::once(primary).chain(
+                DEV_EMERGENCY_SHELLS
+                    .iter()
+                    .copied()
+                    .filter(|&p| p != primary),
+            ) {
+                let init_c = std::ffi::CString::new(dev_init_path).unwrap();
+                let argv = [init_c.as_ptr(), interactive.as_ptr(), std::ptr::null()];
+                unsafe { libc::execv(init_c.as_ptr(), argv.as_ptr()) };
 
-            eprintln!(
-                "initos: failed to exec dev init fallback: {}",
-                std::io::Error::last_os_error()
-            );
+                eprintln!(
+                    "initos: failed to exec dev init fallback {}: {}",
+                    dev_init_path,
+                    std::io::Error::last_os_error()
+                );
+            }
             process::exit(1);
         } else {
             eprintln!(
@@ -639,6 +691,23 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+const DEV_EMERGENCY_SHELLS: [&str; 3] = [
+    "/opt/busybox/bin/sh",
+    "/mnt/initos/opt/busybox/bin/sh",
+    "/bin/sh",
+];
+
+fn select_dev_emergency_shell(root: &Path) -> &'static str {
+    DEV_EMERGENCY_SHELLS
+        .iter()
+        .copied()
+        .find(|cand| {
+            let path = root.join(cand.trim_start_matches('/'));
+            path.metadata().is_ok_and(|m| m.is_file()) && is_executable(&path)
+        })
+        .unwrap_or(DEV_EMERGENCY_SHELLS[0])
 }
 
 fn make_boot_mounts_private() -> std::io::Result<()> {
@@ -660,29 +729,38 @@ fn boot_locked_state_rescue(
     boot_partition_id: Option<u32>,
     pub_key: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    boot_signed_sidecar(state_mount, boot_partition_id, true, pub_key)
+    boot_signed_sidecar(state_mount, boot_partition_id, true, true, pub_key)
 }
 
 fn boot_signed_sidecar(
     state_mount: &str,
     boot_partition_id: Option<u32>,
     recovery: bool,
+    verified_boot: bool,
     pub_key: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    boot_signed_sidecar_at(state_mount, boot_partition_id, recovery, "/sysroot", pub_key)
+    boot_signed_sidecar_at(
+        state_mount,
+        boot_partition_id,
+        recovery,
+        verified_boot,
+        "/sysroot",
+        pub_key,
+    )
 }
 
 fn boot_signed_sidecar_at(
     state_mount: &str,
     boot_partition_id: Option<u32>,
     recovery: bool,
+    verified_boot: bool,
     root: &str,
     pub_key: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let image = find_host_image(state_mount, "initos.erofs", boot_partition_id, true)?
+    let image = find_host_image(state_mount, "initos.erofs", boot_partition_id, verified_boot)?
         .ok_or("no signed sidecar available for recovery or mesh boot")?;
     let image = image.to_str().ok_or("invalid sidecar path")?;
-    let image_file = verify_image_trusted_open(image, pub_key, true)?;
+    let image_file = verify_image_trusted_open(image, pub_key, verified_boot)?;
     crate::mount::mount_loop_file(&image_file, root)?;
     crate::mount::bind_mount(state_mount, &format!("{root}/z"))?;
     mount_system_filesystems(root)?;
@@ -695,13 +773,10 @@ fn boot_signed_sidecar_at(
         // /nix mountpoints. These conveniences must not prevent mesh PID 1.
         bind_encrypted_state_paths(state_mount, root);
     }
-    // Recovery networking needs the same verified kernel modules and firmware
-    // as a normal boot. The boot CAS must be prepared before any
-    // verity=require mount; the same active-slot and signature gates apply.
-    if let Err(e) = crate::verity::prepare_boot_store(&boot_objects(state_mount)) {
-        eprintln!("initos: boot store preparation failed (continuing): {}", e);
-    }
-    if let Err(e) = mount_host_images(state_mount, root, true, boot_partition_id, pub_key) {
+    // Recovery networking needs the same kernel modules and firmware policy as
+    // normal boot; cmd_boot already ran prepare_boot_store right after STATE mount.
+    if let Err(e) = mount_host_images(state_mount, root, verified_boot, boot_partition_id, pub_key)
+    {
         eprintln!(
             "initos: rescue module/firmware mounts failed (continuing; network recovery may lack drivers - do not assume SSH works): {}",
             e
@@ -758,54 +833,104 @@ fn fallback_boot_disk_part1(
     }
 }
 
-fn find_data_device(label: &str, boot_disk: Option<&Path>) -> io::Result<PathBuf> {
-    let deadline = Instant::now() + Duration::from_secs(20);
+fn find_data_device_with<FB, FG, FF>(
+    boot_disk_budget: Duration,
+    total_budget: Duration,
+    poll_interval: Duration,
+    has_boot_disk: bool,
+    verified_boot: bool,
+    mut probe_boot_disk: FB,
+    mut probe_global: FG,
+    mut probe_fallback_part1: FF,
+) -> io::Result<PathBuf>
+where
+    FB: FnMut() -> io::Result<Option<PathBuf>>,
+    FG: FnMut() -> io::Result<PathBuf>,
+    FF: FnMut() -> io::Result<Option<PathBuf>>,
+{
+    let start = Instant::now();
+    let total_deadline = start + total_budget;
+    let boot_disk_deadline = std::cmp::min(start + boot_disk_budget, total_deadline);
 
-    // Strategy 1: Look for labeled partition on the boot disk
-    if let Some(disk) = boot_disk {
-        eprintln!(
-            "initos: searching for {} on boot disk {}",
-            label,
-            disk.display()
-        );
+    // Strategy 1: Bounded sub-budget on the boot disk so Strategy 2 still has
+    // time to locate STATE elsewhere.
+    if has_boot_disk {
         loop {
-            if Instant::now() >= deadline {
+            match probe_boot_disk() {
+                Ok(Some(dev)) => return Ok(dev),
+                Ok(None) => {}
+                Err(e) => eprintln!("initos: error scanning boot disk: {}", e),
+            }
+            let now = Instant::now();
+            if now >= boot_disk_deadline {
                 break;
             }
-            match crate::mount::find_partition_on_disk_by_label(disk, label) {
-                Ok(Some(dev)) => {
-                    eprintln!("initos: found {} on boot disk: {:?}", label, dev);
-                    return Ok(dev);
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    eprintln!("initos: error scanning boot disk for {}: {}", label, e);
-                }
-            }
-            thread::sleep(Duration::from_millis(500));
+            thread::sleep(std::cmp::min(poll_interval, boot_disk_deadline - now));
         }
     }
 
-    // Strategy 2: Global search for labeled partition (existing behavior)
-    eprintln!("initos: waiting for {} data device (global search)", label);
+    // Strategy 2: Global search for labeled partition (and re-check boot disk
+    // in case it finished enumerating later within the total deadline).
     loop {
-        match crate::mount::find_partition_by_label(label) {
+        if has_boot_disk {
+            match probe_boot_disk() {
+                Ok(Some(dev)) => return Ok(dev),
+                Ok(None) => {}
+                Err(e) => eprintln!("initos: error scanning boot disk: {}", e),
+            }
+        }
+        match probe_global() {
             Ok(dev) => return Ok(dev),
             Err(e) => {
-                if Instant::now() < deadline {
-                    thread::sleep(Duration::from_secs(1));
-                    if Instant::now() < deadline {
-                        continue;
-                    }
+                let now = Instant::now();
+                if now < total_deadline {
+                    thread::sleep(std::cmp::min(poll_interval, total_deadline - now));
+                    continue;
                 }
-                // Strategy 3: Fall back to partition 1 on boot disk if it's ext4
-                if let Some(part1) = fallback_boot_disk_part1(label, boot_disk)? {
+                // Strategy 3: Unlabelled partition 1 fallback is dev-mode only.
+                if verified_boot {
+                    eprintln!(
+                        "initos: verified_boot=true, refusing unlabelled partition 1 fallback"
+                    );
+                    return Err(e);
+                }
+                if let Some(part1) = probe_fallback_part1()? {
                     return Ok(part1);
                 }
                 return Err(e);
             }
         }
     }
+}
+
+fn find_data_device(label: &str, boot_disk: Option<&Path>, verified_boot: bool) -> io::Result<PathBuf> {
+    if let Some(disk) = boot_disk {
+        eprintln!(
+            "initos: searching for {} on boot disk {}",
+            label,
+            disk.display()
+        );
+    }
+    let mut logged_global = false;
+    find_data_device_with(
+        Duration::from_secs(5),
+        Duration::from_secs(20),
+        Duration::from_millis(500),
+        boot_disk.is_some(),
+        verified_boot,
+        || match boot_disk {
+            Some(disk) => crate::mount::find_partition_on_disk_by_label(disk, label),
+            None => Ok(None),
+        },
+        || {
+            if !logged_global {
+                eprintln!("initos: waiting for {} data device (global search)", label);
+                logged_global = true;
+            }
+            crate::mount::find_partition_by_label(label)
+        },
+        || fallback_boot_disk_part1(label, boot_disk),
+    )
 }
 
 /// Mounts the root filesystem at `root_mount`. Returns `Some(path)` when
@@ -974,6 +1099,20 @@ mod root_backend_tests {
     }
 }
 
+fn prepare_persistent_composefs_rw(persistent: &Path) -> io::Result<String> {
+    fs::create_dir_all(persistent.join("upper"))?;
+    fs::create_dir_all(persistent.join("work"))?;
+    persistent
+        .to_str()
+        .map(str::to_string)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("path is not valid UTF-8: {}", persistent.display()),
+            )
+        })
+}
+
 fn mount_composefs_root(
     image_str: &str,
     root_mount: &str,
@@ -996,60 +1135,69 @@ fn mount_composefs_root(
     let image_file = verify_image_trusted_open(image_str, pub_key, verified_boot)?;
     // The boot CAS was prepared before root selection (or by import).
 
-    // Persistent writable upper on the unlocked state: /z/c/roots/<stem>/rw
-    // (<stem> from the metadata image name: debian.composefs ->
-    // /z/c/roots/debian/rw). Writes survive reboots and image swaps
-    // (the lower is replaceable; the state is not). No /c (stateless dev
-    // boot) -> volatile tmpfs upper, never block the boot itself.
-    let meta = format!("{}/.initos-root-meta", root_mount);
+    // Stage metadata and volatile rw helpers beside root_mount rather than
+    // underneath it so switching into the overlay never hides submounts.
+    let stage_parent = Path::new(root_mount).parent().unwrap_or_else(|| Path::new("/"));
+    let meta_path = stage_parent.join(".initos-root-meta");
+    let meta = meta_path
+        .to_str()
+        .ok_or_else(|| format!("path is not valid UTF-8: {}", meta_path.display()))?
+        .to_string();
     let stem = Path::new(image_str)
         .file_name()
         .and_then(|n| n.to_str())
-        .map(|n| n.trim_end_matches(".composefs").to_string())
+        .map(|n| n.strip_suffix(".composefs").unwrap_or(n).to_string())
         .unwrap_or_else(|| "root".to_string());
     let persistent = Path::new(state_mount)
         .join("c/roots")
         .join(&stem)
         .join("rw");
-    // Only persist writes inside the unlocked fscrypt subtree. If the host
-    // has no /c (USB/stateless boot), do not accidentally create an
-    // unencrypted /z/c tree; use a volatile upper instead.
-    let rw = if crate::state::c_is_unlocked(&Path::new(state_mount).join("c")) {
-        match (
-            fs::create_dir_all(persistent.join("upper")),
-            fs::create_dir_all(persistent.join("work")),
-        ) {
-            (Ok(_), Ok(_)) => {
-                let p = persistent
-                    .to_str()
-                    .ok_or_else(|| format!("path is not valid UTF-8: {}", persistent.display()))?;
-                eprintln!("initos: composefs root upper persistent at {}", p);
-                p.to_string()
-            }
-            _ => {
-                let tmp = format!("{}/.initos-root-rw", root_mount);
-                crate::mount::mount_filesystem("tmpfs", &tmp, "tmpfs", false)?;
-                fs::create_dir_all(format!("{}/upper", tmp))?;
-                fs::create_dir_all(format!("{}/work", tmp))?;
-                eprintln!(
-                    "initos: no writable state at {} - volatile tmpfs upper",
-                    persistent.display()
-                );
-                tmp
-            }
-        }
+    // Only persist writes inside the unlocked fscrypt subtree. When /c is
+    // unlocked, failing to prepare persistent upper/work must fail closed
+    // instead of silently switching to volatile tmpfs.
+    let (rw, mounted_tmpfs) = if crate::state::c_is_unlocked(&Path::new(state_mount).join("c")) {
+        let rw = prepare_persistent_composefs_rw(&persistent).map_err(|e| {
+            format!(
+                "failed to prepare persistent composefs rw dir {}: {}",
+                persistent.display(),
+                e
+            )
+        })?;
+        eprintln!("initos: composefs root upper persistent at {}", rw);
+        (rw, None)
     } else {
-        let tmp = format!("{}/.initos-root-rw", root_mount);
-        crate::mount::mount_filesystem("tmpfs", &tmp, "tmpfs", false)?;
-        fs::create_dir_all(format!("{}/upper", tmp))?;
-        fs::create_dir_all(format!("{}/work", tmp))?;
+        let tmp_path = stage_parent.join(".initos-root-rw");
+        let tmp = tmp_path
+            .to_str()
+            .ok_or_else(|| format!("path is not valid UTF-8: {}", tmp_path.display()))?
+            .to_string();
+        crate::mount::mount_filesystem_with_flags(
+            "tmpfs",
+            &tmp,
+            "tmpfs",
+            libc::MS_NOSUID | libc::MS_NODEV,
+            Some("mode=0755"),
+        )?;
+        if let Err(e) = fs::create_dir_all(format!("{}/upper", tmp))
+            .and_then(|()| fs::create_dir_all(format!("{}/work", tmp)))
+        {
+            crate::mount::umount_best_effort(&tmp);
+            let _ = fs::remove_dir(&tmp);
+            return Err(e.into());
+        }
         eprintln!(
             "initos: /c is not unlocked; volatile tmpfs upper (persistent path {})",
             persistent.display()
         );
-        tmp
+        (tmp.clone(), Some(tmp))
     };
-    crate::mount::mount_loop_file(&image_file, &meta)?;
+    if let Err(e) = crate::mount::mount_loop_file(&image_file, &meta) {
+        if let Some(ref tmp) = mounted_tmpfs {
+            crate::mount::umount_best_effort(tmp);
+            let _ = fs::remove_dir(tmp);
+        }
+        return Err(e.into());
+    }
 
     let options = format!(
         "metacopy=on,redirect_dir=on,xino=auto,lowerdir={}::{},upperdir={}/upper,workdir={}/work{}",
@@ -1059,13 +1207,21 @@ fn mount_composefs_root(
         rw,
         if verified_boot { ",verity=require" } else { "" }
     );
-    crate::mount::mount_filesystem_with_options(
+    if let Err(e) = crate::mount::mount_filesystem_with_options(
         "initos-composefs-root",
         root_mount,
         "overlay",
         false,
         &options,
-    )?;
+    ) {
+        crate::mount::umount_best_effort(&meta);
+        let _ = fs::remove_dir(&meta);
+        if let Some(ref tmp) = mounted_tmpfs {
+            crate::mount::umount_best_effort(tmp);
+            let _ = fs::remove_dir(tmp);
+        }
+        return Err(e.into());
+    }
     eprintln!(
         "initos: mounted composefs root {} (objects {}, verity={})",
         image_str, objects_str, verified_boot
@@ -1073,19 +1229,16 @@ fn mount_composefs_root(
     Ok(())
 }
 
-/// Always surface the signed boot sidecar (initos.erofs: the initos CLI,
-/// sidecar scripts, busybox, the mesh stack, boot units under
-/// /opt/initos/lib/systemd/system) by mounting it at <root>/mnt/initos -
-/// even when a distro root won switch_root, so hosts never need to bake
-/// these components into their own images. A missing sidecar image only
-/// warns (dev environments vary); a corrupt one fails the boot exactly
-/// like any other payload under Secure Boot (verify_image_trusted).
+/// Surface the optional boot sidecar (`initos.erofs`) read-only at
+/// `<root>/mnt/initos` when present so recovery and optional `mesh-init`
+/// tools remain available regardless of rootfs. A missing sidecar image only
+/// warns; enabling `mesh-init.service` is handled offline by distro setup or
+/// configuration, never by patching `/etc/systemd/system` in initrd.
 ///
-/// Then each /mnt/initos/opt/<pkg> is bound into <root>/opt/<pkg> for
+/// Then each `/mnt/initos/opt/<pkg>` is bound into `<root>/opt/<pkg>` for
 /// roots that do not carry it themselves (missing or empty dir). A distro
-/// copy wins untouched; a NixOS root (has /nix/store) skips the binds
-/// entirely - its activation script owns /opt/initos and /opt/busybox and
-/// would fight the mounts - the /mnt/initos view alone is what it needs.
+/// copy wins untouched; a NixOS root skips `/opt` binds entirely because its
+/// activation owns `/opt` and uses `/mnt/initos` directly.
 fn mount_sidecar(
     state_mount: &str,
     root_mount: &str,
@@ -1093,7 +1246,7 @@ fn mount_sidecar(
     verified_boot: bool,
     boot_partition_id: Option<u32>,
     pub_key: &str,
-) -> Result<bool, Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let sidecar = match find_host_image(
         state_mount,
         "initos.erofs",
@@ -1105,7 +1258,7 @@ fn mount_sidecar(
             eprintln!(
                 "initos: boot sidecar initos.erofs not found - continuing without /mnt/initos"
             );
-            return Ok(false);
+            return Ok(());
         }
     };
     let sidecar_str = sidecar
@@ -1114,7 +1267,7 @@ fn mount_sidecar(
     let sidecar_file = verify_image_trusted_open(sidecar_str, pub_key, verified_boot)?;
     if root_image == Some(sidecar.as_path()) {
         // The root IS the sidecar image; it is already mounted whole.
-        return Ok(false);
+        return Ok(());
     }
     let target = Path::new(root_mount).join("mnt/initos");
     // Do not mount through a distro-controlled alias or an old lookup path.
@@ -1131,12 +1284,10 @@ fn mount_sidecar(
         sidecar.display(),
         target_str
     );
-    // /opt enrichment is optional and can fail on a read-only distro. That
-    // must not discard proof that the signed /mnt/initos mount succeeded.
     if let Err(e) = bind_sidecar_opt(root_mount, &target) {
         eprintln!("initos: sidecar /opt binds incomplete (continuing): {e}");
     }
-    Ok(verified_boot)
+    Ok(())
 }
 
 fn is_nixos_managed_root(root: &Path) -> bool {
@@ -1274,6 +1425,54 @@ pub fn detect_verified_boot_strict() -> Result<bool, Box<dyn std::error::Error>>
     Ok(enabled)
 }
 
+fn run_host_image_steps<MF, MM, BF, BM, E1, E2, E3, E4>(
+    mount_fw: MF,
+    mount_mods: MM,
+    bind_fw: BF,
+    bind_mods: BM,
+) -> Result<(), String>
+where
+    MF: FnOnce() -> Result<(), E1>,
+    MM: FnOnce() -> Result<(), E2>,
+    BF: FnOnce() -> Result<(), E3>,
+    BM: FnOnce() -> Result<(), E4>,
+    E1: std::fmt::Display,
+    E2: std::fmt::Display,
+    E3: std::fmt::Display,
+    E4: std::fmt::Display,
+{
+    let mut errors = Vec::new();
+    let fw_ok = match mount_fw() {
+        Ok(()) => true,
+        Err(e) => {
+            errors.push(format!("firmware mount: {e}"));
+            false
+        }
+    };
+    let mods_ok = match mount_mods() {
+        Ok(()) => true,
+        Err(e) => {
+            errors.push(format!("modules mount: {e}"));
+            false
+        }
+    };
+    if fw_ok {
+        if let Err(e) = bind_fw() {
+            errors.push(format!("firmware bind: {e}"));
+        }
+    }
+    if mods_ok {
+        if let Err(e) = bind_mods() {
+            errors.push(format!("modules bind: {e}"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
 fn mount_host_images(
     state_mount: &str,
     root_mount: &str,
@@ -1285,7 +1484,13 @@ fn mount_host_images(
     let root_mnt_str = root_mnt
         .to_str()
         .ok_or_else(|| format!("path is not valid UTF-8: {}", root_mnt.display()))?;
-    crate::mount::mount_filesystem("tmpfs", root_mnt_str, "tmpfs", false)?;
+    crate::mount::mount_filesystem_with_flags(
+        "tmpfs",
+        root_mnt_str,
+        "tmpfs",
+        libc::MS_NOSUID | libc::MS_NODEV,
+        Some("mode=0755"),
+    )?;
 
     // The slot id (from BootCurrent/Boot####) only selects the per-slot
     // image directory. Fallback boots (firmware default path, qemu's
@@ -1297,48 +1502,54 @@ fn mount_host_images(
     if slot.is_none() {
         eprintln!("initos: no boot partition id - using slotless default image paths");
     }
-    if let Err(composefs_error) =
-        mount_slot_composefs_firmware(state_mount, root_mount, slot, verified_boot, pub_key)
-    {
-        if verified_boot {
-            return Err(composefs_error);
-        }
-        let Some(development_tree) =
-            boot_image_candidates(state_mount, "firmware-objects/current", slot)
-                .into_iter()
-                .find(|p| p.is_dir())
-        else {
-            return Err(composefs_error);
-        };
-        let target = Path::new(root_mount).join("mnt/firmware");
-        let source_str = development_tree
-            .to_str()
-            .ok_or_else(|| format!("path is not valid UTF-8: {}", development_tree.display()))?;
-        let target_str = target
-            .to_str()
-            .ok_or_else(|| format!("path is not valid UTF-8: {}", target.display()))?;
-        eprintln!(
-            "initos: composefs unavailable in development mode ({}); binding firmware tree {}",
-            composefs_error,
-            development_tree.display()
-        );
-        crate::mount::bind_mount(source_str, target_str)?;
-    }
 
-    let kernel = kernel_release()?;
-    let modules = format!("modules-{}.erofs", kernel);
-    let modules_target = format!("mnt/modules/{}", kernel);
-    mount_host_image(
-        state_mount,
-        root_mount,
-        &modules,
-        &modules_target,
-        verified_boot,
-        boot_partition_id,
-        pub_key,
-    )?;
-    bind_host_image_mounts(root_mount)?;
-    Ok(())
+    run_host_image_steps(
+        || {
+            mount_slot_composefs_firmware(state_mount, root_mount, slot, verified_boot, pub_key)
+                .or_else(|composefs_error| {
+                    if verified_boot {
+                        return Err(composefs_error);
+                    }
+                    let Some(development_tree) =
+                        boot_image_candidates(state_mount, "firmware-objects/current", slot)
+                            .into_iter()
+                            .find(|p| p.is_dir())
+                    else {
+                        return Err(composefs_error);
+                    };
+                    let target = Path::new(root_mount).join("mnt/firmware");
+                    let source_str = development_tree.to_str().ok_or_else(|| {
+                        format!("path is not valid UTF-8: {}", development_tree.display())
+                    })?;
+                    let target_str = target.to_str().ok_or_else(|| {
+                        format!("path is not valid UTF-8: {}", target.display())
+                    })?;
+                    eprintln!(
+                        "initos: composefs unavailable in development mode ({}); binding firmware tree {}",
+                        composefs_error,
+                        development_tree.display()
+                    );
+                    crate::mount::bind_mount(source_str, target_str).map_err(Into::into)
+                })
+        },
+        || -> Result<(), Box<dyn std::error::Error>> {
+            let kernel = kernel_release()?;
+            let modules = format!("modules-{}.erofs", kernel);
+            let modules_target = format!("mnt/modules/{}", kernel);
+            mount_host_image(
+                state_mount,
+                root_mount,
+                &modules,
+                &modules_target,
+                verified_boot,
+                boot_partition_id,
+                pub_key,
+            )
+        },
+        || bind_if_root_dir_exists(root_mount, "mnt/firmware", "lib/firmware"),
+        || bind_if_root_dir_exists(root_mount, "mnt/modules", "lib/modules"),
+    )
+    .map_err(Into::into)
 }
 
 fn mount_slot_composefs_firmware(
@@ -1387,13 +1598,17 @@ fn mount_slot_composefs_firmware(
             metadata_str, objects_str
         )
     };
-    crate::mount::mount_filesystem_with_options(
+    if let Err(e) = crate::mount::mount_filesystem_with_options(
         "composefs",
         target_str,
         "overlay",
         true,
         &options,
-    )?;
+    ) {
+        crate::mount::umount_best_effort(metadata_str);
+        let _ = fs::remove_dir(&metadata);
+        return Err(Box::new(e));
+    }
     eprintln!(
         "initos: mounted slot {:?} composefs firmware {} using objects {}",
         slot,
@@ -1502,18 +1717,15 @@ fn bind_if_both_dirs_exist(source: &Path, target: &Path) -> Result<(), Box<dyn s
     Ok(())
 }
 
-fn bind_host_image_mounts(root_mount: &str) -> Result<(), Box<dyn std::error::Error>> {
-    bind_if_root_dir_exists(root_mount, "mnt/firmware", "lib/firmware")?;
-    bind_if_root_dir_exists(root_mount, "mnt/modules", "lib/modules")?;
-    Ok(())
-}
-
 fn bind_if_root_dir_exists(
     root_mount: &str,
     source_rel: &str,
     target_rel: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let source = Path::new(root_mount).join(source_rel);
+    if !source.is_dir() {
+        return Ok(());
+    }
     let target = boot_handoff::resolve(Path::new(root_mount), target_rel)?;
 
     if !target.is_dir() {
@@ -1611,6 +1823,27 @@ fn mount_pseudo_in_root(
     Ok(())
 }
 
+fn system_fs_mount_spec(
+    target_rel: &str,
+    fs_type: &str,
+) -> (libc::c_ulong, Option<&'static str>) {
+    match (target_rel, fs_type) {
+        ("dev/pts", "devpts") => (
+            libc::MS_NOSUID | libc::MS_NOEXEC,
+            Some("gid=5,mode=620,ptmxmode=0666"),
+        ),
+        ("dev/shm", "tmpfs") => (
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            Some("mode=1777"),
+        ),
+        ("run", "tmpfs") => (libc::MS_NOSUID | libc::MS_NODEV, Some("mode=0755")),
+        ("tmp", "tmpfs") => (libc::MS_NOSUID | libc::MS_NODEV, Some("mode=1777")),
+        ("home", "tmpfs") => (libc::MS_NOSUID | libc::MS_NODEV, Some("mode=0755")),
+        ("sys/fs/cgroup", "cgroup2") => (libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC, None),
+        _ => (0, None),
+    }
+}
+
 fn mount_fs_in_root(
     root_mount: &str,
     source: &str,
@@ -1622,14 +1855,8 @@ fn mount_fs_in_root(
         .to_str()
         .ok_or_else(|| format!("path is not valid UTF-8: {}", target.display()))?;
     eprintln!("initos: mounting {} at {}", fs_type, target.display());
-    if fs_type == "tmpfs" && target_rel == "run" {
-        // tmpfs defaults to 1777; /run is a trusted runtime parent, not /tmp.
-        crate::mount::mount_filesystem_with_options(
-            source, target_str, fs_type, false, "mode=0755",
-        )?;
-    } else {
-        crate::mount::mount_filesystem(source, target_str, fs_type, false)?;
-    }
+    let (flags, options) = system_fs_mount_spec(target_rel, fs_type);
+    crate::mount::mount_filesystem_with_flags(source, target_str, fs_type, flags, options)?;
     Ok(())
 }
 
@@ -2313,5 +2540,180 @@ mod tests {
                 "flat registration must ignore legacy <part-id>/ROOTA nesting"
             );
         }
+    }
+
+    #[test]
+    fn find_data_device_with_bounds_strategy1_and_guards_fallback() {
+        let mut boot_calls = 0usize;
+        let mut global_calls = 0usize;
+        let mut fallback_calls = 0usize;
+        let dev = find_data_device_with(
+            Duration::from_millis(10),
+            Duration::from_millis(60),
+            Duration::from_millis(5),
+            true,
+            true,
+            || {
+                boot_calls += 1;
+                Ok(None)
+            },
+            || {
+                global_calls += 1;
+                Ok(PathBuf::from("/dev/vda2"))
+            },
+            || {
+                fallback_calls += 1;
+                Ok(Some(PathBuf::from("/dev/sda1")))
+            },
+        )
+        .unwrap();
+        assert_eq!(dev, PathBuf::from("/dev/vda2"));
+        assert!(boot_calls >= 1);
+        assert_eq!(global_calls, 1);
+        assert_eq!(fallback_calls, 0);
+
+        // Verified boot refuses unlabelled part1 fallback after Strategy 2 fails.
+        let mut fb_verified = 0usize;
+        assert!(find_data_device_with(
+            Duration::from_millis(1),
+            Duration::from_millis(2),
+            Duration::from_millis(1),
+            true,
+            true,
+            || Ok(None),
+            || Err(io::Error::new(io::ErrorKind::NotFound, "no label")),
+            || {
+                fb_verified += 1;
+                Ok(Some(PathBuf::from("/dev/sda1")))
+            },
+        )
+        .is_err());
+        assert_eq!(fb_verified, 0);
+
+        // Dev mode allows Strategy 3 fallback.
+        let part1 = find_data_device_with(
+            Duration::from_millis(1),
+            Duration::from_millis(2),
+            Duration::from_millis(1),
+            true,
+            false,
+            || Ok(None),
+            || Err(io::Error::new(io::ErrorKind::NotFound, "no label")),
+            || Ok(Some(PathBuf::from("/dev/sda1"))),
+        )
+        .unwrap();
+        assert_eq!(part1, PathBuf::from("/dev/sda1"));
+    }
+
+    #[test]
+    fn host_image_steps_continue_modules_when_firmware_fails() {
+        let mut mounted_mods = false;
+        let mut bound_fw = false;
+        let mut bound_mods = false;
+        let err = run_host_image_steps(
+            || Err("missing firmware"),
+            || {
+                mounted_mods = true;
+                Ok::<(), &str>(())
+            },
+            || {
+                bound_fw = true;
+                Ok::<(), &str>(())
+            },
+            || {
+                bound_mods = true;
+                Ok::<(), &str>(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("missing firmware"), "{err}");
+        assert!(!bound_fw);
+        assert!(mounted_mods);
+        assert!(bound_mods);
+    }
+
+    #[test]
+    fn composefs_mnt_stem_and_persistent_rw_checks() {
+        for bad in ["", ".", "..", ".hidden", "a/b", "a\0b", "initos", "firmware", "modules"] {
+            assert!(!valid_mnt_stem(bad), "{bad:?}");
+        }
+        for good in ["debian", "nixos", "root-a"] {
+            assert!(valid_mnt_stem(good), "{good:?}");
+        }
+
+        let dir = tempdir().unwrap();
+        let good_rw = dir.path().join("good/rw");
+        assert_eq!(
+            prepare_persistent_composefs_rw(&good_rw).unwrap(),
+            good_rw.to_str().unwrap()
+        );
+        assert!(good_rw.join("upper").is_dir());
+        assert!(good_rw.join("work").is_dir());
+
+        let blocked = dir.path().join("blocked");
+        fs::write(&blocked, b"file").unwrap();
+        assert!(prepare_persistent_composefs_rw(&blocked.join("rw")).is_err());
+    }
+
+    #[test]
+    fn system_fs_mount_specs_apply_expected_flags_and_modes() {
+        assert_eq!(
+            system_fs_mount_spec("dev/pts", "devpts"),
+            (
+                libc::MS_NOSUID | libc::MS_NOEXEC,
+                Some("gid=5,mode=620,ptmxmode=0666")
+            )
+        );
+        assert_eq!(
+            system_fs_mount_spec("dev/shm", "tmpfs"),
+            (
+                libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                Some("mode=1777")
+            )
+        );
+        assert_eq!(
+            system_fs_mount_spec("run", "tmpfs"),
+            (libc::MS_NOSUID | libc::MS_NODEV, Some("mode=0755"))
+        );
+        assert_eq!(
+            system_fs_mount_spec("tmp", "tmpfs"),
+            (libc::MS_NOSUID | libc::MS_NODEV, Some("mode=1777"))
+        );
+        assert_eq!(
+            system_fs_mount_spec("home", "tmpfs"),
+            (libc::MS_NOSUID | libc::MS_NODEV, Some("mode=0755"))
+        );
+        assert_eq!(
+            system_fs_mount_spec("sys/fs/cgroup", "cgroup2"),
+            (libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC, None)
+        );
+    }
+
+    #[test]
+    fn select_dev_emergency_shell_prefers_initrd_then_sidecar_then_distro() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        assert_eq!(select_dev_emergency_shell(dir.path()), "/opt/busybox/bin/sh");
+
+        let distro = dir.path().join("bin/sh");
+        fs::create_dir_all(distro.parent().unwrap()).unwrap();
+        fs::write(&distro, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&distro, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(select_dev_emergency_shell(dir.path()), "/bin/sh");
+
+        let sidecar = dir.path().join("mnt/initos/opt/busybox/bin/sh");
+        fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+        fs::write(&sidecar, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            select_dev_emergency_shell(dir.path()),
+            "/mnt/initos/opt/busybox/bin/sh"
+        );
+
+        let initrd = dir.path().join("opt/busybox/bin/sh");
+        fs::create_dir_all(initrd.parent().unwrap()).unwrap();
+        fs::write(&initrd, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&initrd, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(select_dev_emergency_shell(dir.path()), "/opt/busybox/bin/sh");
     }
 }

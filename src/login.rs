@@ -1,8 +1,8 @@
 //! Password-authenticated console login for root recovery and `--user NAME|UID`.
 //!
 //! Does not read `/etc/passwd` or `/etc/group`: built-in account names, UIDs,
-//! primary GIDs, homes, and supplementary GIDs matching
-//! `examples/etc/nixos/configuration.nix` and `sidecar/bin/setup-deb` are
+//! primary GIDs, homes, and supplementary GIDs matching the reference examples
+//! `examples/etc/nixos/configuration.nix` and `examples/bin/setup-deb` are
 //! embedded here, and arbitrary numeric UIDs are accepted directly (`uid == gid`).
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
@@ -42,8 +42,11 @@ pub(crate) fn parse_console_login_args(args: &[String]) -> Result<ConsoleLoginAr
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--user" => {
+                if user.is_some() {
+                    return Err("console-login: --user specified more than once".into());
+                }
                 let name = it.next().ok_or("console-login: --user requires a user name")?;
-                if name.starts_with("--") {
+                if name.is_empty() || name.starts_with('-') {
                     return Err(format!("console-login: invalid --user value: {name}").into());
                 }
                 user = Some(name.clone());
@@ -70,9 +73,10 @@ struct BuiltinAccount {
     extra_gids: &'static [u32],
 }
 
-/// Built-in identities aligned with `examples/etc/nixos/configuration.nix`
-/// (NixOS `ids.nix`: wheel=1, audio=17, video=26, networkmanager=57, users=100,
-/// input=174, render=303) and `sidecar/bin/setup-deb`.
+/// Built-in identities matching the optional reference examples
+/// `examples/etc/nixos/configuration.nix` (NixOS `ids.nix`: wheel=1, audio=17,
+/// video=26, networkmanager=57, users=100, input=174, render=303) and
+/// `examples/bin/setup-deb`.
 const BUILTIN_ACCOUNTS: &[BuiltinAccount] = &[
     BuiltinAccount {
         name: "root",
@@ -405,11 +409,12 @@ fn prepare_user_home(record: &mut UserRecord) -> Result<()> {
     Ok(())
 }
 
-fn configure_user_shell(
+fn configure_user_shell_with_cwd(
     command: &mut std::process::Command,
     record: &UserRecord,
     inherited_path: Option<&str>,
     runtime_setup: Result<()>,
+    set_cwd: bool,
 ) -> Result<()> {
     if !Path::new(&record.home).is_absolute() {
         return Err("console-login: user home must be absolute (no root fallback)".into());
@@ -419,7 +424,9 @@ fn configure_user_shell(
     // profile code therefore never executes with the authenticator's root
     // credentials. Keep the root recovery shell non-login.
     command.arg("-l");
-    command.current_dir(&record.home);
+    if set_cwd {
+        command.current_dir(&record.home);
+    }
     command.envs(user_shell_env(record, inherited_path));
     // Runtime setup is optional for an authenticated login, but an inherited
     // path is never trusted and "/" is not a usable fallback.
@@ -433,6 +440,16 @@ fn configure_user_shell(
         ),
     }
     Ok(())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn configure_user_shell(
+    command: &mut std::process::Command,
+    record: &UserRecord,
+    inherited_path: Option<&str>,
+    runtime_setup: Result<()>,
+) -> Result<()> {
+    configure_user_shell_with_cwd(command, record, inherited_path, runtime_setup, true)
 }
 
 /// Authenticate by age decryption AND the candidate's kernel-derived fscrypt
@@ -492,9 +509,15 @@ pub fn console_login_args(args: &[String]) -> Result<()> {
     }
     rescue_console_available(Path::new("/z/initos/c.age"))?;
     loop {
-        let password = crate::cmd::read_secret("Unlock password: ")?;
+        let mut password = match crate::cmd::read_secret("Unlock password: ") {
+            Ok(password) => password,
+            Err(error) if error.downcast_ref::<crate::cmd::SecretEof>().is_some() => {
+                return Err("console closed or empty password".into());
+            }
+            Err(error) => return Err(error),
+        };
         if password.is_empty() {
-            return Err("console closed or empty password".into());
+            continue;
         }
         // exec(2) never returns on success, so Ok(Ok(())) is unreachable:
         // Ok(Err(..)) is a post-authentication failure (identity drop or
@@ -517,15 +540,13 @@ pub fn console_login_args(args: &[String]) -> Result<()> {
                     apply_identity(&mut identity, &record)?;
                     prepare_user_home(&mut record)?;
                     let mut command = console_shell_command();
-                    configure_user_shell(
+                    configure_user_shell_with_cwd(
                         &mut command,
                         &record,
                         std::env::var("PATH").ok().as_deref(),
                         runtime_setup,
+                        false,
                     )?;
-                    // Home was already entered as the user. Do not resolve its
-                    // pathname again: a rename/removal must not deny the shell.
-                    command.current_dir(".");
                     eprintln!("Authenticated console ({} uid={})", record.name, record.uid);
                     // exec(2) only returns on failure: success replaces the image.
                     let error = command.exec();
@@ -533,6 +554,7 @@ pub fn console_login_args(args: &[String]) -> Result<()> {
                 }
             }
         });
+        crate::cmd::zeroize_string(&mut password);
         match outcome {
             Ok(Ok(())) => unreachable!("exec never returns on success"),
             Ok(Err(error)) => return Err(error),
@@ -686,7 +708,29 @@ mod tests {
         // arguments are errors — the supervisor restarts, no default user.
         assert!(parse_console_login_args(&["--user".to_string()]).is_err());
         assert!(parse_console_login_args(&["--user".to_string(), "--root".to_string()]).is_err());
+        assert!(parse_console_login_args(&["--user".to_string(), "-x".to_string()]).is_err());
+        assert!(parse_console_login_args(&["--user".to_string(), "".to_string()]).is_err());
+        assert!(parse_console_login_args(&[
+            "--user".to_string(),
+            "system".to_string(),
+            "--user".to_string(),
+            "ui".to_string()
+        ])
+        .is_err());
         assert!(parse_console_login_args(&["nowhere".to_string()]).is_err());
+
+        let record = user_record();
+        let mut command = console_shell_command();
+        configure_user_shell_with_cwd(&mut command, &record, None, Ok(()), false).unwrap();
+        assert_eq!(command.get_current_dir(), None);
+        assert!(command
+            .get_envs()
+            .any(|(k, v)| k == "HOME" && v == Some(std::ffi::OsStr::new("/home/system"))));
+        let mut bad_record = user_record();
+        bad_record.home = "relative".to_string();
+        assert!(
+            configure_user_shell_with_cwd(&mut command, &bad_record, None, Ok(()), false).is_err()
+        );
     }
 
     #[test]

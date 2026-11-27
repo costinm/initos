@@ -337,12 +337,12 @@ where
     for entry in fs::read_dir(objects)? {
         let entry = entry?;
         let path = entry.path();
-        let kind = entry.file_type()?;
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| format!("verity store: non-utf8 entry: {}", path.display()))?;
-        if !kind.is_dir() || !is_lower_hex_str(name, 2) {
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| is_lower_hex_str(name, 2)) else {
+            // Only two-digit hex names belong to the CAS bucket namespace.
+            continue;
+        };
+        if !entry.file_type()?.is_dir() {
             return Err(format!("verity store: invalid bucket entry: {}", path.display()).into());
         }
         buckets.push((name.to_string(), path));
@@ -455,16 +455,19 @@ mod tests {
         std::os::unix::fs::symlink(&target, bucket.join("c".repeat(62))).unwrap();
         assert!(enable_store_verity(&store_link).is_err());
 
-        for (p, n) in [
-            ("AB", "c".repeat(62)),
-            ("abc", "c".repeat(61)),
-            ("ab", "C".repeat(62)),
-            ("ab", "c".repeat(60)),
-        ] {
+        for (p, n) in [("ab", "C".repeat(62)), ("ab", "c".repeat(60))] {
             let store_bad = dir.path().join(format!("bad-{p}-{n}"));
             std::fs::create_dir_all(store_bad.join(p)).unwrap();
             std::fs::write(store_bad.join(p).join(n), b"x").unwrap();
             assert!(enable_store_verity(&store_bad).is_err());
+        }
+
+        // Extra non-bucket top-level entries are ignored rather than failing hard.
+        for (p, n) in [("AB", "c".repeat(62)), ("abc", "c".repeat(61))] {
+            let store_extra = dir.path().join(format!("extra-{p}-{n}"));
+            std::fs::create_dir_all(store_extra.join(p)).unwrap();
+            std::fs::write(store_extra.join(p).join(n), b"x").unwrap();
+            assert!(enable_store_verity(&store_extra).is_ok());
         }
     }
 }
@@ -492,16 +495,18 @@ mod boot_store_preparation_tests {
         let objects = temp.path().join("objects");
         let marker = temp.path().join(".verity-ready");
         fs::create_dir(&objects).unwrap();
-        fs::write(objects.join("invalid"), b"not a digest object").unwrap();
+        fs::create_dir_all(objects.join("objects/ab")).unwrap();
+        fs::write(objects.join("objects/ab/ignored"), b"not a CAS object").unwrap();
+        fs::write(objects.join("ab"), b"not a bucket directory").unwrap();
         assert!(prepare_boot_store(&objects).is_err());
         assert!(!marker.exists());
-        fs::remove_file(objects.join("invalid")).unwrap();
+        fs::remove_file(objects.join("ab")).unwrap();
         prepare_boot_store(&objects).unwrap();
         assert!(fs::read_to_string(&marker).unwrap().starts_with("v2\n"));
-        // Even with .verity-ready present, top-level invalid entries are caught.
-        fs::write(objects.join("invalid"), b"new unprepared content").unwrap();
+        // A readiness marker must not hide an invalid canonical bucket.
+        fs::write(objects.join("ab"), b"not a bucket directory").unwrap();
         assert!(prepare_boot_store(&objects).is_err());
-        fs::remove_file(objects.join("invalid")).unwrap();
+        fs::remove_file(objects.join("ab")).unwrap();
         fs::remove_file(&marker).unwrap();
         fs::create_dir(objects.join("ab")).unwrap();
         fs::write(objects.join("ab").join("invalid"), b"bad").unwrap();

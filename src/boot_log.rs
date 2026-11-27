@@ -93,16 +93,22 @@ fn mirror(kmsg: &mut impl Write, message: &str) {
     }
 }
 
+fn record_line(bytes: &mut Vec<u8>, kmsg: Option<&mut impl Write>, args: std::fmt::Arguments<'_>) {
+    let line = format!("{args}");
+    append(bytes, line.as_bytes());
+    append(bytes, b"\n");
+    if let Some(kmsg) = kmsg {
+        mirror(kmsg, &line);
+    }
+}
+
 pub(crate) fn record(args: std::fmt::Arguments<'_>) {
     let mut log = LOG.lock().unwrap();
     if !log.enabled {
         return;
     }
-    let message = format!("{args}\n");
-    append(&mut log.bytes, message.as_bytes());
-    if let Some(kmsg) = &mut log.kmsg {
-        mirror(kmsg, &message);
-    }
+    let Log { bytes, kmsg, .. } = &mut *log;
+    record_line(bytes, kmsg.as_mut(), args);
 }
 
 // openat2 fails closed on old kernels: no path-based fallback that could follow
@@ -134,10 +140,16 @@ fn directory(parent: &File, name: &std::ffi::CStr) -> io::Result<File> {
     let file = unsafe { File::from_raw_fd(fd as i32) };
     let mut flags: libc::c_long = 0;
     // FS_IOC_GETFLAGS / FS_ENCRYPT_FL: never store diagnostics in fscrypt.
+    // tmpfs and synthetic test filesystems lack extflags ioctl support.
     if unsafe { libc::ioctl(file.as_raw_fd(), 0x80086601_u64 as _, &mut flags) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if flags & 0x800 != 0 {
+        let err = io::Error::last_os_error();
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::ENOTTY | libc::EOPNOTSUPP | libc::ENOSYS)
+        ) {
+            return Err(err);
+        }
+    } else if flags & 0x800 != 0 {
         return Err(io::Error::other("encrypted diagnostic directory refused"));
     }
     Ok(file)
@@ -199,7 +211,7 @@ fn save(state: &File, diagnostic: &[u8], dmesg: &[u8]) -> io::Result<()> {
     }
     let dir = directory(&initos, c"boot-failure")?;
     let metadata = dir.metadata()?;
-    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o777 != 0o700 {
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o7777 != 0o700 {
         return Err(io::Error::other(
             "diagnostic directory owner/mode is unsafe",
         ));
@@ -357,5 +369,28 @@ mod tests {
         assert!(bytes.ends_with(b"last error"));
         append(&mut bytes, &vec![b'b'; LIMIT * 2]);
         assert_eq!(bytes, vec![b'b'; LIMIT]);
+    }
+
+    #[test]
+    fn record_line_strips_trailing_space_from_kmsg_and_save_checks_special_mode_bits() {
+        let mut ring = Vec::new();
+        let mut kmsg = Vec::new();
+        record_line(
+            &mut ring,
+            Some(&mut kmsg),
+            format_args!("initos: boot failed: {}", "boom"),
+        );
+        assert_eq!(ring, b"initos: boot failed: boom\n");
+        assert_eq!(kmsg, b"<3>initos: boot failed: boom\n");
+
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("initos")).unwrap();
+        let state = File::open(temp.path()).unwrap();
+        save(&state, b"ok", b"kernel").unwrap();
+        let logs = temp.path().join("initos/boot-failure");
+        for bad_mode in [0o1700, 0o2700] {
+            fs::set_permissions(&logs, fs::Permissions::from_mode(bad_mode)).unwrap();
+            assert!(save(&state, b"x", b"x").is_err(), "{bad_mode:04o}");
+        }
     }
 }

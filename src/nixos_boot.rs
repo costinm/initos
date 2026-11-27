@@ -73,28 +73,96 @@ fn entry(link: &Path, number: u64, store: &Path) -> io::Result<Entry> {
     entry_at(link, number, store, store)
 }
 
+fn resolve_in_store(store: &Path, mounted_store: &Path, path: &Path) -> io::Result<PathBuf> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::path::Component;
+
+    let rel = path
+        .strip_prefix(store)
+        .map_err(|_| invalid("path escapes nix store"))?;
+    let mut pending: VecDeque<OsString> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_os_string()),
+            Component::ParentDir => Some(OsString::from("..")),
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => None,
+        })
+        .collect();
+    let mut parts: Vec<OsString> = Vec::new();
+    let mut links = 0usize;
+
+    while let Some(comp) = pending.pop_front() {
+        if comp == ".." {
+            if parts.pop().is_none() {
+                return Err(invalid("symlink escapes nix store"));
+            }
+            continue;
+        }
+        if comp == "." {
+            continue;
+        }
+        parts.push(comp);
+        let mut candidate = mounted_store.to_path_buf();
+        for part in &parts {
+            candidate.push(part);
+        }
+        if let Ok(link) = fs::read_link(&candidate) {
+            links += 1;
+            if links > 40 {
+                return Err(invalid("nix store symlink loop"));
+            }
+            parts.pop();
+            let link_rel = if link.is_absolute() {
+                parts.clear();
+                link.strip_prefix(store)
+                    .map_err(|_| invalid("absolute symlink escapes nix store"))?
+            } else {
+                &link
+            };
+            let mut extra: Vec<OsString> = Vec::new();
+            for c in link_rel.components() {
+                match c {
+                    Component::Normal(s) => extra.push(s.to_os_string()),
+                    Component::ParentDir => extra.push(OsString::from("..")),
+                    Component::CurDir => {}
+                    Component::RootDir | Component::Prefix(_) => {
+                        return Err(invalid("unexpected root component in nix store symlink"));
+                    }
+                }
+            }
+            for item in extra.into_iter().rev() {
+                pending.push_front(item);
+            }
+        }
+    }
+
+    if parts.is_empty() {
+        return Err(invalid("resolved path points to store root"));
+    }
+    let mut result = mounted_store.to_path_buf();
+    for part in parts {
+        result.push(part);
+    }
+    Ok(result)
+}
+
 fn validate_system(system: &Path, store: &Path, mounted_store: &Path) -> io::Result<()> {
     let name = system
         .strip_prefix(store)
         .ok()
         .filter(|p| p.components().count() == 1)
         .ok_or_else(|| invalid("generation must point directly into the store"))?;
+    let canonical_store = fs::canonicalize(mounted_store)?;
     let mounted = mounted_store.join(name);
-    if fs::canonicalize(&mounted)? != mounted {
+    if fs::canonicalize(&mounted)? != canonical_store.join(name) {
         return Err(invalid("generation must point directly into the store"));
     }
     for executable in ["activate", "systemd/lib/systemd/systemd"] {
         use std::os::unix::fs::PermissionsExt;
-        // Before switch_root, absolute closure symlinks must resolve against
-        // the shared Nix tree, not the initrd's unrelated /nix.
-        let executable = if mounted_store == store {
-            mounted.join(executable)
-        } else {
-            let root = mounted_store.parent().and_then(Path::parent)
-                .ok_or_else(|| invalid("invalid shared store mount"))?;
-            crate::boot::boot_handoff::resolve(root,
-                system.join(executable).to_str().ok_or_else(|| invalid("invalid system path"))?)?
-        };
+        // Before switch_root, absolute and relative closure symlinks must
+        // resolve inside the mounted store rather than the initrd's /nix.
+        let executable = resolve_in_store(store, mounted_store, &system.join(executable))?;
         let metadata = fs::metadata(executable)?;
         if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
             return Err(invalid("generation lacks executable activation or systemd"));
@@ -120,6 +188,19 @@ fn entry_at(link: &Path, number: u64, store: &Path, mounted_store: &Path) -> io:
     })
 }
 
+fn validate_profile_link(profile: &Path) -> io::Result<(PathBuf, u64)> {
+    let name = profile
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| invalid("invalid profile"))?;
+    let default = fs::read_link(profile)?;
+    let current = default
+        .to_str()
+        .and_then(|n| generation(n, name))
+        .ok_or_else(|| invalid("profile must point to its own generation link"))?;
+    Ok((default, current))
+}
+
 fn entries(profile: &Path, store: &Path) -> io::Result<Vec<Entry>> {
     entries_at(profile, store, store)
 }
@@ -132,11 +213,7 @@ fn entries_at(profile: &Path, store: &Path, mounted_store: &Path) -> io::Result<
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| invalid("invalid profile"))?;
-    let default = fs::read_link(profile)?;
-    let current = default
-        .to_str()
-        .and_then(|n| generation(n, name))
-        .ok_or_else(|| invalid("profile must point to its own generation link"))?;
+    let (default, current) = validate_profile_link(profile)?;
     let mut older = Vec::new();
     for item in fs::read_dir(parent)? {
         let item = item?;
@@ -148,8 +225,18 @@ fn entries_at(profile: &Path, store: &Path, mounted_store: &Path) -> io::Result<
     }
     older.sort_by(|a, b| b.0.cmp(&a.0));
     let mut result = vec![entry_at(&parent.join(default), current, store, mounted_store)?];
-    for (number, path) in older.into_iter().take(2) {
-        result.push(entry_at(&path, number, store, mounted_store)?);
+    for (number, path) in older {
+        if result.len() >= 3 {
+            break;
+        }
+        match entry_at(&path, number, store, mounted_store) {
+            Ok(entry) => result.push(entry),
+            Err(e) => crate::boot_eprintln!(
+                "initos: skipping invalid NixOS generation {}: {}",
+                path.display(),
+                e
+            ),
+        }
     }
     Ok(result)
 }
@@ -174,11 +261,22 @@ pub(crate) fn menu_entries(root: &Path, nix: &Path) -> io::Result<Vec<(String, P
 
 fn boot_system(profile: &Path, store: &Path, pinned: Option<PathBuf>) -> io::Result<PathBuf> {
     if let Some(system) = pinned {
+        validate_profile_link(profile)?;
         validate_system(&system, store, store)?;
         Ok(system)
     } else {
         Ok(entries(profile, store)?.remove(0).system)
     }
+}
+
+fn check_boot_privileges(pid: u32, euid: u32) -> io::Result<()> {
+    if pid != 1 || euid != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("nixos-boot requires PID 1 and uid 0 (got pid={pid} euid={euid})"),
+        ));
+    }
+    Ok(())
 }
 
 fn runtime_links(run: &Path, system: &Path) -> io::Result<()> {
@@ -209,6 +307,7 @@ fn activate(system: &Path, run: &Path) -> io::Result<PathBuf> {
 /// Called by the installed/signed NixOS launcher on the already selected root.
 /// Nothing here changes the default profile or root selection.
 pub fn boot() -> Result<(), Box<dyn std::error::Error>> {
+    check_boot_privileges(std::process::id(), unsafe { libc::geteuid() })?;
     let profile = profile_path(&fs::read_to_string("/etc/initos/nixos-profile")?)?;
     // The root menu is the only interactive wait. Explicit roots, standalone
     // launchers and unavailable consoles all take the default immediately.
@@ -394,5 +493,59 @@ mod tests {
         fs::remove_file(run.join("current-system")).unwrap();
         fs::create_dir(run.join("current-system")).unwrap();
         assert!(activate(&chosen, &run).is_err());
+    }
+
+    #[test]
+    fn validate_system_accepts_symlinked_parents_and_custom_store_layout() {
+        let temp = tempfile::tempdir().unwrap();
+        let real_parent = temp.path().join("real");
+        let custom_store = real_parent.join("custom-store");
+        let target = system(&custom_store, "gen-1", true);
+        let executable = target.join("systemd/lib/systemd/systemd");
+        fs::remove_file(&executable).unwrap();
+        fs::create_dir_all(custom_store.join("manager/bin")).unwrap();
+        fs::write(custom_store.join("manager/bin/systemd"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(
+            custom_store.join("manager/bin/systemd"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        symlink("/nix/store/manager/bin/systemd", executable).unwrap();
+
+        let alias_parent = temp.path().join("alias");
+        symlink(&real_parent, &alias_parent).unwrap();
+        let mounted_store = alias_parent.join("custom-store");
+
+        validate_system(
+            Path::new("/nix/store/gen-1"),
+            Path::new("/nix/store"),
+            &mounted_store,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn broken_older_generation_is_skipped_and_privileges_checked() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let profiles = temp.path().join("profiles");
+        fs::create_dir(&profiles).unwrap();
+        for n in [1, 2, 4] {
+            let target = system(&store, &format!("system-{n}"), true);
+            symlink(target, profiles.join(format!("root-{n}-link"))).unwrap();
+        }
+        // Dangling generation 3 must not hide valid generation 2 or 4.
+        symlink(store.join("missing-3"), profiles.join("root-3-link")).unwrap();
+        symlink("root-4-link", profiles.join("root")).unwrap();
+
+        let selected = entries(&profiles.join("root"), &store).unwrap();
+        assert_eq!(
+            selected.iter().map(|e| e.number).collect::<Vec<_>>(),
+            vec![4, 2, 1]
+        );
+
+        check_boot_privileges(1, 0).unwrap();
+        assert!(check_boot_privileges(2, 0).is_err());
+        assert!(check_boot_privileges(1, 1000).is_err());
     }
 }

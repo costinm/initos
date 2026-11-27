@@ -24,7 +24,13 @@ fn prepare_with(root: &Path, own_logs: impl FnOnce(&Path) -> io::Result<()>) -> 
     env::set_var("PATH", "/opt/ssh-mesh/bin:/opt/initos/bin:/opt/dmesh/bin:/opt/busybox/bin:/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
     env::set_var("MESH_SCHEMA_DIR", "/opt/dmesh/etc/schemas");
     // Use mesh-init's root defaults, not path overrides inherited from boot.
-    for key in ["MESH_INIT_DIR", "MESH_HOME", "MESH_HOME_BASE"] {
+    for key in [
+        "MESH_INIT_DIR",
+        "MESH_HOME",
+        "MESH_HOME_BASE",
+        "MESH_INIT_DEFAULTS_DIR",
+        "MESH_LOG_DIR",
+    ] {
         env::remove_var(key);
     }
     // A read-only fallback also disables mesh-init's startup seeding.
@@ -45,7 +51,7 @@ fn prepare_with(root: &Path, own_logs: impl FnOnce(&Path) -> io::Result<()>) -> 
             ));
         }
     }
-    eprintln!("initos: prepared direct mesh-init PID 1 with signed defaults and operator overrides");
+    crate::boot_eprintln!("initos: prepared direct mesh-init PID 1 with signed defaults and operator overrides");
     Ok(())
 }
 
@@ -111,10 +117,11 @@ mod tests {
         fs::create_dir_all(&config).unwrap();
         fs::write(config.join("ssh-mesh.toml"), "operator").unwrap();
         std::os::unix::fs::symlink("/missing", config.join("lmesh.toml")).unwrap();
-        for key in ["MESH_INIT_DIR", "MESH_INIT_DEFAULTS_DIR", "MESH_LOG_DIR"] {
-            env::remove_var(key);
-        }
+        env::set_var("MESH_INIT_DIR", "/wrong-init");
+        env::set_var("MESH_HOME", "/wrong-user-home");
         env::set_var("MESH_HOME_BASE", "/wrong-home");
+        env::set_var("MESH_INIT_DEFAULTS_DIR", "/wrong-defaults-dir");
+        env::set_var("MESH_LOG_DIR", "/wrong-log-dir");
         env::set_var("MESH_INIT_FALLBACK_DIR", "/wrong-defaults");
         prepare_with(dir.path(), |path| {
             assert_eq!(path, under(dir.path(), LOGS));
@@ -122,6 +129,7 @@ mod tests {
         }).unwrap();
         assert_eq!(env::var("HOME").unwrap(), "/home/system");
         assert!(env::var_os("MESH_INIT_DIR").is_none());
+        assert!(env::var_os("MESH_HOME").is_none());
         assert!(env::var_os("MESH_HOME_BASE").is_none());
         assert_eq!(env::var("MESH_INIT_FALLBACK_DIR").unwrap(), DEFAULTS);
         assert!(env::var_os("MESH_INIT_DEFAULTS_DIR").is_none());

@@ -96,8 +96,13 @@ fn main() {
                     }
                 };
                 match read_secret_input(secret_file.as_deref()) {
-                    Ok(secret) if !secret.is_empty() => cmd_seal(&secret, mode, handle),
-                    Ok(_) => {
+                    Ok(mut secret) if !secret.is_empty() => {
+                        let res = cmd_seal(&secret, mode, handle);
+                        initos::cmd::zeroize_string(&mut secret);
+                        res
+                    }
+                    Ok(mut secret) => {
+                        initos::cmd::zeroize_string(&mut secret);
                         eprintln!("initos: seal secret is empty (provide via --secret-file PATH, INITOS_SECRET env, or stdin)");
                         process::exit(1);
                     }
@@ -122,7 +127,13 @@ fn main() {
                 cmd_fscrypt_setup(&args[2])
             }
             "boot" => initos::boot::cmd_boot(),
-            "nixos-boot" if args.len() == 2 => initos::nixos_boot::boot(),
+            "nixos-boot" => {
+                if args.len() != 2 {
+                    eprintln!("Usage: initos nixos-boot");
+                    process::exit(1);
+                }
+                initos::nixos_boot::boot()
+            }
             "verify" => {
                 if args.len() < 3 {
                     eprintln!("Usage: initos verify <IMAGE>");
@@ -182,10 +193,13 @@ fn main() {
                     }
                 };
                 match read_secret_input(secret_file.as_deref()) {
-                    Ok(secret) if !secret.is_empty() => {
-                        initos::cmd::cmd_recovery_encrypt(&secret, &pub_key)
+                    Ok(mut secret) if !secret.is_empty() => {
+                        let res = initos::cmd::cmd_recovery_encrypt(&secret, &pub_key);
+                        initos::cmd::zeroize_string(&mut secret);
+                        res
                     }
-                    Ok(_) => {
+                    Ok(mut secret) => {
+                        initos::cmd::zeroize_string(&mut secret);
                         eprintln!("initos: recovery secret is empty (provide via --secret-file PATH, INITOS_SECRET env, or stdin)");
                         process::exit(1);
                     }
@@ -245,18 +259,22 @@ fn cmd_lock_tpm() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Unseal and print to stdout.
 fn cmd_unseal(mode: SealMode, handle: Option<u32>) -> Result<(), Box<dyn std::error::Error>> {
-    let secret = match handle {
+    let mut secret = match handle {
         Some(handle) => initos::state::unseal_key_from_handle(handle, mode.prefix(), mode.name())?,
         None => initos::state::unseal_key(mode.is_secure())?,
     };
-    io::stdout().write_all(&secret)?;
+    let write_res = io::stdout().write_all(&secret);
+    initos::cmd::zeroize_bytes(&mut secret);
+    write_res?;
     Ok(())
 }
 
 /// Fscrypt unlock: get key, add to filesystem keyring.
 fn cmd_fscrypt(mountpoint: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let key = initos::cmd::get_fscrypt_key()?;
-    let identifier = initos::fscrypt::add_key(mountpoint, &key)?;
+    let mut key = initos::cmd::get_fscrypt_key()?;
+    let add_res = initos::fscrypt::add_key(mountpoint, &key);
+    initos::cmd::zeroize_bytes(&mut key);
+    let identifier = add_res?;
     eprintln!(
         "initos: fscrypt key added (id={}) on {}",
         initos::fscrypt::hex(&identifier),
@@ -267,8 +285,10 @@ fn cmd_fscrypt(mountpoint: &str) -> Result<(), Box<dyn std::error::Error>> {
 
 /// Fscrypt setup: get key (env or prompt), add to keyring, set v2 policy on empty directory.
 fn cmd_fscrypt_setup(dir: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let key = initos::cmd::get_fscrypt_key()?;
-    let identifier = initos::fscrypt::add_key(dir, &key)?;
+    let mut key = initos::cmd::get_fscrypt_key()?;
+    let add_res = initos::fscrypt::add_key(dir, &key);
+    initos::cmd::zeroize_bytes(&mut key);
+    let identifier = add_res?;
     eprintln!(
         "initos: fscrypt key added (id={})",
         initos::fscrypt::hex(&identifier)
@@ -296,6 +316,7 @@ fn cmd_primary() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum SealMode {
     Dev,
     Secure,
@@ -347,7 +368,7 @@ fn parse_unseal_args(args: &[String]) -> Result<(SealMode, Option<u32>), String>
         }
         i += 1;
     }
-    Ok((mode.unwrap_or_else(detect_seal_mode), handle))
+    Ok((mode.map_or_else(detect_seal_mode, Ok)?, handle))
 }
 
 fn parse_seal_args(args: &[String]) -> Result<(SealMode, Option<u32>, Option<String>), String> {
@@ -373,7 +394,7 @@ fn parse_seal_args(args: &[String]) -> Result<(SealMode, Option<u32>, Option<Str
                     .ok_or_else(|| "--secret-file requires a value".to_string())?;
                 secret_file = Some(value.to_string());
             }
-            value if value.starts_with("--") => {
+            value if value.starts_with('-') => {
                 return Err(format!("unexpected seal argument: {}", value));
             }
             value => {
@@ -386,19 +407,28 @@ fn parse_seal_args(args: &[String]) -> Result<(SealMode, Option<u32>, Option<Str
         i += 1;
     }
 
-    Ok((mode.unwrap_or_else(detect_seal_mode), handle, secret_file))
+    Ok((mode.map_or_else(detect_seal_mode, Ok)?, handle, secret_file))
+}
+
+fn strip_trailing_line_endings(buf: &mut String) {
+    while buf.ends_with('\n') || buf.ends_with('\r') {
+        buf.pop();
+    }
 }
 
 /// Read secret material from --secret-file PATH, INITOS_SECRET env, or stdin.
 /// Never from argv — secrets on the command line are visible via /proc and shell history.
 fn read_secret_input(secret_file: Option<&str>) -> Result<String, Box<dyn std::error::Error>> {
     if let Some(path) = secret_file {
-        if path == "-" {
-            let mut buf = String::new();
-            io::stdin().read_to_string(&mut buf)?;
-            return Ok(buf.trim_end().to_string());
-        }
-        return Ok(std::fs::read_to_string(path).map(|s| s.trim_end().to_string())?);
+        let mut buf = if path == "-" {
+            let mut s = String::new();
+            io::stdin().read_to_string(&mut s)?;
+            s
+        } else {
+            std::fs::read_to_string(path)?
+        };
+        strip_trailing_line_endings(&mut buf);
+        return Ok(buf);
     }
     if let Ok(secret) = env::var("INITOS_SECRET") {
         if !secret.is_empty() {
@@ -407,7 +437,8 @@ fn read_secret_input(secret_file: Option<&str>) -> Result<String, Box<dyn std::e
     }
     let mut buf = String::new();
     io::stdin().read_to_string(&mut buf)?;
-    Ok(buf.trim_end().to_string())
+    strip_trailing_line_endings(&mut buf);
+    Ok(buf)
 }
 
 fn parse_tpm_handle(value: &str) -> Result<u32, String> {
@@ -440,9 +471,10 @@ fn parse_tpm_handle(value: &str) -> Result<u32, String> {
     Ok(handle)
 }
 
-/// Parse recovery-encrypt args: optional PUB_KEY_B64 (positional) + --secret-file.
-/// The secret itself is never taken from argv.
-fn parse_recovery_encrypt_args(args: &[String]) -> Result<(String, Option<String>), String> {
+fn parse_recovery_encrypt_args_with_env(
+    args: &[String],
+    env_pub_key: Option<String>,
+) -> Result<(String, Option<String>), String> {
     let mut pub_key: Option<String> = None;
     let mut secret_file: Option<String> = None;
     let mut i = 0;
@@ -455,7 +487,7 @@ fn parse_recovery_encrypt_args(args: &[String]) -> Result<(String, Option<String
                     .ok_or_else(|| "--secret-file requires a value".to_string())?;
                 secret_file = Some(value.to_string());
             }
-            value if value.starts_with("--") => {
+            value if value.starts_with('-') => {
                 return Err(format!("unexpected recovery-encrypt argument: {}", value));
             }
             value => {
@@ -470,35 +502,39 @@ fn parse_recovery_encrypt_args(args: &[String]) -> Result<(String, Option<String
         i += 1;
     }
 
-    let pub_key = pub_key.unwrap_or_else(|| {
-        env::var("INITOS_PUB_KEY").unwrap_or_else(|_| {
-            eprintln!("PUB_KEY_B64 argument or INITOS_PUB_KEY is required");
-            process::exit(1);
-        })
-    });
+    let pub_key = pub_key
+        .or_else(|| env_pub_key.filter(|v| !v.is_empty()))
+        .ok_or_else(|| "PUB_KEY_B64 argument or INITOS_PUB_KEY is required".to_string())?;
     Ok((pub_key, secret_file))
 }
 
-fn detect_seal_mode() -> SealMode {
-    let base_path =
-        env::var("INITOS_EFI_PATH").unwrap_or_else(|_| "/sys/firmware/efi/efivars".to_string());
-    match initos::efi::read_secure_boot(&base_path) {
+/// Parse recovery-encrypt args: optional PUB_KEY_B64 (positional) + --secret-file.
+/// The secret itself is never taken from argv.
+fn parse_recovery_encrypt_args(args: &[String]) -> Result<(String, Option<String>), String> {
+    parse_recovery_encrypt_args_with_env(args, env::var("INITOS_PUB_KEY").ok())
+}
+
+fn detect_seal_mode_at(base_path: &str) -> Result<SealMode, String> {
+    match initos::efi::read_secure_boot(base_path) {
         Ok(value) if value != 0 => {
             eprintln!("initos: EFI SecureBoot={} using secure TPM handle", value);
-            SealMode::Secure
+            Ok(SealMode::Secure)
         }
         Ok(value) => {
             eprintln!("initos: EFI SecureBoot={} using dev TPM handle", value);
-            SealMode::Dev
+            Ok(SealMode::Dev)
         }
-        Err(e) => {
-            eprintln!(
-                "initos: failed to read EFI SecureBoot from {}, using dev TPM handle: {}",
-                base_path, e
-            );
-            SealMode::Dev
-        }
+        Err(e) => Err(format!(
+            "failed to read EFI SecureBoot from {}: {} (pass --dev or --secure explicitly)",
+            base_path, e
+        )),
     }
+}
+
+fn detect_seal_mode() -> Result<SealMode, String> {
+    let base_path =
+        env::var("INITOS_EFI_PATH").unwrap_or_else(|_| "/sys/firmware/efi/efivars".to_string());
+    detect_seal_mode_at(&base_path)
 }
 
 /// Seal: create policy digest, create sealed object, load, and persist at fixed handle.
@@ -579,4 +615,61 @@ fn cmd_efi() -> Result<(), Box<dyn std::error::Error>> {
     let info = initos::efi::read_efi_info(&base_path)?;
     print!("{}", info);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_seal_mode_at_fails_closed_when_efivars_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(detect_seal_mode_at(dir.path().to_str().unwrap()).is_err());
+
+        let sb = dir
+            .path()
+            .join("SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c");
+        std::fs::write(&sb, [6, 0, 0, 0, 0]).unwrap();
+        assert_eq!(
+            detect_seal_mode_at(dir.path().to_str().unwrap()).unwrap(),
+            SealMode::Dev
+        );
+        std::fs::write(&sb, [6, 0, 0, 0, 1]).unwrap();
+        assert_eq!(
+            detect_seal_mode_at(dir.path().to_str().unwrap()).unwrap(),
+            SealMode::Secure
+        );
+    }
+
+    #[test]
+    fn recovery_encrypt_parser_returns_err_instead_of_exiting() {
+        assert!(parse_recovery_encrypt_args_with_env(&[], None).is_err());
+        assert!(parse_recovery_encrypt_args_with_env(&[], Some(String::new())).is_err());
+        assert!(parse_recovery_encrypt_args_with_env(&["-x".into()], Some("k".into())).is_err());
+        assert_eq!(
+            parse_recovery_encrypt_args_with_env(&["--secret-file".into(), "f".into()], Some("k".into()))
+                .unwrap(),
+            ("k".into(), Some("f".into()))
+        );
+    }
+
+    #[test]
+    fn strip_trailing_line_endings_preserves_spaces() {
+        let mut s = "secret \t\r\n".to_string();
+        strip_trailing_line_endings(&mut s);
+        assert_eq!(s, "secret \t");
+    }
+
+    #[test]
+    fn seal_and_unseal_parsers_accept_explicit_mode_without_efi() {
+        assert_eq!(
+            parse_unseal_args(&["--dev".into()]).unwrap(),
+            (SealMode::Dev, None)
+        );
+        assert_eq!(
+            parse_seal_args(&["--secure".into(), "--handle".into(), "1003".into()]).unwrap(),
+            (SealMode::Secure, Some(0x8100_1003), None)
+        );
+        assert!(parse_seal_args(&["-x".into()]).is_err());
+    }
 }

@@ -13,6 +13,13 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
+// Mirror boot diagnostics, not authentication input or distro child output.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {
+        $crate::boot_eprintln!($($arg)*)
+    };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StateFeatures {
     pub encrypt: bool,
@@ -237,22 +244,27 @@ pub fn partition_parent_disk(partition_name: &str) -> Option<String> {
 }
 
 /// Resolve a partition device path to its parent disk device path.
-/// Uses /sys/block/ to find the parent disk.
+/// Uses sysfs (`/sys/class/block/` and `/sys/block/`) to find the parent disk.
 pub fn resolve_parent_disk(partition_path: &Path) -> io::Result<Option<PathBuf>> {
+    resolve_parent_disk_in(Path::new("/sys"), partition_path)
+}
+
+fn resolve_parent_disk_in(sys_root: &Path, partition_path: &Path) -> io::Result<Option<PathBuf>> {
     // Try to find the sysfs entry for this device
     let dev_name = partition_path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cannot extract device name"))?;
 
-    let sys_block = Path::new("/sys/block");
-    if !sys_block.exists() {
+    let sys_class_block = sys_root.join("class/block");
+    let sys_block = sys_root.join("block");
+    if !sys_block.exists() && !sys_class_block.exists() {
         return Ok(None);
     }
 
     // /sys/class/block entries are symlinks. Their resolved parent is the disk
     // for ordinary partitions such as sda1, nvme0n1p101, and mmcblk0p1.
-    let part_sys = sys_block.join(dev_name);
+    let part_sys = sys_class_block.join(dev_name);
     if part_sys.exists() && part_sys.join("partition").exists() {
         if let Ok(canonical) = fs::canonicalize(&part_sys) {
             if let Some(disk_name) = canonical
@@ -266,15 +278,17 @@ pub fn resolve_parent_disk(partition_path: &Path) -> io::Result<Option<PathBuf>>
     }
 
     // Search all block devices for one that contains this partition
-    for entry in fs::read_dir(sys_block)? {
-        let entry = entry?;
-        let disk_name = entry.file_name().to_string_lossy().to_string();
-        let disk_sys = entry.path();
+    if sys_block.exists() {
+        for entry in fs::read_dir(&sys_block)? {
+            let entry = entry?;
+            let disk_name = entry.file_name().to_string_lossy().to_string();
+            let disk_sys = entry.path();
 
-        // Check if this disk has the partition
-        let part_path = disk_sys.join(dev_name);
-        if part_path.exists() && part_path.join("partition").exists() {
-            return Ok(Some(PathBuf::from(format!("/dev/{}", disk_name))));
+            // Check if this disk has the partition
+            let part_path = disk_sys.join(dev_name);
+            if part_path.exists() && part_path.join("partition").exists() {
+                return Ok(Some(PathBuf::from(format!("/dev/{}", disk_name))));
+            }
         }
     }
 
@@ -504,7 +518,7 @@ fn mount_filesystem_inner(
     device: &str,
     target: &str,
     fs_type: &str,
-    readonly: bool,
+    flags: libc::c_ulong,
     options: Option<&str>,
 ) -> io::Result<()> {
     fs::create_dir_all(target)?;
@@ -519,7 +533,6 @@ fn mount_filesystem_inner(
         .map(|opts| CString::new(opts).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e)))
         .transpose()?;
 
-    let flags = if readonly { libc::MS_RDONLY } else { 0 };
     let data_ptr = data.as_ref().map_or(std::ptr::null(), |c| c.as_ptr().cast());
 
     let ret = unsafe {
@@ -550,7 +563,8 @@ pub fn mount_filesystem(
     fs_type: &str,
     readonly: bool,
 ) -> io::Result<()> {
-    mount_filesystem_inner(device, target, fs_type, readonly, None)
+    let flags = if readonly { libc::MS_RDONLY } else { 0 };
+    mount_filesystem_inner(device, target, fs_type, flags, None)
 }
 
 /// Mount a filesystem with an explicit comma-separated option string.
@@ -561,7 +575,31 @@ pub fn mount_filesystem_with_options(
     readonly: bool,
     options: &str,
 ) -> io::Result<()> {
-    mount_filesystem_inner(device, target, fs_type, readonly, Some(options))
+    let flags = if readonly { libc::MS_RDONLY } else { 0 };
+    mount_filesystem_inner(device, target, fs_type, flags, Some(options))
+}
+
+/// Mount a filesystem with explicit kernel mount flags and optional option string.
+pub fn mount_filesystem_with_flags(
+    device: &str,
+    target: &str,
+    fs_type: &str,
+    flags: libc::c_ulong,
+    options: Option<&str>,
+) -> io::Result<()> {
+    mount_filesystem_inner(device, target, fs_type, flags, options)
+}
+
+/// Best-effort unmount, falling back to `MNT_DETACH` on `EBUSY`.
+pub fn umount_best_effort(target: &str) {
+    let Ok(target_c) = CString::new(target) else {
+        return;
+    };
+    if unsafe { libc::umount2(target_c.as_ptr(), 0) } != 0
+        && io::Error::last_os_error().raw_os_error() == Some(libc::EBUSY)
+    {
+        unsafe { libc::umount2(target_c.as_ptr(), libc::MNT_DETACH) };
+    }
 }
 
 /// Bind mount an existing mounted path at another path.
@@ -823,15 +861,22 @@ pub fn switch_root_with_args(new_root: &str, init_path: &str, args: &[&str]) -> 
         return Err(err);
     }
 
-    if let (Some(old_root), Some(old_dev)) = (old_root, old_ramfs_dev) {
-        let mut new_st = std::mem::MaybeUninit::<libc::stat>::uninit();
-        if unsafe { libc::stat(dot.as_ptr(), new_st.as_mut_ptr()) } == 0 {
-            let new_st = unsafe { new_st.assume_init() };
-            if new_st.st_dev != old_dev {
-                clean_dir_same_dev(&old_root, old_dev);
+    let cleanup_old = match (old_root, old_ramfs_dev) {
+        (Some(old_root), Some(old_dev)) => {
+            let mut new_st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            if unsafe { libc::stat(dot.as_ptr(), new_st.as_mut_ptr()) } == 0 {
+                let new_st = unsafe { new_st.assume_init() };
+                if new_st.st_dev != old_dev {
+                    Some((old_root, old_dev))
+                } else {
+                    None
+                }
+            } else {
+                None
             }
         }
-    }
+        _ => None,
+    };
 
     let fstype_null: *const libc::c_char = std::ptr::null();
     if unsafe {
@@ -847,6 +892,12 @@ pub fn switch_root_with_args(new_root: &str, init_path: &str, args: &[&str]) -> 
         let err = io::Error::last_os_error();
         eprintln!("initos: mount --move failed: {}", err);
         return Err(err);
+    }
+
+    // Free old initramfs contents only after MS_MOVE succeeds so failed
+    // handoffs keep initrd emergency binaries intact.
+    if let Some((old_root, old_dev)) = cleanup_old {
+        clean_dir_same_dev(&old_root, old_dev);
     }
 
     if unsafe { libc::chroot(dot.as_ptr()) } != 0 {
@@ -1058,5 +1109,27 @@ mod tests {
         ] {
             assert!(should_forward_env(OsStr::new(preserved)), "{preserved}");
         }
+    }
+
+    #[test]
+    fn resolve_parent_disk_uses_sys_class_block_symlink_fast_path() {
+        let sys = tempfile::tempdir().unwrap();
+        let disk_sys = sys.path().join("devices/pci0/nvme0n1");
+        let part_sys = disk_sys.join("nvme0n1p101");
+        fs::create_dir_all(&part_sys).unwrap();
+        fs::write(part_sys.join("partition"), "101\n").unwrap();
+        // Empty /sys/block forces the /sys/class/block symlink fast-path.
+        fs::create_dir_all(sys.path().join("block")).unwrap();
+        fs::create_dir_all(sys.path().join("class/block")).unwrap();
+        std::os::unix::fs::symlink(
+            &part_sys,
+            sys.path().join("class/block/nvme0n1p101"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_parent_disk_in(sys.path(), Path::new("/dev/nvme0n1p101")).unwrap(),
+            Some(PathBuf::from("/dev/nvme0n1"))
+        );
     }
 }

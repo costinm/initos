@@ -107,7 +107,8 @@ pub fn start_auth_session(
     off = put_u32(&mut cmd, off, TPM_RH_NULL);
     off = put_u32(&mut cmd, off, TPM_RH_NULL);
     off = put_u16(&mut cmd, off, SHA256_DIGEST_SIZE as u16);
-    off += SHA256_DIGEST_SIZE; // zeros
+    fill_random_bytes(&mut cmd[off..off + SHA256_DIGEST_SIZE])?;
+    off += SHA256_DIGEST_SIZE;
     off = put_u16(&mut cmd, off, 0);
     cmd[off] = session_type;
     off += 1;
@@ -172,17 +173,22 @@ pub fn hex(bytes: &[u8]) -> String {
     crate::verity::digest_to_hex(bytes)
 }
 
+fn fill_random_bytes(buf: &mut [u8]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut urand = OpenOptions::new()
+        .read(true)
+        .open("/dev/urandom")
+        .map_err(|e| format!("open /dev/urandom: {}", e))?;
+    urand.read_exact(buf)?;
+    Ok(())
+}
+
 /// Extend a PCR with random data from /dev/urandom.
 pub fn pcr_extend(
     dev: &mut (impl Read + Write),
     pcr_index: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut digest = [0u8; SHA256_DIGEST_SIZE];
-    let mut urand = OpenOptions::new()
-        .read(true)
-        .open("/dev/urandom")
-        .map_err(|e| format!("open /dev/urandom: {}", e))?;
-    urand.read_exact(&mut digest)?;
+    fill_random_bytes(&mut digest)?;
 
     let cmd_size: u32 = 10 + 4 + 4 + PW_AUTH_SIZE + 4 + 2 + SHA256_DIGEST_SIZE as u32;
     let mut cmd = vec![0u8; cmd_size as usize];
@@ -361,19 +367,29 @@ pub fn create(
     data: &[u8],
     policy_digest: &[u8],
 ) -> Result<(Vec<u8>, Vec<u8>), Box<dyn std::error::Error>> {
-    let sensitive_inner: u16 = 2 + 2 + data.len() as u16;
-    let tpmt_public_size: u16 = 2 + 2 + 4 + (2 + policy_digest.len() as u16) + 2 + 2;
+    let data_len = u16::try_from(data.len())
+        .map_err(|_| format!("TPM2_Create sealed data too large: {} bytes", data.len()))?;
+    let policy_len = u16::try_from(policy_digest.len()).map_err(|_| {
+        format!(
+            "TPM2_Create policy digest too large: {} bytes",
+            policy_digest.len()
+        )
+    })?;
+    let sensitive_inner = 4u16
+        .checked_add(data_len)
+        .ok_or("TPM2_Create sensitive area size overflow")?;
+    let tpmt_public_size = 14u16
+        .checked_add(policy_len)
+        .ok_or("TPM2_Create public area size overflow")?;
 
-    let cmd_size: u32 = 10
-        + 4
-        + 4
-        + PW_AUTH_SIZE
-        + (2 + sensitive_inner as u32)
-        + (2 + tpmt_public_size as u32)
-        + 2
-        + 4;
+    let cmd_size: u32 = (10u32 + 4 + 4 + PW_AUTH_SIZE)
+        .checked_add(2 + u32::from(sensitive_inner))
+        .and_then(|s| s.checked_add(2 + u32::from(tpmt_public_size)))
+        .and_then(|s| s.checked_add(2 + 4))
+        .ok_or("TPM2_Create command size overflow")?;
+    let cmd_len = usize::try_from(cmd_size).map_err(|_| "TPM2_Create buffer size overflow")?;
 
-    let mut cmd = vec![0u8; cmd_size as usize];
+    let mut cmd = vec![0u8; cmd_len];
     let mut off = write_header(&mut cmd, TPM_ST_SESSIONS, cmd_size, TPM2_CC_CREATE);
 
     off = put_u32(&mut cmd, off, parent);
@@ -382,7 +398,7 @@ pub fn create(
 
     off = put_u16(&mut cmd, off, sensitive_inner);
     off = put_u16(&mut cmd, off, 0);
-    off = put_u16(&mut cmd, off, data.len() as u16);
+    off = put_u16(&mut cmd, off, data_len);
     cmd[off..off + data.len()].copy_from_slice(data);
     off += data.len();
 
@@ -390,7 +406,7 @@ pub fn create(
     off = put_u16(&mut cmd, off, TPM_ALG_KEYEDHASH);
     off = put_u16(&mut cmd, off, TPM_ALG_SHA256);
     off = put_u32(&mut cmd, off, SEALED_OBJ_ATTRS);
-    off = put_u16(&mut cmd, off, policy_digest.len() as u16);
+    off = put_u16(&mut cmd, off, policy_len);
     cmd[off..off + policy_digest.len()].copy_from_slice(policy_digest);
     off += policy_digest.len();
     off = put_u16(&mut cmd, off, TPM_ALG_NULL);
@@ -420,8 +436,16 @@ pub fn load(
     priv_area: &[u8],
     pub_area: &[u8],
 ) -> Result<u32, Box<dyn std::error::Error>> {
-    let cmd_size: u32 = 10 + 4 + 4 + PW_AUTH_SIZE + priv_area.len() as u32 + pub_area.len() as u32;
-    let mut cmd = vec![0u8; cmd_size as usize];
+    let priv_len = u32::try_from(priv_area.len())
+        .map_err(|_| format!("TPM2_Load private area too large: {}", priv_area.len()))?;
+    let pub_len = u32::try_from(pub_area.len())
+        .map_err(|_| format!("TPM2_Load public area too large: {}", pub_area.len()))?;
+    let cmd_size: u32 = (10u32 + 4 + 4 + PW_AUTH_SIZE)
+        .checked_add(priv_len)
+        .and_then(|s| s.checked_add(pub_len))
+        .ok_or("TPM2_Load command size overflow")?;
+    let cmd_len = usize::try_from(cmd_size).map_err(|_| "TPM2_Load buffer size overflow")?;
+    let mut cmd = vec![0u8; cmd_len];
 
     let mut off = write_header(&mut cmd, TPM_ST_SESSIONS, cmd_size, TPM2_CC_LOAD);
     off = put_u32(&mut cmd, off, parent);
@@ -462,6 +486,18 @@ fn tpm_transact(
         if n < 10 {
             return Err(format!("TPM response too short: {} bytes", n).into());
         }
+        let declared_size = get_u32(&rsp, 2)? as usize;
+        if declared_size < 10 {
+            return Err(format!("TPM response header size {} < 10", declared_size).into());
+        }
+        if declared_size > n {
+            return Err(format!(
+                "TPM response truncated: header declares {} bytes, read {}",
+                declared_size, n
+            )
+            .into());
+        }
+        rsp.truncate(declared_size);
         let rc = get_u32(&rsp, 6)?;
         if rc == TPM_RC_RETRY || rc == TPM_RC_YIELDED || rc == TPM_RC_LOCKOUT {
             if attempt < TPM_MAX_RETRIES {
@@ -578,12 +614,14 @@ mod tests {
 
     struct StubTpm {
         rsp: Cursor<Vec<u8>>,
+        written: Vec<u8>,
     }
 
     impl StubTpm {
         fn new(rsp: Vec<u8>) -> Self {
             Self {
                 rsp: Cursor::new(rsp),
+                written: Vec::new(),
             }
         }
     }
@@ -596,6 +634,7 @@ mod tests {
 
     impl Write for StubTpm {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(buf);
             Ok(buf.len())
         }
 
@@ -660,5 +699,38 @@ mod tests {
         assert!(create_primary(&mut dev).is_err());
         let mut dev = StubTpm::new(ok_header(TPM_ST_SESSIONS, 10));
         assert!(load(&mut dev, DEFAULT_PRIMARY_HANDLE, &[0, 0], &[0, 0]).is_err());
+    }
+
+    #[test]
+    fn start_auth_session_uses_random_nonce_and_transact_validates_size() {
+        let mut rsp1 = ok_header(TPM_ST_NO_SESSIONS, 14);
+        rsp1.extend_from_slice(&0x0300_0001u32.to_be_bytes());
+        let mut dev1 = StubTpm::new(rsp1.clone());
+        assert_eq!(start_policy_session(&mut dev1).unwrap(), 0x0300_0001);
+        let mut dev2 = StubTpm::new(rsp1);
+        assert_eq!(start_policy_session(&mut dev2).unwrap(), 0x0300_0001);
+
+        let nonce1 = &dev1.written[20..52];
+        let nonce2 = &dev2.written[20..52];
+        assert!(nonce1.iter().any(|&b| b != 0));
+        assert_ne!(nonce1, nonce2);
+
+        // Response declaring fewer than 10 bytes or more than read bytes fails.
+        let mut dev_small = StubTpm::new(ok_header(TPM_ST_NO_SESSIONS, 8));
+        assert!(tpm_transact(&mut dev_small, &[0; 10]).is_err());
+        let mut dev_over = StubTpm::new(ok_header(TPM_ST_NO_SESSIONS, 64));
+        assert!(tpm_transact(&mut dev_over, &[0; 10]).is_err());
+
+        // Trailing bytes beyond declared response length are truncated.
+        let mut rsp_trailing = ok_header(TPM_ST_NO_SESSIONS, 14);
+        rsp_trailing.extend_from_slice(&[1, 2, 3, 4, 0xaa, 0xbb]);
+        let mut dev_trim = StubTpm::new(rsp_trailing);
+        assert_eq!(tpm_transact(&mut dev_trim, &[0; 10]).unwrap().len(), 14);
+
+        // Overflow checks fail cleanly without panicking.
+        let oversized = vec![0u8; (u16::MAX as usize) + 1];
+        let mut dev_ovf = StubTpm::new(ok_header(TPM_ST_SESSIONS, 10));
+        assert!(create(&mut dev_ovf, DEFAULT_PRIMARY_HANDLE, &oversized, &[0; 32]).is_err());
+        assert!(create(&mut dev_ovf, DEFAULT_PRIMARY_HANDLE, b"k", &oversized).is_err());
     }
 }

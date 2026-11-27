@@ -101,49 +101,6 @@ pub(super) fn shared_nix_links(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Called only for systemd, with this boot's mount result.
-/// A pre-existing /mnt/initos directory alone is never evidence of trust.
-pub(super) fn link_mesh_unit(root: &Path, signed_sidecar_mounted: bool) -> io::Result<()> {
-    if !signed_sidecar_mounted {
-        return Ok(());
-    }
-    const UNIT: &str = "/mnt/initos/opt/initos/lib/systemd/system/mesh-init.service";
-    let source = resolve(root, UNIT)?;
-    if source != root.join(UNIT.trim_start_matches('/')) || !source.is_file() {
-        return Err(io::Error::other("signed sidecar mesh unit missing or aliased"));
-    }
-    let units = resolve(root, "/etc/systemd/system")?;
-    let unit = units.join("mesh-init.service");
-    if unit.symlink_metadata().is_ok() {
-        // A preinstalled service and wants entry need no writes, including on
-        // a read-only root. Leave operator-owned units and masks alone.
-        if fs::read_link(&unit).ok().as_deref() != Some(Path::new(UNIT)) {
-            return Ok(());
-        }
-        let wants = resolve(root, "/etc/systemd/system/sysinit.target.wants")?;
-        if wants.join("mesh-init.service").symlink_metadata().is_ok() {
-            return Ok(());
-        }
-    }
-    fs::create_dir_all(&units)?;
-    match std::os::unix::fs::symlink(UNIT, &unit) {
-        Ok(()) => {}
-        // Preserve operator units, masks, and dangling links; do not enable them.
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            if fs::read_link(&unit).ok().as_deref() != Some(Path::new(UNIT)) {
-                return Ok(());
-            }
-        }
-        Err(e) => return Err(e),
-    }
-    let wants = resolve(root, "/etc/systemd/system/sysinit.target.wants")?;
-    fs::create_dir_all(&wants)?;
-    match std::os::unix::fs::symlink("../mesh-init.service", wants.join("mesh-init.service")) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        result => result,
-    }
-}
-
 fn systemd_environment(command: &mut Command) {
     command.env("HOME", "/root")
         .env("PATH", PATH)
@@ -194,60 +151,6 @@ pub(super) fn select(root: &Path) -> io::Result<DistroInit> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn mesh_links_require_current_verified_mount_and_preserve_operator_policy() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        let target = "/mnt/initos/opt/initos/lib/systemd/system/mesh-init.service";
-        let units = root.join("etc/systemd/system");
-        program(root, target, "[Service]\nExecStart=/signed/mesh-init\n");
-        link_mesh_unit(root, false).unwrap();
-        assert!(!units.exists()); // A stale path is not a verified mount.
-        link_mesh_unit(root, true).unwrap();
-        link_mesh_unit(root, true).unwrap();
-        assert_eq!(fs::read_link(units.join("mesh-init.service")).unwrap(), Path::new(target));
-        let wants = units.join("sysinit.target.wants/mesh-init.service");
-        assert_eq!(fs::read_link(&wants).unwrap(), Path::new("../mesh-init.service"));
-        fs::remove_file(&wants).unwrap();
-        for operator in ["/dev/null", "/missing/operator.service"] {
-            fs::remove_file(units.join("mesh-init.service")).unwrap();
-            std::os::unix::fs::symlink(operator, units.join("mesh-init.service")).unwrap();
-            link_mesh_unit(root, true).unwrap();
-            assert_eq!(fs::read_link(units.join("mesh-init.service")).unwrap(), Path::new(operator));
-            assert!(!wants.symlink_metadata().is_ok());
-        }
-        fs::remove_file(units.join("mesh-init.service")).unwrap();
-        fs::write(units.join("mesh-init.service"), "operator").unwrap();
-        link_mesh_unit(root, true).unwrap();
-        assert_eq!(fs::read_to_string(units.join("mesh-init.service")).unwrap(), "operator");
-        fs::remove_file(units.join("mesh-init.service")).unwrap();
-        std::os::unix::fs::symlink("/operator/wants", &wants).unwrap();
-        link_mesh_unit(root, true).unwrap();
-        assert_eq!(fs::read_link(wants).unwrap(), Path::new("/operator/wants"));
-    }
-
-    #[test]
-    fn mesh_links_resolve_nixos_unit_directory_and_reject_aliased_source() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        let target = "/mnt/initos/opt/initos/lib/systemd/system/mesh-init.service";
-        program(root, target, "signed");
-        fs::create_dir_all(root.join("etc/systemd")).unwrap();
-        fs::create_dir_all(root.join("nix/store/fixture-units")).unwrap();
-        std::os::unix::fs::symlink("/nix/store/fixture-units", root.join("etc/systemd/system")).unwrap();
-        link_mesh_unit(root, true).unwrap();
-        let unit = root.join("nix/store/fixture-units/mesh-init.service");
-        assert_eq!(fs::read_link(&unit).unwrap(), Path::new(target));
-        fs::remove_file(&unit).unwrap();
-        fs::write(&unit, "declarative operator unit").unwrap();
-        link_mesh_unit(root, true).unwrap();
-        assert_eq!(fs::read_to_string(unit).unwrap(), "declarative operator unit");
-        let source = root.join(target.trim_start_matches('/'));
-        fs::remove_file(&source).unwrap();
-        std::os::unix::fs::symlink("/operator/unit", source).unwrap();
-        assert!(link_mesh_unit(root, true).is_err());
-    }
 
     fn program(root: &Path, path: &str, contents: &str) {
         let path = root.join(path.trim_start_matches('/'));

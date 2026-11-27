@@ -1,4 +1,15 @@
 //! Post-mount authenticated console; no boot or administration dispatch.
+fn resolve_login_exe() -> std::path::PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        return exe;
+    }
+    let relocated = std::path::Path::new("/mnt/initos/opt/initos/bin/initos-login");
+    if relocated.exists() {
+        return relocated.to_path_buf();
+    }
+    std::path::PathBuf::from("/opt/initos/bin/initos-login")
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if std::process::id() == 1 {
@@ -19,7 +30,7 @@ fn recovery_pid1(args: &[String]) -> ! {
         if !args.is_empty() {
             eprintln!("initos-login: recovery PID 1 accepts no arguments");
         } else {
-            let mut login = std::process::Command::new("/opt/initos/bin/initos-login");
+            let mut login = std::process::Command::new(resolve_login_exe());
             unsafe {
                 login.pre_exec(|| {
                     if libc::setsid() < 0 {
@@ -27,8 +38,19 @@ fn recovery_pid1(args: &[String]) -> ! {
                     }
                     let console = std::fs::OpenOptions::new()
                         .read(true).write(true).open("/dev/console")?;
-                    if libc::ioctl(console.as_raw_fd(), libc::TIOCSCTTY, 0) < 0 {
+                    let fd = console.as_raw_fd();
+                    if libc::ioctl(fd, libc::TIOCSCTTY, 0) < 0 {
                         return Err(std::io::Error::last_os_error());
+                    }
+                    for target in [0, 1, 2] {
+                        if fd != target && libc::dup2(fd, target) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    if fd > 2 {
+                        drop(console);
+                    } else {
+                        std::mem::forget(console);
                     }
                     Ok(())
                 });
@@ -51,5 +73,13 @@ fn recovery_pid1(args: &[String]) -> ! {
             }
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn resolve_login_exe_prefers_current_exe() {
+        assert_eq!(super::resolve_login_exe(), std::env::current_exe().unwrap());
     }
 }
