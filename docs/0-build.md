@@ -42,6 +42,15 @@ podman push "$KERNEL_IMAGE"
 
 Give the signer those two image references.
 
+On GitHub, **InitOS Signer Build** publishes the signer image, **Host Kernel
+Build** publishes the CPU kernel and firmware when `linux/` changes, and
+**GPU Kernel Build** publishes the NVIDIA image on its schedule or on
+request. **InitOS Boot E2E** tests the latest published CPU and signer
+images on request, without rebuilding either.
+
+See [OCI image names](oci-images.md) for the stable tags. GitHub also
+publishes commit tags for pinning a particular build.
+
 ## Build from local sources
 
 If you checked out the sources or want to include local changes, run the

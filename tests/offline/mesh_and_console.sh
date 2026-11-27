@@ -25,11 +25,6 @@ assert hook["Type"] == "oneshot"
 assert hook["ExecStart"] == "initos-boot-hook"
 units = root / "sidecar/lib/systemd/system"
 assert sorted(p.name for p in units.glob("*.service")) == ["mesh-init.service"]
-conf = (root / "examples/etc/nixos/configuration.nix").read_text()
-assert "systemd.services.initos-console" not in conf
-assert "systemd.services.initos-oneshot" not in conf
-for name in "getty@.service", "serial-getty@.service", "console-getty.service":
-    assert f'systemd.units."{name}".enable = lib.mkForce false' in conf
 PY
 }
 
@@ -84,16 +79,14 @@ UNIT
     systemd-analyze verify --man=no "$work/mesh-ordering.target" "$work/mesh-init.service" 2>"$work/verify.log"
     cat "$work/verify.log"
     ! grep -qiE 'ordering cycle|cyclic|deleted.*job' "$work/verify.log"
-    python3 - "$unit" "$root/examples/etc/nixos/configuration.nix" <<'PY'
+    python3 - "$unit" <<'PY'
 from pathlib import Path
 import sys
-unit, nix = (Path(p).read_text() for p in sys.argv[1:])
+unit = Path(sys.argv[1]).read_text()
 after = next(l for l in unit.splitlines() if l.startswith("After="))
 before = next(l for l in unit.splitlines() if l.startswith("Before="))
 for service in ("systemd-modules-load.service", "systemd-udev-trigger.service"):
     assert service in after and service not in before
-assert "/mnt/initos/opt/initos/lib/systemd/system/mesh-init.service" in nix
-assert 'overrideStrategy = "asDropin";' in nix
 assert "network-pre.target" in before
 assert not any(l.startswith(("Wants=", "Requires=")) for l in unit.splitlines())
 assert "network-online.target" not in unit and "systemd-udev-settle.service" not in unit

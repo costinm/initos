@@ -17,8 +17,8 @@ Usage: ./tests/run.sh [--list] [TIER...] [--nix-result DIR]
 
 Tiers:
   unit         Cargo checks + Rust unit/integration tests (NO QEMU)
-  offline      bash -n + 8 pure offline suites (NO QEMU, NO Nix builds)
-  package      6 package/sandbox/Nix-eval suites (NO QEMU)
+  offline      bash -n + 6 pure offline suites + distro_setup (NO QEMU, NO Nix builds)
+  package      5 package/sandbox suites (NO QEMU)
   qemu-kernel  Direct-kernel targeted VM suite (tests/qemu/kernel.py, NOT E2E, 8 boots)
   qemu-e2e     Full UEFI Secure Boot + TPM + GPT + OCI E2E (tests/qemu/e2e.sh, 4 boots)
   qemu         qemu-kernel + qemu-e2e
@@ -74,10 +74,14 @@ if [[ "$LIST_ONLY" = 1 ]]; then
     echo "cargo: check-uefi check-all test(-p initos)"
     echo "=== offline (NO QEMU, NO Nix builds) ==="
     echo "bash-n: env.sh scripts/*.sh sidecar/bin/* tests/run.sh tests/lib/*.sh tests/offline/*.sh tests/package/*.sh tests/qemu/*.sh tests/qemu/lib/*.sh"
-    for f in tests/offline/*.sh; do bash "$f" --list; done
-    echo "distro_setup: AccountIdsTest HostSetupTest OfflineDistroSetupTest NixosReapplyTest"
+    for f in tests/offline/*.sh; do
+        bash "$f" --list
+    done
+    python3 tests/offline/distro_setup.py --list
     echo "=== package (NO QEMU, real Nix packages / namespaces) ==="
-    for f in tests/package/*.sh; do bash "$f" --list; done
+    for f in tests/package/*.sh; do
+        bash "$f" --list
+    done
     python3 tests/package/oci_registry.py --list
     echo "=== qemu-kernel (DIRECT KERNEL targeted VMs, NOT E2E) ==="
     python3 tests/qemu/kernel.py --list
@@ -130,7 +134,6 @@ run_offline_tier() {
         tests/offline/host_updater.sh \
         tests/offline/oci_packaging.sh \
         tests/offline/signing_and_images.sh \
-        tests/offline/nixos_push.sh \
         tests/offline/mesh_and_console.sh \
         tests/offline/qemu_harness.sh; do
         run_step offline "${s#tests/offline/}" bash "$s"
@@ -144,8 +147,7 @@ run_package_tier() {
         tests/package/signer_artifacts.sh \
         tests/package/sign_sandbox.sh \
         tests/package/oci_flow.sh \
-        tests/package/mesh_runtime.sh \
-        tests/package/nixos_eval.sh; do
+        tests/package/mesh_runtime.sh; do
         run_step package "${s#tests/package/}" bash "$s"
     done
     run_step package "oci_registry.py" python3 tests/package/oci_registry.py
@@ -182,6 +184,6 @@ for line in "${SUMMARY[@]}"; do
 done
 echo "=============================================="
 if [[ "$EXPLICIT_TIERS" = 0 && "$FAILURES" = 0 ]]; then
-    echo "Hint: QEMU suites skipped by default; run ./tests/run.sh qemu-kernel (direct-kernel) or ./tests/run.sh qemu-e2e (UEFI/TPM E2E) or ./tests/run.sh all."
+    echo "Hint: QEMU suites skipped by default; run ./tests/run.sh qemu-kernel (direct-kernel), ./tests/run.sh qemu-e2e (UEFI/TPM E2E), or ./tests/run.sh all."
 fi
 [[ "$FAILURES" -eq 0 ]]

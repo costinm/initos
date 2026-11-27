@@ -8,6 +8,8 @@ slot_guards() {
     local busybox_bin
     busybox_bin=$(initos_busybox)
     export SCRIPT="$INITOS_ROOT/sidecar/bin/setup-initos-host" UPDATE_DIR="$WORK"
+    [[ "$(head -n 1 "$SCRIPT")" = '#!/bin/sh' ]]
+    grep -Fq 'PATH=/mnt/initos/opt/initos/bin:/mnt/initos/opt/busybox/bin:/opt/initos/bin:/opt/busybox/bin:' "$SCRIPT"
     "$busybox_bin" sh <<'SH'
 set --
 . "$SCRIPT"
@@ -358,7 +360,7 @@ set -eu
 set --
 . "$SCRIPT"
 eval "$(sed -n '/^activate() (/,/^)/p' "$SCRIPT" |
-  sed 's|ini=/opt/initos/bin/initos|ini=fixture_verify|')"
+  sed -e 's|ini=/mnt/initos/opt/initos/bin/initos|ini=fixture_verify|' -e 's|ini=/opt/initos/bin/initos|ini=fixture_verify|')"
 fixture_verify() { :; }
 cas_verity() { echo "$1" >> "$UPDATE_DIR/verification"; return 1; }
 cas_link_merge() { echo forbidden >&2; exit 91; }
@@ -578,7 +580,7 @@ set -eu
 set --
 . "$SCRIPT"
 eval "$(sed -n '/^activate() (/,/^)/p' "$SCRIPT" |
-  sed 's|ini=/opt/initos/bin/initos|ini=reject_signature|')"
+  sed -e 's|ini=/mnt/initos/opt/initos/bin/initos|ini=reject_signature|' -e 's|ini=/opt/initos/bin/initos|ini=reject_signature|')"
 reject_signature() { echo verify >> "$TEST_LOG"; return 1; }
 cas_verity() { echo forbidden >> "$TEST_LOG"; return 91; }
 mount_image() { echo forbidden >> "$TEST_LOG"; return 91; }
@@ -593,7 +595,7 @@ set -eu
 set --
 . "$SCRIPT"
 eval "$(sed -n '/^activate() (/,/^)/p' "$SCRIPT" |
-  sed 's|ini=/opt/initos/bin/initos|ini=fixture_verify|')"
+  sed -e 's|ini=/mnt/initos/opt/initos/bin/initos|ini=fixture_verify|' -e 's|ini=/opt/initos/bin/initos|ini=fixture_verify|')"
 fixture_verify() { echo "verify:${2##*/}" >> "$TEST_LOG"; }
 cas_verity() { echo verity >> "$TEST_LOG"; }
 cas_missing() { echo complete >> "$TEST_LOG"; }
@@ -735,11 +737,6 @@ PY
         fi
     done
     [[ ! -e "$INITOS_ROOT/sidecar/bin/initos-host-update" ]]
-    if bash "$INITOS_ROOT/sidecar/bin/setup-nixos" configuration.nix hostname root@invalid; then
-        echo "FAIL: implicit builder deployment accepted"; exit 1
-    fi
-    sed -n '/^main() {/,/^# Machine-side/p' "$INITOS_ROOT/sidecar/bin/setup-nixos" > "$WORK/main"
-    ! grep -Eq 'run_upgrade|switch-to-configuration|efibootmgr|systemctl reboot' "$WORK/main"
     "$busybox_bin" sh <<'SH'
 set --
 . "$SCRIPT"

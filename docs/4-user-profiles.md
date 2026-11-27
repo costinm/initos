@@ -3,18 +3,21 @@
 Save [boot updates](2-boot-upgrade.md) and [base NixOS generation changes](3-root-nixos.md)
 that need a reboot for a weekly or monthly maintenance window. Between
 reboots, update command-line tools and desktop apps in the accounts that
-use them. `initos-system-user` is the CLI bundle for `system`; `hostui` is
-the desktop bundle for `ui` or another desktop user.
+use them. InitOS does not require any specific user profile layout; as optional
+examples, `initos-system-user` (`examples/profiles/system`) is a CLI bundle
+for `system`, and `hostui` (`examples/profiles/ui`) is a desktop bundle for
+`ui` or another desktop user.
 
 ## Build and copy on the builder
 
-Set `SOURCE` to `github:costinm/initos` or `path:.` from the checkout, and
-`HOST` to the SSH target. Set `UI_SOURCE` to `github:costinm/initos?dir=examples/profiles/ui`
-or `path:./examples/profiles/ui` for a local checkout. Build only the bundles
-you need:
+Set `SYSTEM_SOURCE` to `github:costinm/initos?dir=examples/profiles/system` (or
+`path:./examples/profiles/system` with `--override-input initos path:.` for a
+local checkout), `UI_SOURCE` to `github:costinm/initos?dir=examples/profiles/ui`
+(or `path:./examples/profiles/ui`), and `HOST` to the SSH target. Build only the
+bundles you need (or your own Nix profile packages):
 
 ```sh
-SYSTEM_TOOLS=$(nix build "$SOURCE#initos-system-user" --no-link --print-out-paths)
+SYSTEM_TOOLS=$(nix build "$SYSTEM_SOURCE#initos-system-user" --no-link --print-out-paths)
 UI_TOOLS=$(nix build "$UI_SOURCE#hostui" --no-link --print-out-paths)
 nix copy --to "ssh-ng://root@$HOST?remote-store=daemon" "$SYSTEM_TOOLS" "$UI_TOOLS"
 printf 'SYSTEM_TOOLS=%s\nUI_TOOLS=%s\n' "$SYSTEM_TOOLS" "$UI_TOOLS"

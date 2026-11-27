@@ -37,6 +37,9 @@ destination path as `TOOLS` on the target.
 
 On the target as root, set `REF` to the signed release tag. The installer
 verifies it using the enrolled UEFI `db` and follows `/z/initos/next`.
+If the firmware objects are already present, it skips the firmware download.
+Otherwise it fetches missing layers, reusing layers recorded by earlier
+successful OCI upgrades.
 
 ```sh
 "$TOOLS/bin/setup-initos-host" prepare_oci "$REF"
@@ -101,4 +104,6 @@ efibootmgr -n "$BOOT_ENTRY"
 systemctl reboot
 ```
 
-After reconnecting, verify `BootCurrent` and host access.
+After reconnecting, verify `BootCurrent`, host slots, and mesh supervisor health
+on the target with `setup-initos-host host_status` and
+`setup-initos-host mesh_status`.

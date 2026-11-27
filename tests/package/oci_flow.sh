@@ -266,7 +266,16 @@ done
     prepare_oci "$ref" --first-install
     if prepare_oci "$ref" --first-install; then echo 'FAIL: installed over first slot'; exit 1; fi
     ln -s 102 "$UPDATE_DIR/next"
-    prepare_oci "$ref"
+    prepare_oci "$ref" > "$work/prepare-again.log" 2>&1
+    ! grep -q 'blob-fetch.*ref=.*-firmware@' "$work/prepare-again.log"
+    receipt="$UPDATE_DIR/boot-cfs/.firmware-layers"
+    [[ -s "$receipt" ]]
+    object=$(composefs-info --basedir="$UPDATE_DIR/boot-cfs/objects" \
+        objects "$work/packed/img/firmware-light.composefs" | sed -n '1p')
+    rm "$UPDATE_DIR/boot-cfs/objects/$object"
+    prepare_oci "$ref" > "$work/prepare-repair.log" 2>&1
+    grep -q 'already applied' "$work/prepare-repair.log"
+    [[ -f "$UPDATE_DIR/boot-cfs/objects/$object" ]]
     for slot in 101 102; do
         cmp "$work/packed/img/revision" "$UPDATE_DIR/$slot/revision"
         cmp "$work/packed/img/boot-initos-signed.vfat" "$UPDATE_DIR/$slot/boot-initos-signed.vfat"
@@ -321,6 +330,13 @@ sign_fixture slot.composefs
 INITOS_OCI="http://$registry/wrapper" bash "$script" publish "$work/release" "$registry/wrapper" fixture-delta "$work/fixture-delta.refs"
 manifest "$registry/wrapper-firmware:latest" | jq -e '(.layers | length)==2'
 diff <(jq '.layers[0]' "$work/firmware-before") <(manifest "$registry/wrapper-firmware:latest" | jq '.layers[0]')
+cpu_before=$(regctl image digest "$registry/wrapper:latest")
+cpu_firmware_before=$(regctl image digest "$registry/wrapper-firmware:latest")
+INITOS_OCI="http://$registry/wrapper" bash "$script" publish "$work/release" "$registry/wrapper" gpu-fixture
+diff <(manifest "$registry/wrapper:gpu-fixture") <(manifest "$registry/wrapper:latest-gpu")
+manifest "$registry/wrapper-firmware:latest-gpu" | jq -e '(.layers | length)==1'
+[[ "$(regctl image digest "$registry/wrapper:latest")" = "$cpu_before" ]]
+[[ "$(regctl image digest "$registry/wrapper-firmware:latest")" = "$cpu_firmware_before" ]]
 boot_ref=$(sed -n 's/^objects=//p' "$work/fixture-delta.refs")
 manifest "$boot_ref" | jq -e '(.layers | length)==1'
 INITOS_PUBLISH_LATEST=0 INITOS_OCI="http://$registry/date-only" bash "$script" publish "$work/release"

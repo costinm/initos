@@ -108,16 +108,23 @@ efibootmgr --create-only --disk "$DISK" --part 101 --bootnum 0101 --label 'InitO
 efibootmgr --create-only --disk "$DISK" --part 102 --bootnum 0102 --label 'InitOS 102' --loader '\EFI\BOOT\BOOTX64.EFI'
 ```
 
-Remove the USB and select **InitOS 101** in firmware. Follow the encrypted
-STATE prompt and retain the recovery password. InitOS creates
+Remove the USB and select **InitOS 101** in firmware. If `STATE` has not yet been
+provisioned and unlocked, locked-STATE fallback enters the verified local recovery
+shell (`initos-login`); follow the encrypted `STATE` provisioning prompt to
+create `/z/c` and retain the recovery password. InitOS creates
 `/z/initos/next -> 102` when it boots slot 101.
 
-On a fresh disk the signed sidecar is the initial system. Use its local
-console or select **Recovery** in the boot menu for a local recovery login.
-For SSH, provision `/home/ssh-mesh/.ssh/authorized_keys` before relying on
-remote access. See [`install-config`](../sidecar/README.md#mesh-boot-and-recovery)
-for optional local mesh configuration, or the [NixOS root guide](3-root-nixos.md)
-to add a distro root.
+Once `STATE` is provisioned and unlocked, normal boot expects at least one
+distro root under `/z/c/roots` with a standard `/sbin/init` or systemd
+(an empty `/z/c/roots` fails closed with `no executable distro init`). Stage any
+Linux rootfs there—or follow the optional [NixOS root example](3-root-nixos.md)
+or `examples/bin/setup-deb`—or boot explicitly with
+`INITOS_ROOT=Recovery` (for local `initos-login`) or `INITOS_ROOT=mesh-init`
+(once at least one root exists under `/z/c/roots`, **mesh-init** and **Recovery**
+also appear in the boot menu). For SSH, provision
+`/home/ssh-mesh/.ssh/authorized_keys` before relying on remote access; see
+[`install-config`](../sidecar/README.md#mesh-boot-and-recovery) for optional
+local mesh configuration.
 
 ## Manual disk setup
 

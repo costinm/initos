@@ -15,16 +15,19 @@ In every case, use a key whose certificate is enrolled on your targets.
 The upstream project’s signed releases are for machines that trust the
 upstream key.
 
+To change the enrolled signing key, see [key rotation](key-rotation.md).
+
 ## Sign in GitHub Actions
 
-If you trust GitHub Actions with your signing key, your fork can sign on
-pushes to `main`. Configure `INITOS_SIGNING_KEYS_B64` in the fork’s `signing`
-environment with the key archive containing `db.key` and `db.crt`.
-The workflow exports and publishes the same OCI release layout as the local
-steps below. Use `ghcr.io/OWNER/initos:latest` for CPU or
+If you trust GitHub Actions with your signing key, configure
+`INITOS_SIGNING_KEYS_B64` in your fork’s `signing` environment with the key
+archive containing `db.key` and `db.crt`. Run **Sign InitOS Release** on
+`main`, choosing CPU or NVIDIA and the unsigned input tags. It pulls the
+published images and uses the [incremental firmware publisher](#publish-with-incremental-firmware).
+Use `ghcr.io/OWNER/initos:latest` for CPU or
 `ghcr.io/OWNER/initos:latest-gpu` for NVIDIA with the
 [OCI updater](2-boot-upgrade.md). To deploy the exact release tested on a
-canary, use its pinned commit tag (`COMMIT_SHA` or `gpu-COMMIT_SHA`).
+canary, use the versioned tag printed in the signing job summary.
 
 ## Pull the unsigned images
 
@@ -105,17 +108,17 @@ operator uses `REGISTRY:TAG` for an
 
 Use this on a trusted publisher where the reviewed `initos-oci` and its
 registry tools are already installed and authenticated. It reuses the
-firmware baseline at `$REGISTRY-firmware:latest`, adding a delta when
-appropriate. The offline export above always produces a full baseline.
+firmware baseline for the selected channel, adding a delta when needed.
+The offline export above always produces a full baseline.
 
 ```sh
 initos-oci publish release "$REGISTRY" "$TAG"
 ```
 
-This also updates `latest` for both repositories. Use it for the CPU
-stream, or set `INITOS_PUBLISH_LATEST=0` when publishing a GPU tag so it
-doesn’t move the CPU tag. For a local packed release, use `target/packed`
-instead of `release`.
+Use a `gpu-` prefix on NVIDIA version tags. The publisher reads and moves
+`latest-gpu` for those tags and `latest` for CPU tags. Set
+`INITOS_PUBLISH_LATEST=0` to leave the stable tag unchanged.
+For a local packed release, use `target/packed` instead of `release`.
 
 ## Build and sign locally for development
 
