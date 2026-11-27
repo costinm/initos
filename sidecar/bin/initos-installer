@@ -1,0 +1,578 @@
+#!/usr/bin/env bash
+# Explicit local disk/STATE/slot installer called by operators and image tests.
+# Kept for independent provisioning/copy/ESP stages without live-update policy.
+set -euo pipefail
+
+# No prerequisites or writes: describe independent local stages.
+usage() {
+    cat <<'EOF'
+Usage: initos-installer COMMAND ...
+  Run locally with already installed tools on PATH.
+  efi-partitions DISK --yes      Add missing 64 MiB ESPs 101/102 in free GPT space
+      DISK may be a regular raw image with an existing GPT (sgdisk -o).
+  state-partition DISK [PARTITION] --yes
+      Find STATE, or create partition 1 with ext4 encrypt,verity and label STATE.
+      Optional PARTITION selects an existing partition on this disk; no format.
+      Raw image: partition 1; --source DIR explicitly rebuilds its ext4 from DIR.
+  label-state PARTITION --yes    Label existing ext4 STATE; never formats
+  mount PARTITION [MOUNTPOINT] --yes
+      Mount explicitly selected ext4 STATE (default /mnt/STATE); no label lookup
+  copy-composefs SRC DEST        ONLY add-only rsync (local SRC -> target DEST)
+  prepare-slot BOOT_DIR [SLOT] --release DIR --yes
+  prepare-slot BOOT_DIR [SLOT] --manifest FILE --yes
+       Use initos under mounted STATE or mount it directly as BOOT_DIR.
+       Read its next symlink for upgrades or specify slot 101 for a first
+       install. Print the slot and VFAT path.
+  install-config STATE DEFAULTS --yes
+       Explicit install-time copy of trusted normal mesh-init manifests from
+       DEFAULTS into STATE/c/home/system/etc/mesh-init; never run during boot.
+       Requires mounted writable ext4 STATE, encrypted c and existing unlocked
+       c/home/system/etc from initos init-c. No raw/offline staging support.
+       DEFAULTS must contain ssh-mesh.toml; lmesh.toml, init-console.toml and init-host-hook.toml
+       are optional. Other files (including the signed rescue console) are NOT
+       copied. Existing operator files and masks are preserved, including links.
+       Select trusted normal defaults explicitly; no download or service start.
+       Requires local lsattr (e2fsprogs). The optional init-console.toml drops
+       to UID 1000; the signed privileged rescue console is never imported.
+  install-slot STATE SLOT [ESP] --release DIR --yes
+  install-slot STATE SLOT [ESP] --clone-slot DIR --yes
+      Omit ESP only when STATE's disk contains exactly one EFI partition.
+      Raw ESP selector: /absolute/image.raw#101 (or #102), with --offline.
+      Offline STATE is a staging directory: copy only, then rebuild
+      with state-partition IMAGE --source STATE --yes. Test/dev only.
+      DIR contains img/slot.links, or is an explicit installed slot directory.
+      --manifest FILE may instead select the small trusted link list directly.
+      Copy its COMPLETE trusted boot CAS first, including firmware objects.
+      STATE must already be mounted ext4. SLOT is 101 or 102.
+      Hardlink artifacts, invalidate first-boot marker, write ESP with dd conv=fsync.
+      No firmware-variable access. Select the ESP in firmware manually.
+      No authentication, digest checks, readback or running-slot refusal.
+  status                        Read-only identity, disks and tool inspection
+  write-esp ESP VFAT --yes       Write payload to block ESP or raw IMAGE#NUMBER
+  reboot --yes                  Reboot through the running init; keep BootNext
+
+All paths must be absolute and local. Use the boot USB, an extracted signer
+image or its container with explicit device/volume access. Put /opt/initos/bin
+or /z/initos/opt/{initos,busybox}/bin and OS disk tools on PATH beforehand.
+copy-composefs ONLY adds files with --ignore-existing; no tool deployment.
+No stage copies root OS/Nix data, provisions c/TPM, runs GC, or changes BootOrder.
+Only install-config writes configuration beneath an already provisioned c.
+Optional boot entry/BootNext operations belong to setup-initos-host.
+Disk/mount writes REQUIRE --yes.
+No UID pre-check: real device/mount/EFI/reboot operations need OS privileges
+and fail with their OS/tool error. Raw mount IMAGE#1 skips with a message;
+use a staging tree instead. Raw images use 512-byte logical sectors.
+EOF
+}
+# No prerequisites: report a failure without changing storage.
+die() { echo "initos-installer: ERROR: $*" >&2; exit 1; }
+# Caller validates prerequisites/consent; log and execute its local operation.
+run() { printf 'RUN' >&2; printf ' %q' "$@" >&2; printf '\n' >&2; "$@"; }
+# Require a preinstalled executable on PATH; never acquire tools.
+need() { command -v "$1" >/dev/null || die "required local tool on PATH: $1"; }
+# No writes: reject nonlocal or ambiguous path arguments before dispatch.
+absolute() { [[ "$1" = /* && "$1" != *$'\n'* ]] || die "absolute path required: $1"; }
+# No writes: BusyBox realpath accepts a missing leaf, unlike GNU realpath -e.
+existing_path() {
+    [[ -e "$1" ]] || die "path must exist: $1"
+    realpath "$1"
+}
+# No writes: require explicit permission for disk and mount mutations.
+consent() { [[ "$yes" = 1 ]] || die "disk/ESP mutation requires --yes"; }
+# Requires a regular raw GPT file and numbered selector IMAGE#N; no loop device.
+image_partition() {
+    image=${1%#*}; number=${1##*#}
+    [[ "$image" != "$1" && "$number" =~ ^[0-9]+$ && -f "$image" && ! -b "$image" ]] ||
+        die "raw partition requires IMAGE#NUMBER"
+    local info
+    info=$(sgdisk -i "$number" "$image")
+    first=$(sed -n 's/^First sector: \([0-9]*\).*/\1/p' <<<"$info")
+    last=$(sed -n 's/^Last sector: \([0-9]*\).*/\1/p' <<<"$info")
+    [[ -n "$first" && -n "$last" ]] || die "missing raw partition $number"
+    sectors=$((last - first + 1))
+}
+
+# Requires consent and existing ESP; write payload bytes only, not GPT or tail.
+write_esp() {
+    local esp=$1 payload=$2 image number first last sectors
+    consent
+    if [[ "$esp" = *#* ]]; then
+        image_partition "$esp"
+        sgdisk -i "$number" "$image" | grep -qi '^Partition GUID code: C12A7328-F81F-11D2-BA4B-00A0C93EC93B ' ||
+            die "selected raw partition is not an ESP"
+        [[ $(stat -c %s "$payload") -le $((sectors * 512)) ]] || die "ESP payload too large"
+        run dd if="$payload" of="$image" bs=4M oflag=seek_bytes seek="$((first * 512))" conv=notrunc,fsync status=none
+    else
+        [[ -b "$esp" ]] || die "not a block ESP: $esp"
+        run dd if="$payload" of="$esp" bs=4M conv=fsync
+    fi
+}
+
+# Requires writable raw GPT; --source explicitly rebuilds STATE from a tree.
+# mkfs -d cannot enable fs-verity: verified test fixtures provision in the guest.
+image_state() (
+    local disk=$1 image number first last sectors temp info
+    [[ -z "${2:-}" ]] || die "raw disks select STATE partition 1 implicitly"
+    info=$(sgdisk -i 1 "$disk")
+    if ! grep -q '^First sector:' <<<"$info"; then
+        run sgdisk -n 1:0:0 -t 1:8300 -c 1:InitOS-STATE-new "$disk"
+    else
+        grep -qi '^Partition GUID code: C12A7328-F81F-11D2-BA4B-00A0C93EC93B ' <<<"$info" &&
+            die "STATE cannot be an ESP"
+        grep -q "^Partition name: 'STATE'\|^Partition name: 'InitOS-STATE-new'" <<<"$info" ||
+            die "raw partition 1 already exists and is not STATE"
+        if [[ -z "$source_tree" ]] && grep -q "^Partition name: 'STATE'" <<<"$info"; then
+            printf '%s#1\n' "$disk"; return
+        fi
+    fi
+    image_partition "$disk#1"
+    temp=$(mktemp "${disk}.state.XXXXXX")
+    trap 'rm -f "$temp"' EXIT
+    truncate -s "$((sectors * 512))" "$temp"
+    local -a populate=()
+    [[ -z "$source_tree" ]] || populate=(-d "$source_tree")
+    run mkfs.ext4 -q -b 4096 -O encrypt,verity,^inline_data -L STATE "${populate[@]}" "$temp"
+    run dd if="$temp" of="$disk" bs=4M oflag=seek_bytes seek="$((first * 512))" conv=notrunc,fsync status=none
+    run sgdisk -c 1:STATE "$disk"
+    printf '%s#1\n' "$disk"
+)
+# No device access: derive Linux's partition path from disk and number.
+partdev() {
+    case "$1" in *[0-9]) printf '%sp%s\n' "$1" "$2";; *) printf '%s%s\n' "$1" "$2";; esac
+}
+
+# Requires consent and writable GPT disk/file; block writes need OS privileges.
+efi_partitions() {
+    local disk=$1 slot part
+    consent
+    if [[ -f "$disk" && ! -b "$disk" ]]; then
+        [[ $(blkid -p -s PTTYPE -o value "$disk") = gpt ]] || die "existing GPT required"
+        for slot in 101 102; do
+            local info
+            info=$(sgdisk -i "$slot" "$disk")
+            if grep -q '^First sector:' <<<"$info"; then
+                grep -qi '^Partition GUID code: C12A7328-F81F-11D2-BA4B-00A0C93EC93B ' <<<"$info" || die "existing partition $slot is not an ESP"
+            else
+                run sgdisk -n "$slot:0:+64M" -t "$slot:EF00" -c "$slot:InitOS $slot" "$disk"
+            fi
+        done
+        return
+    fi
+    [[ -b "$disk" ]] || die "not a disk: $disk"
+    [[ $(lsblk -dnro TYPE "$disk") = disk ]] || die "whole disk required"
+    [[ $(blkid -p -s PTTYPE -o value "$disk") = gpt ]] || die "existing GPT required; no disk reset is provided"
+    for slot in 101 102; do
+        part=$(partdev "$disk" "$slot")
+        if [[ -b "$part" ]]; then
+            [[ $(lsblk -dnro PARTTYPE "$part" | tr A-F a-f) = c12a7328-f81f-11d2-ba4b-00a0c93ec93b ]] ||
+                die "existing partition $slot is not an ESP; left unchanged"
+            continue
+        fi
+        run sgdisk -n "$slot:0:+64M" -t "$slot:EF00" -c "$slot:InitOS $slot" "$disk"
+    done
+    run partprobe "$disk"
+    run udevadm settle
+}
+
+# Requires an explicit whole GPT disk; read identity only, never reset its table.
+state_disk() {
+    [[ -b "$1" ]] || die "not a disk: $1"
+    [[ $(lsblk -dnro TYPE "$1") = disk ]] || die "whole disk required"
+    [[ $(blkid -p -s PTTYPE -o value "$1") = gpt ]] || die "existing GPT required"
+}
+
+# Requires an explicit partition; reject ESPs before any STATE operation.
+state_device() {
+    [[ -b "$1" ]] || die "not a partition: $1"
+    [[ $(lsblk -dnro TYPE "$1") = part ]] || die "partition required"
+    [[ $(lsblk -dnro PARTTYPE "$1" | tr A-F a-f) != c12a7328-f81f-11d2-ba4b-00a0c93ec93b ]] ||
+        die "STATE cannot be an ESP"
+}
+
+# Requires consent/writable GPT; select this disk's STATE or add entry 1.
+# Existing partitions/FS are preserved; only our pending creation marker retries mkfs.
+state_partition() {
+    local disk part=${2:-} name kind label type found= pending=0 listing
+    consent
+    disk=$(existing_path "$1")
+    if [[ -f "$disk" && ! -b "$disk" ]]; then
+        [[ $(blkid -p -s PTTYPE -o value "$disk") = gpt ]] || die "existing GPT required"
+        image_state "$disk" "$part"; return
+    fi
+    [[ -z "$source_tree" ]] || die "--source is only supported for raw image STATE"
+    state_disk "$disk"
+    listing=$(lsblk -nrpo NAME,TYPE,PARTLABEL,PARTTYPE "$disk")
+    if [[ -n "$part" ]]; then
+        part=$(existing_path "$part")
+        state_device "$part"
+        while read -r name kind label type; do
+            [[ "$kind" != part || "$name" != "$part" ]] || found=$name
+        done <<<"$listing"
+        [[ -n "$found" ]] || die "selected partition is not on $disk"
+        state_existing "$found"
+        printf '%s\n' "$found"
+        return
+    fi
+    while read -r name kind label type; do
+        [[ "$kind" = part && ( "$label" = STATE || "$label" = InitOS-STATE-new ) ]] || continue
+        [[ -z "$found" ]] || die "multiple STATE partitions on $disk; select one explicitly"
+        state_device "$name"
+        found=$name
+        [[ "$label" != InitOS-STATE-new ]] || pending=1
+    done <<<"$listing"
+    if [[ -n "$found" ]]; then
+        if [[ "$pending" = 1 ]]; then
+            state_created "$found"
+            run sgdisk -c "$(cat "/sys/class/block/${found##*/}/partition"):STATE" "$disk"
+        else
+            state_existing "$found"
+        fi
+        printf '%s\n' "$found"
+        return
+    fi
+    part=$(partdev "$disk" 1)
+    [[ ! -b "$part" ]] || die "partition 1 already exists; select it explicitly if intended"
+    # sgdisk chooses aligned bounds of the largest free extent, never overlaps.
+    run sgdisk -n "1:0:0" -t "1:8300" -c "1:InitOS-STATE-new" "$disk"
+    run partprobe "$disk"
+    run udevadm settle
+    state_created "$part"
+    run sgdisk -c "1:STATE" "$disk"
+    printf '%s\n' "$part"
+}
+
+# Requires ext4; read its superblock to ensure boot-required features, no writes.
+state_features() {
+    local features
+    features=$(tune2fs -l "$1")
+    features=$(sed -n 's/^Filesystem features: *//p' <<<"$features")
+    [[ " $features " = *" verity "* && " $features " = *" encrypt "* ]] ||
+        die "ext4 requires existing encrypt and verity features"
+}
+
+# Requires a selected existing partition; inspect but never format or relabel it.
+state_existing() {
+    local fs
+    fs=$(blkid -p -s TYPE -o value "$1") || {
+        [[ $? = 2 ]] || die "cannot probe filesystem: $1"
+    }
+    if [[ "$fs" = ext4 ]]; then
+        state_features "$1"
+        [[ $(e2label "$1") = STATE ]] ||
+            echo "Existing ext4 preserved; use label-state $1 --yes to label STATE" >&2
+    else
+        echo "Existing partition preserved (${fs:-unformatted}); prepare its filesystem explicitly" >&2
+    fi
+}
+
+# Requires consent, OS write permission and new GPT marker; only retry blank media.
+state_created() {
+    local part=$1 fs rc
+    consent; state_device "$part"
+    fs=$(blkid -p -s TYPE -o value "$part") || {
+        rc=$?; [[ $rc = 2 ]] || die "cannot probe filesystem: $part"
+    }
+    if [[ "$fs" = ext4 ]]; then
+        state_features "$part"
+        [[ $(e2label "$part") = STATE ]] || die "existing ext4 preserved; use label-state $part --yes"
+        return
+    fi
+    if blkid -p "$part" >/dev/null; then die "partition is not blank: $part"; else rc=$?; fi
+    [[ $rc = 2 ]] || die "ambiguous/unreadable partition: $part"
+    [[ -z $(lsblk -dnro MOUNTPOINTS "$part") ]] || die "partition is mounted"
+    # Deliberately no inline_data: it breaks small-object fs-verity stability.
+    run mkfs.ext4 -b 4096 -O encrypt,verity,^inline_data -L STATE "$part"
+}
+
+# Requires consent/write permission and existing ext4; change only its label.
+label_state() {
+    local part=$1
+    consent; state_device "$part"
+    [[ $(blkid -p -s TYPE -o value "$part") = ext4 ]] || die "existing ext4 required"
+    [[ $(e2label "$part") != STATE ]] || return 0
+    run e2label "$part" STATE
+}
+
+# Requires consent, mount privileges, ext4 STATE and an empty mountpoint.
+# Reuse an identical mount; refuse other media or hidden files, never mount by label.
+mount_state() {
+    local part point=${2:-/mnt/STATE} mounted rc
+    consent
+    if [[ "$1" = *#* ]]; then
+        local image number first last sectors
+        image_partition "$1"
+        echo "Raw image mount skipped (no loop/mount privileges). Populate a staging directory and use state-partition IMAGE --source DIR --yes." >&2
+        return
+    fi
+    part=$(existing_path "$1")
+    # The mount tools resolve the absolute mountpoint; keep missing parents
+    # for mkdir -p rather than requiring GNU realpath -m.
+    state_device "$part"
+    [[ $(blkid -p -s TYPE -o value "$part") = ext4 ]] || die "existing ext4 required"
+    [[ $(e2label "$part") = STATE ]] || die "label partition STATE first"
+    mounted=$(findmnt -rn -M "$point" -o MAJ:MIN) || {
+        rc=$?; [[ $rc = 1 ]] || die "cannot inspect mountpoint: $point"
+        mounted=
+    }
+    if [[ -n "$mounted" ]]; then
+        [[ "$mounted" = "$(lsblk -dnro MAJ:MIN "$part")" ]] || die "$point mounts different media"
+        return
+    fi
+    [[ ! -e "$point" || -d "$point" ]] || die "mountpoint is not a directory"
+    [[ ! -d "$point" || -z $(find "$point" -mindepth 1 -maxdepth 1 -print -quit) ]] ||
+        die "mountpoint is not empty: $point"
+    run mkdir -p "$point"
+    run mount -t ext4 -- "$part" "$point"
+}
+
+# Requires local absolute paths and rsync; only add files, no root/tool setup.
+copy_composefs() {
+    local src=$1 dest=$2
+    # Invalidate before adding objects; interrupted copies retry at boot too.
+    if [[ "${dest##*/}" = objects ]]; then
+        run rm -f -- "${dest%/*}/.verity-ready"
+    else
+        run rm -f -- "$dest/.verity-ready"
+    fi
+    run rsync -aH --ignore-existing --protect-args --no-owner --no-group --omit-dir-times -- "$src/" "$dest/"
+}
+
+# Requires canonical unlocked encrypted directories, never creates their parents.
+# Directory access below encrypted c fails while locked; E rejects plaintext c.
+install_config() {
+    local state=$1 defaults=$2 path flags name dest
+    consent
+    [[ "$state" = "$(existing_path "$state")" ]] || die "STATE must be a canonical path"
+    [[ $(findmnt -rn -M "$state" -o FSTYPE) = ext4 ]] || die "mounted ext4 STATE required"
+    [[ ",$(findmnt -rn -M "$state" -o OPTIONS)," = *,rw,* ]] || die "writable STATE required"
+    path=$state
+    for name in c home system etc; do
+        path="$path/$name"
+        [[ -d "$path" && ! -L "$path" ]] || die "init-c provisioned unlocked directory required: $path"
+        flags=$(lsattr -d "$path") || die "cannot inspect encryption: $path"
+        [[ "${flags%% *}" = *E* ]] || die "encrypted directory required: $path"
+        [[ $(stat -c %d "$path") = "$(stat -c %d "$state")" ]] ||
+            die "configuration must remain on STATE"
+    done
+    dest="$path/mesh-init"
+    [[ ! -L "$dest" && ( ! -e "$dest" || -d "$dest" ) ]] ||
+        die "mesh-init configuration directory must not be a link or file"
+    [[ -f "$defaults/ssh-mesh.toml" ]] || die "trusted normal ssh-mesh.toml required"
+    # Do not introduce a second /dev/console owner on older installations.
+    # Even a dangling operator symlink is local policy: review it, don't migrate.
+    if [[ -e "$dest/initos-console.toml" || -L "$dest/initos-console.toml" ]]; then
+        [[ ! -e "$dest/init-console.toml" && ! -L "$dest/init-console.toml" ]] ||
+            die "both console manifests exist; review and retain one (no files migrated)"
+        [[ ! -e "$defaults/init-console.toml" && ! -L "$defaults/init-console.toml" ]] ||
+            die "legacy initos-console.toml present; review before installing init-console.toml"
+    fi
+    # Validate all selected inputs before making any changes. Never import the
+    # privileged recovery console from the sidecar's signed rescue defaults.
+    for name in ssh-mesh.toml lmesh.toml init-host-hook.toml init-console.toml; do
+        [[ ! -L "$defaults/$name" ]] || die "default must not be a symlink: $name"
+        [[ ! -e "$defaults/$name" || -f "$defaults/$name" ]] || die "default must be a file: $name"
+    done
+    [[ -d "$dest" ]] || run mkdir -- "$dest"
+    for name in ssh-mesh.toml lmesh.toml init-host-hook.toml init-console.toml; do
+        [[ -f "$defaults/$name" ]] || continue
+        [[ ! -e "$dest/$name" && ! -L "$dest/$name" ]] || continue
+        run cp -n -- "$defaults/$name" "$dest/$name"
+    done
+}
+
+# Requires installed inspection tools; read local identity/EFI/storage only.
+status() {
+    run hostname
+    run uname -r
+    run uptime
+    run ps -o pid,comm,args | awk 'NR == 1 || $1 == 1'
+    run readlink /proc/1/exe
+    local reboot_path
+    reboot_path=$(command -v reboot)
+    run ls -l "$reboot_path"
+    if [[ $(head -c 2 "$reboot_path") = '#!' ]]; then
+        run sed -n '1,80p' "$reboot_path"
+    fi
+    [[ ! -d /run/systemd/system ]] || run systemctl is-system-running || true
+    run cat /etc/machine-id
+    run lsblk -o NAME,SIZE,FSTYPE,PARTTYPE,PARTUUID,MOUNTPOINTS
+    run findmnt -T /z
+    run ls -ld /z/initos /z/img /z/initos/boot-cfs /opt/initos/bin || true
+    for tool in initos bash rsync; do
+        command -v "$tool" || true
+    done
+}
+
+# Requires consent/reboot privileges and systemd PID1; no EFI changes.
+reboot_target() {
+    consent
+    run sync
+    # PATH may select BusyBox reboot, whose default signal is not a
+    # systemd reboot request and can return success without a restart.
+    if [[ $(cat /proc/1/comm) = systemd ]]; then
+        need systemctl
+        run systemctl reboot
+    else
+        die "unsupported PID1; no automatic forced reboot"
+    fi
+}
+
+# Requires consent, mounted STATE and trusted CAS; --offline uses a staging tree.
+# Invalidate first-boot preparation, hardlink artifacts, then write only its ESP.
+install_slot() {
+    local state=$1 slot=$2 esp=${3:-} source
+    consent
+    case "$slot" in 101|102) ;; *) die "slot must be 101 or 102";; esac
+    local sources=0
+    [[ -z "$release" ]] || sources=$((sources + 1))
+    [[ -z "$clone" ]] || sources=$((sources + 1))
+    [[ -z "$manifest" ]] || sources=$((sources + 1))
+    [[ $sources = 1 ]] || die "choose --manifest FILE, --release DIR or --clone-slot DIR"
+    state=$(existing_path "$state")
+    if [[ -z "$esp" ]]; then
+        [[ "$offline" = 0 ]] || die "raw installation requires an explicit ESP selector"
+        local device disk candidate type count=0
+        device=$(findmnt -rn -M "$state" -o SOURCE)
+        disk=$(lsblk -dnro PKNAME "$device")
+        [[ -n "$disk" ]] || die "cannot identify STATE disk"
+        while read -r candidate type; do
+            if [[ "${type,,}" = c12a7328-f81f-11d2-ba4b-00a0c93ec93b ]]; then
+                esp=$candidate
+                count=$((count + 1))
+            fi
+        done < <(lsblk -nrpo NAME,PARTTYPE "/dev/$disk")
+        [[ "$count" = 1 ]] || die "select ESP explicitly: STATE disk has $count EFI partitions"
+    fi
+    if [[ "$esp" = *#* ]]; then
+        [[ "$offline" = 1 ]] || die "raw ESP requires --offline"
+        local image number first last sectors
+        image_partition "$esp"
+        [[ "$number" = "$slot" ]] || die "ESP partition number must match slot"
+        echo "Offline staging: copy only; rebuild raw STATE with --source." >&2
+    else
+        [[ "$offline" = 0 ]] || die "--offline requires a raw ESP selector"
+        esp=$(existing_path "$esp")
+        mountpoint -q "$state" || die "STATE must already be mounted"
+        [[ -b "$esp" ]] || die "not a block ESP: $esp"
+    fi
+    source=${manifest:-${clone:-${release}/img}/slot.links}
+    run rm -f -- "$state/initos/boot-cfs/.verity-ready"
+    link_slot "$state/initos" "$slot" "$source"
+    write_esp "$esp" "$state/initos/$slot/boot-initos-signed.vfat"
+}
+
+# Copy a trusted release or link a manifest from boot-cfs into the selected slot without accessing its ESP.
+prepare_slot() {
+    local boot=$1 slot=${2:-} repo object name has_vfat=0
+    consent
+    if [[ $# = 1 ]]; then
+        slot=$(readlink "$boot/next") || die "missing next slot link"
+    fi
+    case "$slot" in 101|102) ;; *) die "slot must be 101 or 102";; esac
+    [[ ( -n "$release" || -n "$manifest" ) && ! ( -n "$release" && -n "$manifest" ) && -z "$clone" ]] ||
+        die "prepare-slot requires --release DIR or --manifest FILE"
+    [[ ! -L "$boot" && -d "$boot" ]] || die "BOOT_DIR must be a real directory"
+    if ! mountpoint -q "$boot"; then
+        [[ "${boot##*/}" = initos ]] && mountpoint -q "${boot%/*}" ||
+            die "BOOT_DIR must be mounted or be initos under mounted STATE"
+    fi
+    [[ ! -L "$boot/$slot" && ! -L "$boot/boot-cfs" ]] || die "slot and boot-cfs must not be symlinks"
+    repo="$boot/boot-cfs"
+    if [[ -n "$release" ]]; then
+        [[ -f "$release/img/slot.links" && -f "$release/img/boot-initos-signed.vfat" ]] ||
+            die "expected a trusted packed release"
+        mkdir -p "$repo"
+        copy_composefs "$release/img/composefs/objects" "$repo/objects"
+        link_slot "$boot" "$slot" "$release/img/slot.links"
+        cmp -s "$release/img/boot-initos-signed.vfat" "$boot/$slot/boot-initos-signed.vfat" ||
+            die "slot VFAT image does not match the packed release"
+    else
+        [[ -f "$manifest" ]] || die "manifest file must exist: $manifest"
+        [[ -d "$repo/objects" && ! -L "$repo/objects" ]] || die "objects directory must exist: $repo/objects"
+        while IFS=$'\t' read -r object name || [[ -n "${object:-}${name:-}" ]]; do
+            [[ "$object" != /* && "$object" != *..* &&
+               -n "$name" && "$name" != */* && "$name" != .* ]] || die "invalid link path"
+            [[ -f "$repo/objects/$object" ]] || die "missing CAS object: $object"
+            [[ "$name" != boot-initos-signed.vfat ]] || has_vfat=1
+        done < "$manifest"
+        [[ "$has_vfat" = 1 ]] || die "manifest missing boot-initos-signed.vfat"
+        link_slot "$boot" "$slot" "$manifest"
+    fi
+    echo "Prepared slot $slot: $boot/$slot/boot-initos-signed.vfat"
+}
+
+# Materialize the release's slot links from the boot object store.
+link_slot() {
+    local boot=$1 slot=$2 source=$3 repo="$1/boot-cfs" object name
+    [[ ! -L "$boot/$slot" ]] || die "slot directory must not be a symlink"
+    mkdir -p "$boot/$slot" "$repo/images/refs"
+    while IFS=$'\t' read -r object name; do
+        [[ "$object" != /* && "$object" != *..* &&
+           -n "$name" && "$name" != */* && "$name" != .* ]] || die "invalid link path"
+        [[ "$repo/objects/$object" -ef "$boot/$slot/$name" ]] ||
+            run ln -f -- "$repo/objects/$object" "$boot/$slot/$name"
+    done < "$source"
+    [[ "$source" -ef "$boot/$slot/slot.links" ]] ||
+        run cp -- "$source" "$boot/$slot/slot.links"
+    run ln -f -- "$boot/$slot/slot.composefs" "$repo/images/refs/slot-$slot.composefs"
+    run ln -sfn 101 "$boot/stable"
+    run ln -sfn 102 "$boot/canary"
+}
+
+# No implicit stages: validate local arguments and dispatch only the chosen action.
+main() {
+    release= clone= manifest= source_tree= yes=0 offline=0
+    local -a args=()
+    while (( $# )); do
+        case "$1" in
+            --manifest|--release|--clone-slot|--source)
+                (( $# >= 2 )) || die "missing value for $1"
+                case "$1" in
+                    --manifest) manifest=$2;;
+                    --source) source_tree=$2;;
+                    --release) release=$2;; --clone-slot) clone=$2;;
+                esac; shift 2;;
+            --yes) yes=1; shift;;
+            --offline) offline=1; shift;;
+            -h|--help|help) usage; return;;
+            --*) die "unknown option: $1";;
+            *) args+=("$1"); shift;;
+        esac
+    done
+    (( ${#args[@]} )) || { usage; return 2; }
+    local cmd=${args[0]} value
+    set -- "${args[@]:1}"
+    case "$cmd" in
+        efi-partitions) [[ $# = 1 ]] || die "$cmd DISK";;
+        state-partition) [[ $# = 1 || $# = 2 ]] || die "state-partition DISK [PARTITION]";;
+        label-state) [[ $# = 1 ]] || die "$cmd PARTITION";;
+        mount) [[ $# = 1 || $# = 2 ]] || die "mount PARTITION [MOUNTPOINT]";;
+        copy-composefs) [[ $# = 2 ]] || die "copy-composefs SRC DEST";;
+        install-config) [[ $# = 2 ]] || die "install-config STATE DEFAULTS";;
+        prepare-slot) [[ $# = 1 || $# = 2 ]] || die "prepare-slot BOOT_DIR [SLOT]";;
+        install-slot) [[ $# = 2 || $# = 3 ]] || die "install-slot STATE SLOT [ESP]";;
+        write-esp) [[ $# = 2 ]] || die "write-esp ESP VFAT";;
+        status) [[ $# = 0 ]] || die "status takes no arguments";;
+        reboot) [[ $# = 0 ]] || die "reboot takes no arguments";;
+        *) die "unknown stage: $cmd";;
+    esac
+    for value in "$manifest" "$release" "$clone" "$source_tree"; do [[ -z "$value" ]] || absolute "$value"; done
+    [[ -z "$source_tree" || "$cmd" = state-partition ]] || die "--source requires state-partition"
+    [[ "$offline" = 0 || "$cmd" = install-slot ]] || die "--offline requires install-slot"
+    for value in "$@"; do
+        [[ ( "$cmd" = install-slot || "$cmd" = prepare-slot ) && "$value" = "${2:-}" ]] || absolute "$value"
+    done
+    case "$cmd" in
+        efi-partitions) efi_partitions "$@";;
+        state-partition) state_partition "$@";;
+        label-state) label_state "$@";; mount) mount_state "$@";;
+        copy-composefs) copy_composefs "$@";; install-slot) install_slot "$@";;
+        prepare-slot) prepare_slot "$@";;
+        install-config) install_config "$@";;
+        write-esp) write_esp "$@";;
+        status) status;;
+        reboot) reboot_target;;
+    esac
+}
+
+if [[ "${BASH_SOURCE[0]:-$0}" = "$0" ]]; then main "$@"; fi

@@ -1,0 +1,719 @@
+#!/usr/bin/env bash
+# Packs/transports signed releases and CAS for builders, CI and operator imports.
+# Kept for OCI packaging, publication and verified firmware-object acquisition.
+
+set -euo pipefail
+
+# Prefer the shipped static tools, including when this tree is relocated.
+oci_bin=${BASH_SOURCE[0]}
+case "$oci_bin" in */*) oci_bin=${oci_bin%/*} ;; *) oci_bin=. ;; esac
+export PATH="$(cd -- "$oci_bin" && pwd):${PATH:-}"
+unset oci_bin
+
+usage() {
+    cat >&2 <<'EOF'
+Usage:
+  initos-oci pack SIGNED_BOOT_DIR FIRMWARE_OBJECTS RELEASE_DIR
+  initos-oci export RELEASE_DIR OCI_LAYOUT
+  initos-oci baseline OBJECTS OCI_LAYOUT TAG INVENTORY
+  initos-oci delta OBJECTS BASE_INVENTORY OCI_LAYOUT BASE_TAG TAG INVENTORY
+  initos-oci ratio OCI_LAYOUT TAG [PERCENT]
+  initos-oci images IMG_DIR OCI_LAYOUT TAG
+  initos-oci os-images IMG_DIR OCI_LAYOUT TAG debian.composefs|nixos.composefs
+  initos-oci publish RELEASE_DIR [REGISTRY/PREFIX [VERSION [OUTPUT_REFS]]]
+  initos-oci serve [ADDRESS]
+  initos-oci import OCI_SOURCE COMPOSEFS_IMAGE
+  initos-oci import-docker IMAGE [COMPOSEFS_IMAGE]
+
+publish requires REGISTRY/PREFIX or INITOS_OCI. Defaults: UTC date
+VERSION, RELEASE_DIR/release.refs. Also moves latest unless
+INITOS_PUBLISH_LATEST=0. An http:// prefix explicitly enables insecure HTTP.
+
+export builds an offline OCI layout tagged firmware and release.
+
+serve defaults to loopback and in-memory storage. Set INITOS_REGISTRY_DATA_DIR
+to store blobs on disk. Crane still keeps manifests/tags in memory: republish
+them after restarting the service; disk storage alone is not a durable registry.
+
+OBJECTS is a composefs digest store (HH/62-hex-digits). baseline creates a
+one-layer OCI image. delta adds all objects absent from BASE_INVENTORY to an
+existing BASE_TAG. ratio exits 0 when the cumulative compressed delta is no
+larger than PERCENT (default 20) of the compressed baseline, and exits 10 when
+a new baseline should be made.
+
+OCI_SOURCE is a registry reference (ghcr.io/OWNER/IMAGE:TAG) or
+ocidir:///path/to/layout:tag. Legacy docker:// and oci: prefixes are also
+accepted. import must run as root and installs verified,
+fs-verity-enabled objects in /z/initos/boot-cfs/objects.
+
+import-docker is the no-skopeo/no-nix path: IMAGE is any docker/podman-
+pullable tag whose root contains /objects (the published initos-firmware
+artifact, or one loaded from 'docker save' output). It copies /objects out
+of a created container, checks every file's sha256 against its HH/name
+content-addressed path, enables fs-verity, and installs into
+/z/initos/boot-cfs/objects - idempotent. COMPOSEFS_IMAGE (a slot's
+firmware-light.composefs) is optional: when given, a completeness check
+reports any objects still missing for it.
+EOF
+    exit "${1:-2}"
+}
+
+need() {
+    command -v "$1" >/dev/null 2>&1 || {
+        echo "ERROR: required command is missing: $1" >&2
+        exit 1
+    }
+}
+
+# Copy only the selected signed firmware closure, dereferencing store symlinks.
+release_copy_closure() {
+    local image=$1 source=$2 dest=$3 object
+    composefs-info --basedir="$source" objects "$image" > "$stage/firmware.inventory"
+    mkdir -p "$dest"
+    while IFS= read -r object; do
+        [[ "$object" =~ ^[0-9a-f]{2}/[0-9a-f]{62}$ ]] || return 1
+        [ -f "$source/$object" ] || { echo "ERROR: missing closure object $object" >&2; return 1; }
+        mkdir -p "$dest/${object%/*}"
+        cp -L "$source/$object" "$dest/$object"
+    done < "$stage/firmware.inventory"
+}
+
+# Installer contract: fs-verity object-relative path TAB flat artifact name.
+# All object references are hardlinks to the one private staged payload copy.
+slot_links() {
+    local d=$1 f digest object
+    : > "$d/slot.links"
+    for f in "$d"/*; do
+        [ -f "$f" ] || continue
+        [ "${f##*/}" != slot.links ] || continue
+        digest=$(fsverity digest "$f" | awk '{print $1}' | sed 's/^sha256://')
+        [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+        object="${digest:0:2}/${digest:2}"
+        mkdir -p "$d/composefs/objects/${digest:0:2}"
+        if [ -f "$d/composefs/objects/$object" ]; then
+            cmp -s "$f" "$d/composefs/objects/$object" || return 1
+            # Deduplicate identical flat artifacts too, without modifying bytes.
+            [ "$f" -ef "$d/composefs/objects/$object" ] ||
+                ln -f "$d/composefs/objects/$object" "$f"
+        else
+            ln "$f" "$d/composefs/objects/$object"
+        fi
+        printf '%s\t%s\n' "$object" "${f##*/}" >> "$d/slot.links"
+    done
+}
+
+slot_composefs() {
+    local d=$1 f
+    mkdir "$stage/slot"
+    for f in "$d"/*; do
+        [ -f "$f" ] || continue
+        ln "$f" "$stage/slot/"
+    done
+    # No --digest-store: generate metadata without copying large payloads.
+    mkcomposefs --use-epoch --threads=1 "$stage/slot" "$d/slot.composefs"
+    SIGNING_KEYS_REQUIRED=1 sign.sh image "$d" slot.composefs
+    slot_links "$d"
+    rm -rf "$stage/slot"
+}
+
+# Fresh named releases only. A sibling writer lock serializes packers; the
+# final rename exposes the complete tree at once. Published paths never change.
+pack() (
+    local signed="${1:?signed boot directory}" firmware="${2:?firmware objects}" release="${3:?release directory}"
+    local stage f name
+    [ -n "${SECRETS:-}" ] || { echo "ERROR: pack requires explicit SECRETS" >&2; exit 1; }
+    for tool in mkcomposefs composefs-info fsverity sign.sh flock; do need "$tool"; done
+    signed=$(realpath "$signed")
+    mkdir -p "$(dirname "$release")"
+    release="$(cd "$(dirname "$release")" && pwd)/$(basename "$release")"
+    exec {pack_lock}>"${release}.pack.lock"
+    flock "$pack_lock"
+    if [ -e "$release" ] || [ -L "$release" ]; then
+        [ -d "$release" ] && [ ! -L "$release" ] && rmdir "$release" || {
+            echo "ERROR: release path must be empty or absent: $release" >&2; exit 1;
+        }
+    fi
+    stage=$(mktemp -d "${release}.pack.XXXXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    mkdir "$stage/img"
+    # Never hardlink back to caller-owned signed inputs: later signing must
+    # not be able to mutate an already packaged release.
+    for f in "$signed/img"/*; do
+        [ -f "$f" ] || { echo "ERROR: expected flat signed boot files: $f" >&2; exit 1; }
+        name=${f##*/}
+        case "$name" in slot.*) echo "ERROR: input is already packaged" >&2; exit 1 ;; esac
+        cp -L "$f" "$stage/img/$name"
+    done
+    for name in initos.erofs boot-initos-signed.vfat firmware-light.composefs; do
+        [ -f "$stage/img/$name" ] || { echo "ERROR: missing signed payload $name" >&2; exit 1; }
+        compgen -G "$stage/img/$name.*.db.sig" >/dev/null || {
+            echo "ERROR: missing detached db signature for $name" >&2; exit 1;
+        }
+    done
+    release_copy_closure "$stage/img/firmware-light.composefs" "$firmware" "$stage/img/composefs/objects"
+    slot_composefs "$stage/img"
+    rm "$stage/firmware.inventory"
+    # Retain the publisher's shared lock contract inside each immutable release.
+    : > "$stage/.release.lock"
+    mv -T -n "$stage" "$release"
+    [ ! -d "$stage" ] || { echo "ERROR: release path appeared during pack: $release" >&2; exit 1; }
+    trap - EXIT
+)
+
+# Select both signed closures before writing any OCI layers.
+release_objects() {
+    local img=$1 stage=$2 image
+    for image in slot.composefs firmware-light.composefs; do
+        [ -f "$img/$image" ] || return 1
+        compgen -G "$img/$image.*.db.sig" >/dev/null || {
+            echo "ERROR: missing detached db signature for $image" >&2; return 1;
+        }
+    done
+    closure_objects "$img/slot.composefs" "$img/composefs/objects" "$stage/boot-objects"
+    closure_objects "$img/firmware-light.composefs" "$img/composefs/objects" "$stage/firmware-objects"
+}
+
+release_index() {
+    local stage=$1 kind digest size comma=
+    printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":['
+    for kind in objects images firmware; do
+        digest=$(regctl image digest "ocidir://$stage/$kind:release")
+        [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+        size=$(regctl manifest get "ocidir://$stage/$kind:release" --format '{{.GetDescriptor.Size}}')
+        [[ "$size" =~ ^[0-9]+$ ]] || return 1
+        printf '%s{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"%s","size":%s,"annotations":{"info.webinf.initos.role":"%s"}}' \
+            "$comma" "$digest" "$size" "$kind"
+        comma=,
+    done
+    printf ']}'
+}
+
+# Export full baselines without registry access. The caller copies the firmware
+# tag to the sibling repo, then copies the release index and all its children.
+export_release() (
+    local release="${1:?release directory}" output="${2:?OCI layout}" stage img kind
+    need regctl
+    need composefs-info
+    [ -d "$release/img/composefs/objects" ] || {
+        echo "ERROR: expected unpacked signed release/img/composefs/objects" >&2; exit 1;
+    }
+    exec {release_lock}<"$release/.release.lock"
+    flock -s "$release_lock"
+    img=$(realpath "$release/img")
+    mkdir -p "$(dirname "$output")"
+    [ ! -e "$output" ] && [ ! -L "$output" ] || {
+        echo "ERROR: OCI layout already exists: $output" >&2; exit 1;
+    }
+    stage=$(mktemp -d "$(realpath "$(dirname "$output")")/.oci-export.XXXXXXXX")
+    trap 'chmod -R u+w "$stage"; rm -rf "$stage"' EXIT
+    release_objects "$img" "$stage"
+    ( baseline "$stage/boot-objects" "$stage/objects" release "$stage/boot.inventory" )
+    ( images "$img" "$stage/images" release )
+    ( baseline "$stage/firmware-objects" "$stage/firmware" release "$stage/firmware.inventory" )
+    for kind in objects images firmware; do
+        regctl image copy "ocidir://$stage/$kind:release" "ocidir://$stage/layout:$kind"
+    done
+    release_index "$stage" > "$stage/index"
+    regctl manifest put "ocidir://$stage/layout:release" \
+        --content-type application/vnd.oci.image.index.v1+json < "$stage/index"
+    mv -T -n "$stage/layout" "$output"
+    [ ! -d "$stage/layout" ] || {
+        echo "ERROR: OCI layout path appeared during export: $output" >&2; exit 1;
+    }
+)
+
+# Distributor-side only, no root or target access. Publish the COMPLETE
+# signed boot release (including nested firmware objects), then print/save
+# immutable refs. Tags are discovery pointers, not authorization. Targets
+# authenticate signed metadata with their enrolled key, never registry trust.
+publish() (
+    local release="${1:?release directory}"
+    local prefix="${2:-${INITOS_OCI:-}}"
+    [ -n "$prefix" ] || {
+        echo "ERROR: publish requires REGISTRY/PREFIX or INITOS_OCI" >&2; exit 2;
+    }
+    local version="${3:-$(date -u +%Y%m%dT%H%M%SZ)}"
+    local output="${4:-$release/release.refs}" stage host img firmware rebased=0
+    case "$prefix" in
+        http://*) export OCI_INSECURE=1; prefix=${prefix#http://} ;;
+        https://*) prefix=${prefix#https://} ;;
+    esac
+    prefix=${prefix%/}
+    [ -n "$prefix" ] || {
+        echo "ERROR: publish requires REGISTRY/PREFIX or INITOS_OCI" >&2; exit 2;
+    }
+    need regctl
+    need composefs-info
+    [ -d "$release/img/composefs/objects" ] || {
+        echo "ERROR: expected unpacked signed release/img/composefs/objects" >&2; exit 1;
+    }
+    exec {release_lock}>"$release/.release.lock"
+    flock -s "$release_lock"
+    img=$(realpath "$release/img")
+    stage=$(mktemp -d "$release/.publish.XXXXXXXX")
+    trap 'chmod -R u+w "$stage"; rm -rf "$stage"' EXIT
+    # Independently filter both signed metadata closures, even for old release
+    # directories whose loose CAS accumulated objects from earlier generations.
+    release_objects "$img" "$stage"
+    ( baseline "$stage/boot-objects" "$stage/objects" release "$stage/boot.inventory" )
+    ( images "$img" "$stage/images" release )
+    host=${prefix%%/*}
+    local -a opts=()
+    [ "${OCI_INSECURE:-0}" != 1 ] || opts=(--host "reg=$host,tls=disabled")
+    firmware="$prefix-firmware"
+    [[ "$version" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]] || {
+        echo "ERROR: invalid release tag" >&2; exit 2;
+    }
+    # Firmware alone has an independent add-only baseline/delta history.
+    # Its inventory is embedded in its OCI config, never an extraction path.
+    if regctl "${opts[@]}" image copy "$firmware:latest" "ocidir://$stage/firmware:base"; then
+        regctl image config "ocidir://$stage/firmware:base" \
+            --format '{{index .Config.Labels "info.webinf.initos.inventory"}}' > "$stage/base.inventory"
+        LC_ALL=C sort -u "$stage/base.inventory" -o "$stage/base.inventory"
+        [ -s "$stage/base.inventory" ] || { echo "ERROR: firmware inventory missing" >&2; exit 1; }
+        ( delta "$stage/firmware-objects" "$stage/base.inventory" "$stage/firmware" base release "$stage/firmware.inventory" )
+        if ( ratio "$stage/firmware" release "${INITOS_FIRMWARE_DELTA_PERCENT:-20}" ); then
+            :
+        else
+            status=$?
+            [ "$status" = 10 ] || exit "$status"
+            rebased=1
+        fi
+    else
+        rebased=1
+    fi
+    if [ "$rebased" = 1 ]; then
+        rm -rf "$stage/firmware"
+        ( baseline "$stage/firmware-objects" "$stage/firmware" release "$stage/firmware.inventory" )
+    fi
+    regctl "${opts[@]}" image copy "ocidir://$stage/firmware:release" "$firmware:$version"
+    if [ "${INITOS_PUBLISH_LATEST:-1}" = 1 ]; then
+        regctl "${opts[@]}" image copy "ocidir://$stage/firmware:release" "$firmware:latest"
+    fi
+    local kind digest
+    : > "$stage/refs"
+    release_index "$stage" > "$stage/index"
+    for kind in objects images firmware; do
+        # The children must live in the index's repository (standard OCI
+        # descriptor semantics). Resolve from the local immutable layout,
+        # never by re-reading a potentially concurrently moved remote tag.
+        digest=$(regctl image digest "ocidir://$stage/$kind:release")
+        [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
+        regctl "${opts[@]}" image copy "ocidir://$stage/$kind:release" "$prefix:$kind-$version"
+        if [ "$kind" = firmware ]; then
+            printf '%s=%s\n' "$kind" "$firmware@$digest" >> "$stage/refs"
+        else
+            printf '%s=%s\n' "$kind" "$prefix@$digest" >> "$stage/refs"
+        fi
+    done
+    # A single index anchors the release. Each tag PUT is atomic; no target can
+    # combine children from two releases even during concurrent publication.
+    regctl "${opts[@]}" manifest put "$prefix:$version" \
+        --content-type application/vnd.oci.image.index.v1+json < "$stage/index"
+    if [ "${INITOS_PUBLISH_LATEST:-1}" = 1 ]; then
+        regctl "${opts[@]}" manifest put "$prefix:latest" \
+            --content-type application/vnd.oci.image.index.v1+json < "$stage/index"
+    fi
+    install -m 0644 "$stage/refs" "$output"
+    cat "$output"
+    echo "release=$prefix:$version"
+    [ "${INITOS_PUBLISH_LATEST:-1}" != 1 ] || echo "release=$prefix:latest"
+)
+
+# Build-only composefs-info enumeration. Symlinks avoid another payload-sized
+# staging copy; baseline materializes regular, epoch-stamped transport files.
+closure_objects() {
+    local image=$1 source=$2 dest=$3 object
+    need composefs-info
+    mkdir -p "$dest"
+    composefs-info --basedir="$source" objects "$image" > "$dest.inventory"
+    while IFS= read -r object; do
+        [[ "$object" =~ ^[0-9a-f]{2}/[0-9a-f]{62}$ ]] || {
+            echo "ERROR: invalid closure object: $object" >&2; return 1;
+        }
+        [ -f "$source/$object" ] || { echo "ERROR: missing closure object: $object" >&2; return 1; }
+        mkdir -p "$dest/${object%/*}"
+        ln -s "$(realpath "$source/$object")" "$dest/$object"
+    done < "$dest.inventory"
+}
+# Untrusted distribution service only. No SSH, credentials for targets, root,
+# signing keys or access to target state. Default is loopback-only.
+serve() {
+    need crane
+    local -a storage=()
+    if [ -n "${INITOS_REGISTRY_DATA_DIR:-}" ]; then
+        mkdir -p -- "$INITOS_REGISTRY_DATA_DIR"
+        storage=(--disk "$INITOS_REGISTRY_DATA_DIR")
+        echo "RUN distributor: disk blobs at $INITOS_REGISTRY_DATA_DIR; manifests/tags remain volatile" >&2
+    fi
+    echo "RUN distributor: crane registry serve --address ${1:-127.0.0.1:5058}" >&2
+    exec crane registry serve --address "${1:-127.0.0.1:5058}" "${storage[@]}"
+}
+
+check_objects() {
+    local objects="${1:?objects directory is required}"
+    [ -d "${objects}" ] || { echo "ERROR: object directory not found: ${objects}" >&2; exit 1; }
+    find -L "${objects}" -type f | while IFS= read -r object; do
+        relative=${object#"${objects}"/}
+        case "${relative}" in *[!0-9a-f/]*) echo "ERROR: invalid composefs object path: ${relative}" >&2; exit 1 ;; esac
+        case "${relative}" in
+            [0-9a-f][0-9a-f]/[0-9a-f][0-9a-f][0-9a-f]*) ;;
+            *) echo "ERROR: invalid composefs object path: ${relative}" >&2; exit 1 ;;
+        esac
+        [ "${#relative}" -eq 65 ] || {
+            echo "ERROR: invalid composefs object digest path: ${relative}" >&2
+            exit 1
+        }
+    done
+}
+
+write_inventory() {
+    local objects="${1:?objects directory is required}"
+    local inventory="${2:?inventory path is required}"
+    find -L "${objects}" -type f | sed "s#^${objects}/##" | LC_ALL=C sort > "${inventory}"
+}
+
+materialize() {
+    local objects="${1:?objects directory is required}"
+    local inventory="${2:?inventory path is required}"
+    local destination="${3:?destination is required}"
+    local relative source target
+    install -d -m 0755 "${destination}"
+    while IFS= read -r relative; do
+        [ -n "${relative}" ] || continue
+        source="${objects}/${relative}"
+        [ -f "${source}" ] || { echo "ERROR: inventory object is missing: ${relative}" >&2; exit 1; }
+        target="${destination}/${relative}"
+        install -d -m 0755 "$(dirname "${target}")"
+        cp -L "${source}" "${target}"
+        chmod 0444 "${target}"
+        touch -h -d '@0' "${target}"
+    done < "${inventory}"
+    find "${destination}" -type d -exec touch -d '@0' '{}' +
+}
+
+configure_image() {
+    local image="${1:?image is required}"
+    local kind="${2:?kind is required}"
+    umoci config --no-history --created 1970-01-01T00:00:00Z \
+        --config.label org.opencontainers.image.title=initos-firmware-cas \
+        --config.label info.webinf.initos.firmware.kind="${kind}" \
+        --image "${image}"
+}
+
+# Local layout metadata only; never read or modify registry tags here.
+cas_manifest() {
+    local layout=$1 tag=$2 digest
+    digest=$(jq -er --arg tag "$tag" \
+        '.manifests[] | select(.annotations["org.opencontainers.image.ref.name"] == $tag) | .digest' \
+        "$layout/index.json")
+    cat "$layout/blobs/sha256/${digest#sha256:}"
+}
+
+cas_save_manifest() {
+    local layout=$1 tag=$2 file=$3 digest size
+    digest=$(sha256sum "$file"); digest=${digest%% *}
+    size=$(stat -c %s "$file")
+    cp "$file" "$layout/blobs/sha256/$digest"
+    jq --arg tag "$tag" --arg digest "sha256:$digest" --argjson size "$size" \
+        '(.manifests[] | select(.annotations["org.opencontainers.image.ref.name"] == $tag)) |=
+            (.digest=$digest | .size=$size)' "$layout/index.json" > "$file.index"
+    mv "$file.index" "$layout/index.json"
+}
+
+# Inventory lives in the standard OCI config, not in target-extracted paths.
+# It is an untrusted publisher optimization; signed images authorize closure.
+record_inventory() {
+    local layout=$1 tag=$2 inventory=$3 stage=$4 digest size config
+    need jq
+    cas_manifest "$layout" "$tag" > "$stage/manifest"
+    config=$(jq -er '.config.digest' "$stage/manifest")
+    jq --rawfile inventory "$inventory" \
+        '.config.Labels["info.webinf.initos.inventory"]=$inventory' \
+        "$layout/blobs/sha256/${config#sha256:}" > "$stage/config"
+    digest=$(sha256sum "$stage/config"); digest=${digest%% *}
+    size=$(stat -c %s "$stage/config")
+    cp "$stage/config" "$layout/blobs/sha256/$digest"
+    jq --arg digest "sha256:$digest" --argjson size "$size" \
+        '.config.digest=$digest | .config.size=$size' "$stage/manifest" > "$stage/updated"
+    cas_save_manifest "$layout" "$tag" "$stage/updated"
+}
+
+baseline() {
+    local objects="${1:?objects directory is required}"
+    local layout="${2:?OCI layout is required}"
+    local tag="${3:?tag is required}"
+    local inventory="${4:?inventory path is required}"
+    local stage
+    need umoci
+    check_objects "${objects}"
+    install -d -m 0755 "$(dirname "${inventory}")"
+    write_inventory "${objects}" "${inventory}"
+    stage=$(mktemp -d "${layout%/*}/.oci-baseline.XXXXXX")
+    trap 'chmod -R u+w "${stage}" 2>/dev/null || true; rm -rf -- "${stage}"' EXIT
+    [ ! -e "${layout}/oci-layout" ] || { echo "ERROR: OCI layout already exists: ${layout}" >&2; exit 1; }
+    umoci init --layout "${layout}"
+    umoci new --image "${layout}:${tag}"
+    materialize "$objects" "$inventory" "$stage/objects"
+    umoci insert --rootless --history.created 1970-01-01T00:00:00Z \
+        --history.created_by initos-oci --image "$layout:$tag" "$stage/objects" /objects
+    configure_image "${layout}:${tag}" baseline
+    record_inventory "$layout" "$tag" "$inventory" "$stage"
+    chmod -R u+w "${stage}" 2>/dev/null || true
+    rm -rf -- "${stage}"
+    trap - EXIT
+}
+
+delta() {
+    local objects="${1:?objects directory is required}"
+    local base_inventory="${2:?base inventory is required}"
+    local layout="${3:?OCI layout is required}"
+    local base_tag="${4:?base tag is required}"
+    local tag="${5:?tag is required}"
+    local inventory="${6:?inventory path is required}"
+    local current delta_inventory stage
+    need comm
+    need umoci
+    check_objects "${objects}"
+    [ -f "${base_inventory}" ] || { echo "ERROR: base inventory not found: ${base_inventory}" >&2; exit 1; }
+    current=$(mktemp "${inventory}.current.XXXXXX")
+    delta_inventory=$(mktemp "${inventory}.delta.XXXXXX")
+    stage=$(mktemp -d "${layout%/*}/.oci-delta.XXXXXX")
+    trap 'rm -f -- "${current}" "${delta_inventory}"; chmod -R u+w "${stage}" 2>/dev/null || true; rm -rf -- "${stage}"' EXIT
+    write_inventory "${objects}" "${current}"
+    LC_ALL=C comm -23 "${current}" "${base_inventory}" > "${delta_inventory}"
+    umoci tag --image "${layout}:${base_tag}" "${tag}"
+    if [ -s "$delta_inventory" ]; then
+        materialize "$objects" "$delta_inventory" "$stage/objects"
+        umoci insert --rootless --history.created 1970-01-01T00:00:00Z \
+            --history.created_by initos-oci --image "$layout:$tag" "$stage/objects" /objects
+    fi
+    configure_image "${layout}:${tag}" delta
+    # The image is add-only, so its inventory must retain objects removed
+    # from the newest source closure as well.
+    LC_ALL=C sort -u "$base_inventory" "$current" > "$stage/union"
+    install -m 0644 "$stage/union" "${inventory}"
+    record_inventory "$layout" "$tag" "$inventory" "$stage"
+    rm -f -- "${current}" "${delta_inventory}"
+    chmod -R u+w "${stage}" 2>/dev/null || true
+    rm -rf -- "${stage}"
+    trap - EXIT
+}
+
+# images IMG_DIR LAYOUT TAG - package the SMALL signed metadata of a release
+# (slot.composefs, firmware-light.composefs and their .db.sig files, the vfat
+# signature) as a one-layer OCI image holding /images. The host stages this
+# with the object layers and verifies the signatures during activation.
+images() {
+    local d="${1:?IMG_DIR is required}" layout="${2:?OCI layout is required}" tag="${3:?tag is required}"
+    local stage f name="${4:-slot.composefs}"
+    local -a files=()
+    need umoci
+    case "$name" in slot.composefs|debian.composefs|nixos.composefs) ;; *) exit 2 ;; esac
+    [ -f "${d}/$name" ] || { echo "ERROR: ${d}/$name not found (run sign.sh)" >&2; exit 1; }
+    stage=$(mktemp -d "$(dirname "${layout}")/.oci-images.XXXXXX")
+    trap 'rm -rf -- "${stage}"' EXIT
+    mkdir -p "${stage}/images"
+    files=("${d}/$name"*)
+    if [ "$name" = slot.composefs ]; then
+        files+=("${d}"/firmware-light.composefs* "${d}"/boot-initos-signed.vfat.*.db.sig)
+    fi
+    for f in "${files[@]}"; do
+        [ -f "${f}" ] && install -m 0644 "${f}" "${stage}/images/"
+    done
+    find "${stage}" -exec touch -h -d '@0' '{}' +
+    [ -e "${layout}/oci-layout" ] || umoci init --layout "${layout}"
+    umoci new --image "${layout}:${tag}"
+    umoci insert --rootless --history.created 1970-01-01T00:00:00Z \
+        --history.created_by initos-oci \
+        --image "${layout}:${tag}" "${stage}/images" /images
+    configure_image "${layout}:${tag}" images
+    rm -rf -- "${stage}"
+    trap - EXIT
+}
+
+ratio() {
+    local layout="${1:?OCI layout is required}"
+    local tag="${2:?tag is required}"
+    local percent="${3:-20}"
+    local sizes baseline_size delta_size limit
+    need jq
+    need regctl
+    [[ "${percent}" =~ ^[0-9]+$ ]] || { echo "ERROR: percent must be an integer" >&2; exit 1; }
+    sizes=$(regctl manifest get "ocidir://${layout}:${tag}" --format raw-body |
+        jq -er '[.layers[].size] | select(length > 0) |
+            "\(.[0]) \((.[1:] | add) // 0)"') || return 1
+    read -r baseline_size delta_size <<< "${sizes}"
+    limit=$((baseline_size * percent / 100))
+    printf 'baseline_bytes=%s\ndelta_bytes=%s\nlimit_bytes=%s\n' \
+        "${baseline_size}" "${delta_size}" "${limit}"
+    [ "${delta_size}" -le "${limit}" ] || return 10
+}
+
+install_object() {
+    # Install one verified object into the boot store. Bridge first: if the
+    # OS store (/z/composefs, override INITOS_OS_CAS=) already holds the
+    # same content-addressed inode, HARDLINK it - bytes are shared, the two
+    # stores stay independent (unlinking either path never orphans the
+    # other), and the boot lookup path never changes. The bridge name IS
+    # the claimed digest: re-check content before linking, then guarantee
+    # fs-verity on the shared inode.
+    local src="$1" target="$2" relative="$3"
+    local bridge="${INITOS_OS_CAS:-/z/composefs}/objects/${relative}"
+    install -d -m 0755 "$(dirname "${target}")"
+    if [ -e "${bridge}" ]; then
+        local want=${relative/\//}
+        if [ "$(fsverity digest "${bridge}" | awk '{print $1}' | sed 's/^sha256://')" = "${want}" ] &&
+           ln "${bridge}" "${target}" 2>/dev/null; then
+            fsverity measure "${target}" >/dev/null 2>&1 ||
+                fsverity enable "${target}" >/dev/null 2>&1 ||
+                echo "initos-oci: WARNING: bridged object has no fs-verity: ${relative}" >&2
+            chmod 0444 "${target}" 2>/dev/null || true
+            return 0
+        fi
+    fi
+    fsverity enable "${src}" >/dev/null
+    chmod 0444 "${src}"
+    mv "${src}" "${target}"
+}
+
+# Keep old caller references working without interpreting colons in registry
+# ports, digests, or layout paths. regctl validates the resulting reference.
+import_transport() (
+    local source="${1:?OCI source is required}" layout="${2:?OCI layout is required}"
+    local reference path tag alias
+    case "${source}" in
+        docker://*) source="${source#docker://}" ;;
+        oci:*)
+            reference="${source#oci:}"
+            if [ -d "${reference}" ]; then
+                path="${reference}"
+                tag=""
+            else
+                path="${reference%:*}"
+                tag=":${reference##*:}"
+            fi
+            # regctl cannot encode a colon inside an ocidir path. A temporary
+            # symlink preserves legacy OCI paths without copying their blobs.
+            if [[ "${path}" = *:* ]]; then
+                alias=$(mktemp -d)
+                trap 'rm -rf -- "${alias}"' EXIT
+                ln -s "$(realpath -e -- "${path}")" "${alias}/layout"
+                source="ocidir://${alias}/layout${tag}"
+            else
+                source="ocidir://${reference}"
+            fi
+            ;;
+    esac
+    regctl image copy "${source}" "ocidir://${layout}:import"
+)
+
+import_oci() {
+    local source="${1:?OCI source is required}"
+    local composefs_image="${2:?composefs image is required}"
+    local root=/z/initos/boot-cfs objects layout bundle relative expected actual target
+    [ "$(id -u)" -eq 0 ] || { echo "ERROR: import must run as root" >&2; exit 1; }
+    [ -f "${composefs_image}" ] || { echo "ERROR: composefs image not found: ${composefs_image}" >&2; exit 1; }
+    need fsverity
+    need composefs-info
+    need regctl
+    need umoci
+    install -d -m 0755 "${root}" "${root}/objects"
+    objects="${root}/objects"
+    layout=$(mktemp -d "${root}/.oci-layout.XXXXXX")
+    bundle=$(mktemp -d "${root}/.oci-bundle.XXXXXX")
+    rmdir "${bundle}"
+    trap 'chmod -R u+w "${layout}" "${bundle}" 2>/dev/null || true; rm -rf -- "${layout}" "${bundle}"' EXIT
+    import_transport "${source}" "${layout}"
+    umoci unpack --rootless --image "${layout}:import" "${bundle}"
+    find "${bundle}/rootfs/objects" -type f | while IFS= read -r object; do
+        relative=${object#"${bundle}/rootfs/objects/"}
+        expected=${relative/\//}
+        [ "${#expected}" -eq 64 ] || { echo "ERROR: invalid OCI object path: ${relative}" >&2; exit 1; }
+        actual=$(fsverity digest "${object}" | awk '{print $1}' | sed 's/^sha256://')
+        [ "${actual}" = "${expected}" ] || { echo "ERROR: OCI object digest mismatch: ${relative}" >&2; exit 1; }
+        target="${objects}/${relative}"
+        if [ ! -e "${target}" ]; then
+            install_object "${object}" "${target}" "${relative}"
+        else
+            actual=$(fsverity measure "${target}" | awk '{print $1}' | sed 's/^sha256://')
+            [ "${actual}" = "${expected}" ] || {
+                echo "ERROR: installed object is not fs-verity enabled with the expected digest: ${relative}" >&2
+                exit 1
+            }
+        fi
+    done
+    composefs-info --basedir="${objects}" missing-objects "${composefs_image}"
+    trap - EXIT
+    chmod -R u+w "${layout}" "${bundle}" 2>/dev/null || true
+    rm -rf -- "${layout}" "${bundle}"
+}
+
+import_docker() {
+    local image="${1:?docker image is required}"
+    local composefs_image="${2:-}"
+    local root=/z/initos/boot-cfs objects stage relative expected actual target cid
+    [ "$(id -u)" -eq 0 ] || { echo "ERROR: import-docker must run as root" >&2; exit 1; }
+    need fsverity
+    local runtime=""
+    for runtime in docker podman; do
+        command -v "${runtime}" >/dev/null 2>&1 && break
+        runtime=""
+    done
+    [ -n "${runtime}" ] || { echo "ERROR: docker or podman is required" >&2; exit 1; }
+
+    install -d -m 0755 "${root}" "${root}/objects"
+    objects="${root}/objects"
+    stage=$(mktemp -d "${root}/.docker-objects.XXXXXX")
+
+    # create (pulls if needed) -> cp the dereferenced /objects tree -> rm.
+    cid=$("${runtime}" create "${image}")
+    trap 'chmod -R u+w "${stage}" 2>/dev/null || true; rm -rf -- "${stage}"; "${runtime}" rm "${cid}" >/dev/null 2>&1 || true' EXIT
+    "${runtime}" cp "${cid}:/objects" "${stage}/objects"
+    "${runtime}" rm "${cid}" >/dev/null
+
+    find "${stage}/objects" -type f | while IFS= read -r object; do
+        relative=${object#"${stage}/objects/"}
+        expected=${relative/\//}
+        [ "${#expected}" -eq 64 ] || { echo "ERROR: invalid object path: ${relative}" >&2; exit 1; }
+        # The store name IS the file's fs-verity digest (Merkle, sha256/4096) -
+        # NOT raw sha256 of content. `fsverity digest` computes it in
+        # userspace without enabling anything; must match before install.
+        actual=$(fsverity digest "${object}" | awk '{print $1}' | sed 's/^sha256://')
+        [ "${actual}" = "${expected}" ] || { echo "ERROR: object digest mismatch: ${relative}" >&2; exit 1; }
+        target="${objects}/${relative}"
+        if [ ! -e "${target}" ]; then
+            install_object "${object}" "${target}" "${relative}"
+        else
+            actual=$(fsverity measure "${target}" | awk '{print $1}' | sed 's/^sha256://')
+            [ "${actual}" = "${expected}" ] || {
+                echo "ERROR: installed object is not fs-verity enabled with the expected digest: ${relative}" >&2
+                exit 1
+            }
+        fi
+    done
+
+    if [ -n "${composefs_image}" ]; then
+        need composefs-info
+        composefs-info --basedir="${objects}" missing-objects "${composefs_image}"
+    fi
+    trap - EXIT
+    chmod -R u+w "${stage}" 2>/dev/null || true
+    rm -rf -- "${stage}"
+}
+
+case "${1:-}" in
+    --help|-h) usage 0 ;;
+    pack) shift; [ "$#" -eq 3 ] || usage; pack "$@" ;;
+    export) shift; [ "$#" -eq 2 ] || usage; export_release "$@" ;;
+    publish) shift; [ "$#" -ge 1 ] && [ "$#" -le 4 ] || usage; publish "$@" ;;
+    serve) shift; [ "$#" -le 1 ] || usage; serve "$@" ;;
+    baseline) shift; [ "$#" -eq 4 ] || usage; baseline "$@" ;;
+    delta) shift; [ "$#" -eq 6 ] || usage; delta "$@" ;;
+    images) shift; [ "$#" -eq 3 ] || usage; images "$@" ;;
+    os-images) shift; [ "$#" -eq 4 ] || usage; images "$@" ;;
+    ratio) shift; [ "$#" -ge 2 ] && [ "$#" -le 3 ] || usage; ratio "$@" ;;
+    import) shift; [ "$#" -eq 2 ] || usage; import_oci "$@" ;;
+    import-docker) shift; [ "$#" -ge 1 ] && [ "$#" -le 2 ] || usage; import_docker "$@" ;;
+    *) usage ;;
+esac

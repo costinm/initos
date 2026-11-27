@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Rust mounts firmware and kernel modules. This hook adds optional GPU
+# userspace after handoff and runs the machine-local rc.local.
+set -uo pipefail
+
+export PATH=/mnt/initos/opt/initos/bin:/mnt/initos/opt/busybox/bin:/opt/initos/bin:/run/current-system/sw/bin:/opt/busybox/bin:/usr/local/bin:/usr/bin:/bin:$PATH
+INITOS="${INITOS:-$(command -v initos || echo /opt/initos/bin/initos)}"
+mount_gpu() {
+    local device backing image previous=
+    device=$(findmnt -no SOURCE "/mnt/modules/$(uname -r)" 2>/dev/null) || return 0
+    [ -n "$device" ] || return 0
+    backing=$(losetup -nl --output BACK-FILE "$device" 2>/dev/null | tail -n1) || return 0
+    [ -n "$backing" ] || return 0
+    image="${backing%/*}/nvidia-compute.erofs"
+    [ -f "$image" ] || return 0
+
+    if [ -L /run/opengl-driver ]; then
+        previous=$(readlink /run/opengl-driver) || return 1
+        rm -f /run/opengl-driver || return 1
+    fi
+    if ! "$INITOS" mount_slot "$image" /run/opengl-driver; then
+        echo "initos-boot-hook: NVIDIA bundle mount failed" >&2
+        [ -z "$previous" ] || ln -s "$previous" /run/opengl-driver
+        return 1
+    fi
+}
+
+link_opengl_driver() {
+    # Machine-local persistent GPU driver link (e.g. to a Nix store driver path),
+    # provisioned once at install; never overwrite an existing /run/opengl-driver
+    # or create a dangling symlink.
+    [ -d /z/c/initos/opengl-driver ] || return 0
+    [ ! -e /run/opengl-driver ] && [ ! -L /run/opengl-driver ] || return 0
+    ln -s /z/c/initos/opengl-driver /run/opengl-driver
+}
+
+rc=0
+link_opengl_driver || rc=1
+[ ! -d /mnt/modules ] || mount_gpu || rc=1
+if [ -f /z/c/home/system/etc/rc.local ]; then
+    # best-effort host hook (classic rc.local semantics): failures are
+    # logged but never mask the slot-shadow result.
+    sh /z/c/home/system/etc/rc.local || echo "initos-boot-hook: rc.local reported failure" >&2
+fi
+exit "$rc"

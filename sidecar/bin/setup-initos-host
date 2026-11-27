@@ -1,118 +1,47 @@
 #!/opt/busybox/bin/sh
+# Live-host update/admin commands called by operators.
+# Kept for target-side OCI verification/install, shared update locking and host tools.
 
-# Helpers for setup and operating the host.
+# Direct SSH invocation must find the installed sibling tools even when the
+# login PATH does not contain /opt/initos/bin (or the Nix package's bin).
+case "$0" in
+  */setup-initos-host) PATH="${0%/*}:$PATH"; export PATH ;;
+esac
 
-### Install ###
+# Disk/STATE installation is exclusively initos-installer's explicit local stages.
+# init_c remains standalone provisioning; installation never invokes it.
 
-disk_setup() {
-  DISK=${1:-"/dev/sdb"}
-
-  sfdisk --label gpt "$DISK" <<EOF
-label-id: gpt
-
-partition-101 : size=64M, name="BOOT1", type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
-partition-102 : size=64M, name="BOOT2", type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
-partition-1   : size=+, name="STATE"
-EOF
-
-#  sfdisk --part-label $d 101 BOOT1
-#  sfdisk --part-label $d 102 BOOT2
-#  sfdisk --part-label $d 1 STATE
-
+# Requires root and writable mounted ext4 STATE (encrypt,verity features).
+# Prepare copied boot objects before reboot; PID1 repeats this before its
+# require-mount when the installer invalidated the marker. Never provisions c.
+prepare_state() {
+  local state=${1:-/z} repo
+  repo="$state/initos/boot-cfs"
+  [ -d "$repo/objects" ] || return 0
+  [ ! -f "$repo/.verity-ready" ] || return 0
+  "$(_initos_bin)" verity-enable "$repo/objects" || return 1
+  [ -f "$repo/.verity-ready" ] || printf '1\n' > "$repo/.verity-ready"
 }
 
-setup_fs() {
-  DISK=${1:-/dev/sdb}
-  suffix=""
-  if echo "$DISK" | grep -q "nvme"; then
-    suffix="p"
+# Requires root, UEFI variables and an explicitly selected installed ESP.
+# Optional create-only entry: preserve BootOrder/BootNext; reject GUID conflict.
+boot_entry() (
+  slot=${1:?slot required} esp=${2:?ESP required}
+  case "$slot" in 101|102) ;; *) exit 1;; esac
+  esp=$(readlink -f "$esp") || exit 1
+  [ -b "$esp" ] && [ "$(cat "/sys/class/block/${esp##*/}/partition")" = "$slot" ] || exit 1
+  disk="/dev/$(lsblk -dnro PKNAME "$esp")"
+  info=$(efibootmgr -v) || exit 1
+  if printf '%s\n' "$info" | grep -qi "^Boot0${slot}[* ]"; then
+    guid=$(printf '%s\n' "$info" | sed -n "/^Boot0${slot}[* ]/s/.*HD(${slot},GPT,\([^,]*\),.*/\1/p" | tr A-F a-f)
+    [ -n "$guid" ] && [ "$guid" = "$(blkid -s PARTUUID -o value "$esp" | tr A-F a-f)" ]
+  else
+    efibootmgr -C -d "$disk" -p "$slot" -b "0$slot" -L "InitOS $slot" -l '\EFI\BOOT\BOOTX64.EFI'
   fi
-  if echo "$DISK" | grep -q "mmcblk"; then
-    suffix="p"
-  fi
-
-  mkfs.ext4 -L STATE -O encrypt,verity ${DISK}${suffix}1
-  mkdir -p /mnt/STATE 
-  mount LABEL=STATE /mnt/STATE
-
-}
+)
 
 init_c() {
-  local p=${1:-/mnt/STATE}
-  mkdir ${p}/c ${p}/initos
-  
-  FSCRYPT_KEY=$(cat /dev/urandom | tr -dc a-zA-Z0-9 | head -c14)
-
-  echo "Enter host unlock password:"
-	read -s -r KEY 2>/dev/null 
-  echo -n ${FSCRYPT_KEY} | KEY=${KEY} initos encrypt > ${p}/initos/c.age
-
-  FSCRYPT_KEY=${FSCRYPT_KEY} initos fscrypt-setup ${p}/c
-
-  mkdir -p ${p}/c/home/root
-  mkdir -p ${p}/c/mnt
-}
-
-upgrade() {
-  DISK=${1:-/dev/sdb}
-  PART=${2:-101}
-  dd if=/z/img/${PART}/initos-signed.fat of=/dev/${DISK}${PART}
-  #sync
-  #/opt/busybox/bin/reboot -f
-
-}
-
-# 1. Define the workspace root path
-WORKSPACE=${R:-"/ws/nixos"}
-
-nixinstall() {
-    local d=${1}
-    
-    # This is for machine-specific install - initos handles the first stage and mounting.
-    # nixos-generate-config --root ${d}
-
-    nixos-install --root ${WORKSPACE} --no-bootloader --no-root-password -v 
-    # Can also take a system path - instead of the config.
-}
-
-# Run the installed nixos in bwrap - assume WORKSPACE is a rootfs with /nix dir.
-# This doesn't work with systemd.
-bnix() {
-    set -euo pipefail
-
-    # 2. Extract the absolute path of the built NixOS system profile
-    # This follows the official Nix profile link and strips the host prefix
-    FULL_PATH=$(readlink -f "$WORKSPACE/nix/var/nix/profiles/system")
-    TARGET_SYS="${FULL_PATH#$WORKSPACE}"
-
-    rm -rf ${WORKSPACE}/bin ${WORKSPACE}/run
-    
-    echo $TARGET_SYS
-
-    exec bwrap \
-    --bind "$WORKSPACE" / \
-    --proc /proc \
-    --dev /dev \
-    --ro-bind /etc/resolv.conf /etc/resolv.conf \
-    --ro-bind /sys /sys \
-    --unshare-all \
-    --share-net \
-    --as-pid-1 \
-    --uid 1 \
-    --gid 1 \
-    --dir /bin \
-    --dir /run \
-    --setenv HOME "/home/user1" \
-    --setenv USER "user1" \
-    --symlink "$TARGET_SYS/sw/bin/sh" /bin/sh \
-    --symlink "$TARGET_SYS" /run/current-system \
-    --setenv PATH "/run/current-system/sw/bin:/bin" \
-    /bin/sh
-
-# /run/current-system/activate
-
-# --extra-experimental-features "nix-command flakes"
-#/nix/store/q1b3vwc8lcj11piixjnhqbz8p8phjr40-nixos-system-nixos-26.11pre-git/init
+  "$(_initos_bin)" init-c "${1:-/mnt/STATE}"
 }
 
 
@@ -196,51 +125,13 @@ find_mac() {
 ### Post boot ###
 
 adduser() {
-  if id -u "$USER" >/dev/null 2>&1; then
-    echo "User '$USER' exists."
-  else
-    useradd -u ${USERID:-1000} -g users -G users -s /bin/bash \
-          -d /home/${USER} ${USER} || true
-    usermod -p '*' ${USER} || true
-    usermod -aG input ${USER}
-    usermod -aG video ${USER}
-  fi
+  echo "Account creation is image-build policy; rebuild with setup-deb add_base_users or the NixOS account configuration." >&2
+  return 1
 }
 
-# Add a custom user - with PID, PGID, PUSERNAME ('pod').
-# Should be 'system' on dev containers, 'user' or real user on regular
-# machines (where user may use chrome - but not dev)
+# Compatibility entrypoint: no live account/password/ownership migration.
 add_main_user() {
-  local u=${USERNAME:-system}
-  local h=${HOME:-/home/${u}}
-  local USERID=${USERID:-1000}
-  #userdel ${u} || true
-
-  echo Adding $u with $h and $USERID
-
-  useradd -u ${USERID} -g users -G users -s /bin/bash \
-         -d ${h} ${USERNAME}
-
-  # Set encrypted password (to invalid). Only ssh login
-  # or VNC
-  usermod -p '*' ${USERNAME}
-
-  #chown ${u} /home /work
-
-  # rm -rf /work && ln -s /x/work /work
-
-  usermod -a -G chrome-remote-desktop ${u} || true
-  usermod -a -G docker ${u} || true
-  usermod -a -G kvm ${u} || true
-  usermod -a -G video ${u} || true
-  usermod -a -G render ${u} || true
-
-  # access to /etc/ssl/private
-  usermod -a -G ssl-certs ${u} || true
-
-  echo "${u} ALL=NOPASSWD: ALL" >> /etc/sudoers
-
-  chmod 4755 /x/sync/app/chrome/chrome-sandbox || true
+  adduser
 }
 
 ### UI ###
@@ -316,184 +207,62 @@ mksubvol() {
 }
 
 
-
 ### EFI BOOT ###
 
-boot() {
-  install_boot_options "$@"
-}
 
-efi2() {
-  d=${1:-/dev/nvme0n1}
-  efibootmgr -B -b 0101 || true
-  efibootmgr -B -b 0102 || true
-
-  # Keep the primary entry numbers visibly aligned with the InitOS partition
-  # numbers. efibootmgr represents boot IDs as four hexadecimal digits.
-  efibootmgr -c -d "${d}" -p 101 -b 0101 -L "InitOS 101" -l "\EFI\BOOT\BOOTX64.EFI"
-  efibootmgr -c -d "${d}" -p 102 -b 0102 -L "InitOS 102" -l "\EFI\BOOT\BOOTX64.EFI"
-  efibootmgr --bootorder 0101,0102
-}
-
-# This must be called after changing the partition tables.
-#
-install_boot_options() {
-  d=${1:-/dev/nvme0n1}
-  efibootmgr -B -b 1001
-  efibootmgr -B -b 1002
-  efibootmgr -B -b 1003
-  efibootmgr -B -b 1004
-
-  # '-u XXXX' will override the command line - but only in insecure boot.
-  # If booting insecure, this works as a USB recovery/install
-  # efibootmgr -c -d ${d} -p 2 \
-  #     -b 1003 \
-  #     -u 'console=ttyS0 rdinit=/sbin/initos-initrd console=tty1 net.ifnames=0 panic=5 initos=USB loglevel=6 debug iomem=relaxed' \
-  #     -L "InitOS InsecureB" -l "\initosA.EFI"
-
-  efibootmgr -c -d ${d} -p 1 \
-      -b 1003 \
-      -L "InitOS InSecureA" -l "\EFI\BOOT\BOOTx64.EFI"
-
-  efibootmgr -c -d ${d} -p 2 \
-      -b 1004 \
-      -L "InitOS InSecureB" -l "\EFI\BOOT\BOOTx64.EFI"
-
-  efibootmgr -c -d ${d} -p 2 \
-      -b 1002 \
-      -L "InitOS SecureB" -l "\initosA.EFI"
-
-  efibootmgr -c -d ${d} -p 1 \
-      -L "InitOS SecureA" \
-      -b 1001 \
-      -l "\initosA.EFI"
-
-
-  # -a - set active
-  # -b - modify
-  # -o - boot order
-
-  # -n - set boot next
-  # -N - delete boot next
-  # Delete: -B -b n
-  #efibootmgr --bootorder 0001,0002,0000
-}
-
-### Upgrade ###
-
-bootNext() {
-  local id=${1:1001}
-
-  mkdir -p /mnt/BOOTB
-  mount LABEL=BOOTB /mnt/BOOTB
-  cp /z/img/bzImage* /mnt/BOOTB/EFI/BOOT/
-
-  rm  /sys/firmware/efi/efivars/dump-*
-
-  efibootmgr -n $id
-  sync
-  /opt/busybox/bin/reboot -f
-}
-
-
-
-# Run before the upgrade - mounts the 'next' EFI partition,
-# remove old files if the SQFS has changed (small disk, rsync doesn't work
-# very well)
-# Args: hash of new image (compared to old, will remove to avoid issues)
-# optional label of partition to upgrade, defaults to /var/initos/BOOT_NEXT.
-upgrade_start() {
-  local newh=${1}
-  local clabel=${2}
-
-  # Created by InitRD based on the label it used for the current boot.
-  # If it used BOOTA - BOOT_NEXT will be B
-  local next=$(cat /var/initos/BOOT_NEXT)
-  local label=BOOT${next:-B}
-
-  if [ "$clabel" != "" ]; then
-    label=$clabel
-  fi
-
-  mkdir -p /boot/b
-  mount LABEL=$label /boot/b
-  if [ $? -ne 0 ]; then
-    echo "Failed to mount $label to /boot/b"
-    return 1
-  fi
-
-  local eh=$(cat /boot/b/initos/initos.hash )
-
-  if [ "$eh" = "$newh" ]; then
-    echo "Mounting $label to /boot/b - same SQFS $newh"
+# host_status - read-only report of the host's boot, slot, CAS and root
+# state. Runs on the host itself, by hand.
+mesh_status() {
+  echo "== mesh package =="
+  for binary in mesh-init ssh-mesh; do
+    if [ -x "/opt/ssh-mesh/bin/$binary" ]; then
+      echo "/opt/ssh-mesh/bin/$binary executable=yes"
+    else
+      echo "/opt/ssh-mesh/bin/$binary executable=no"
+    fi
+  done
+  if [ -d /run/systemd/system ]; then
+    echo "== supervisor (systemd) =="
+    systemctl show mesh-init.service \
+      -p LoadState -p ActiveState -p SubState -p MainPID -p FragmentPath -p UnitFileState || return 1
+    systemctl is-active --quiet mesh-init.service || return 1
   else
-    echo "Mounting $label to /boot/b and accepting new version $newh existing $eh"
-    rm -f /boot/b/initos/initos.*
-    rm -f /boot/b/initos/rootfs.*
+    echo "== supervisor (non-systemd; control socket is authoritative) =="
   fi
+  # Read-only supervisor API; reports children/listeners separately from the
+  # systemd supervisor's state. Never infer child health from an enable link.
+  echo "== mesh managed services =="
+  [ -x /opt/ssh-mesh/bin/mesh ] || return 1
+  MESH_INIT_SOCK=/run/mesh/mesh-init/mesh.sock \
+    timeout 5 /opt/ssh-mesh/bin/mesh mesh-init mesh-init status
 }
 
-# Finish the upgrade. Optional 'reboot' CLI to restart, otherwise on next
-# boot the new image will be used.
-#
-# After the new image is healthy, a 'swapNext' needs to be called to make
-# it default.
-upgrade_end() {
-  umount /boot/b
-
-  rm  /sys/firmware/efi/efivars/dump-*
-  local c=$(cat /var/initos/BOOT_CURRENT)
-  if [ "$c" = "1001" ]; then
-    efibootmgr -n 1002
-  elif [ "$c" = "1002" ]; then
-    efibootmgr -n 1001
-  elif [ "$c" = "1003" ]; then
-    efibootmgr -n 1004
-  elif [ "$c" = "1004" ]; then
-    efibootmgr -n 1003
+host_status() {
+  local facts disk active inactive esp keyid free s slot
+  facts=$(host_info) || return 1
+  eval "$facts"
+  echo "== boot =="
+  uname -r
+  efibootmgr | grep -E "^Boot(Current|Next|Order):" || true
+  printf '%s\n' "$facts"
+  echo "== slots =="
+  for slot in 101 102; do
+    s=$(_slot_path "$slot") || continue
+    echo "--- $s"
+    ls -lh "$s" | awk "NR>1 {print \"  \" \$5, \$9}"
+  done
+  echo "== stores =="
+  echo "boot CAS objects: $(find /z/initos/boot-cfs/objects -type f 2>/dev/null | wc -l)"
+  if [ -d /z/composefs/objects ]; then
+    echo "OS  CAS objects: $(find /z/composefs/objects -type f 2>/dev/null | wc -l)"
+    ls /z/composefs/images/refs 2>/dev/null | sed "s/^/OS image: /"
   else
-    efibootmgr -n 1001
+    echo "no OS store (/z/composefs)"
   fi
-
-# efibootmgr -c -d /dev/nvme0n1 -p 1 \
-#   -L "My Custom Kernel" \
-#   -l /vmlinuz \
-#   -u "root=PARTLABEL=INITOS1 rw rootwait"
-
-  sync
-  if [ "$1" = "reboot" ]; then
-    /sbin/setup-initos-host upgrade_reboot &
-    echo "Rebooting in 5 seconds"
-  fi
-
-  return 0
+  echo "== roots =="
+  ls /z/c/roots 2>/dev/null | sed "s/^/  /"
+  mesh_status || echo "mesh status unavailable or supervisor inactive"
 }
-
-upgrade_reboot() {
-  sync
-  sleep 5
-  reboot -f
-
-}
-
-# swapNext is useful for switching A and B as first.
-# The other approach is to upgrade B, test if it works, upgrade A while B is running - and reboot.
-# That means 2 reboots and risk that B will have a late failure.
-swapNext() {
-  local c=$(cat /var/initos/BOOT_CURRENT)
-  if [ "c" = "1001" ]; then
-    efibootmgr -o 1002,1001
-  elif [ "c" = "1002" ]; then
-    efibootmgr -o 1001,1002
-  elif [ "c" = "1003" ]; then
-    efibootmgr -o 1004,1003
-  elif [ "c" = "1004" ]; then
-    efibootmgr -o 1003,1004
-  else
-    efibootmgr -o 1002,1001
-  fi
-}
-
 
 
 efibackup() {
@@ -510,78 +279,6 @@ efibackup() {
   # sbctl enroll-keys -m
 }
 
-update1() {
-  h=${1:-host6}
-
-  ssh $h "mkdir /mnt/INITOSA && mount LABEL=INITOSA /mnt/INITOSA"
-  scp sidecar/bin/* $h:/mnt/INITOSA/opt/initos/bin/
-  ssh $h reboot
-}
-
-
-erofs() {
-    d=$(podman unshare podman mount ${NAME})
-    IMG_DIR=${IMG_DIR:-${HOME}/.cache/img}
-    mkdir -p $IMG_DIR
-    
-    ROOTFS_IMG="${IMG_DIR}/${NAME}.erofs"
-
-    podman unshare mkfs.erofs -zlz4hc "${ROOTFS_IMG}" $d
-
-}
-
-exportfs_podman() {
-    local IMG=$1
-    shift
-
-    local mount_path=$(podman unshare podman image mount $IMG)
-
-    cp -rp $mount_path ./
-
-    podman unshare podman image unmount $IMG
-}
-
-# cpimg copies the content of an image to a dir. 
-cpimg() {
-  SRC=$1
-  DST=$2
-
-  ${DOCKER} run --rm \
-    --mount type=image,source=$SRC,destination=/src \
-    -v $DST:/out \
-    alpine \
-      cp -a /src/* /out/
-}
-
-clean() {
-    docker rmi $(docker images -q)
-    docker image prune -a -f
-}
-
-docker_extract() {
-  img=${1}
-  mkdir ${WORK}/rootfs
-
-  docker export $img | \
-    (cd ${WORK}/rootfs && tar -xf  - )
-}
-
-# Export with crane - image must be remote or created.
-exportfs_crane() {
-    local IMG=$1
-    shift
-
-    crane export ${IMG} | tar -C $NAME -xf -
-}
-
-erofs_img() {
-    d=$(podman unshare podman image mount ${REPO}/${s})
-    
-    ROOTFS_IMG="${out}/test/img/initos.erofs"
-
-    podman unshare mkfs.erofs -zlz4hc "${ROOTFS_IMG}" $d
-
-}
 
 asuid() {
   UID=${1:1001}
@@ -589,5 +286,1015 @@ asuid() {
   setpriv --reuid ${UID} --regid ${UID} --clear-groups "$@"
 }
 
+### Update / install helpers ###
+#
+# These run ON the host being updated (as root), from the signed sidecar
+# (/opt/initos/bin). Two independent flows share the same CAS helpers but
+# run at DIFFERENT times - a boot environment (kernel, modules, firmware,
+# initos) and a root OS image (debian/nixos composefs) are never updated in
+# one step, so a bad kernel and a bad rootfs can never arrive together:
+#   boot env:  pull_slot                     -> /z/initos/<slot>, /z/initos/boot-cfs
+#   root OS:   update_root                    -> /z/composefs
+# Neither touches the running slot, /z/c, the TPM or BootOrder.
 
-"$@"
+UPDATE_DIR=${UPDATE_DIR:-/z/initos}
+
+_update_phase() {
+  local now
+  now=$(date +%s)
+  [ -n "${UPDATE_STARTED:-}" ] || UPDATE_STARTED=$now
+  printf 'target phase=%s elapsed=%ss root=%s %s\n' \
+    "$1" "$((now - UPDATE_STARTED))" "$(id -u)" "${2:-}" >&2
+}
+
+# _initos_bin - path of the static initos CLI (verify, verity-enable):
+# a pushed copy first, then the sidecar's.
+_initos_bin() {
+  # Normal acquisition uses the installed package, never leftover pushed tools.
+  # Recovery opts in explicitly; untrusted OCI payloads cannot supply helpers.
+  if [ "${INITOS_TRUSTED_RECOVERY:-0}" = 1 ] && [ -x "$UPDATE_DIR/tools/initos" ]; then
+    echo "$UPDATE_DIR/tools/initos"; return 0
+  fi
+  command -v initos 2>/dev/null && return 0
+  for b in /opt/initos/bin/initos; do
+    [ -x "$b" ] && { echo "$b"; return 0; }
+  done
+  echo "setup-initos-host: initos binary not found" >&2
+  return 1
+}
+
+# _composefs_info - path of composefs-info (needed only to enumerate the
+# objects an image references). Hosts without nix may not have it.
+_composefs_info() {
+  if [ "${INITOS_TRUSTED_RECOVERY:-0}" = 1 ] && [ -x "$UPDATE_DIR/tools/composefs-info" ]; then
+    echo "$UPDATE_DIR/tools/composefs-info"; return 0
+  fi
+  command -v composefs-info 2>/dev/null && return 0
+  for b in /nix/store/*-composefs-*/bin/composefs-info; do
+    [ -x "$b" ] && { echo "$b"; return 0; }
+  done
+  return 1
+}
+
+# host_info - print the facts an updater needs, one key=value per line
+# (safe to eval): disk holding the running slot, active slot, the inactive
+# slot and its ESP device, the enrolled key id, free GiB on /z. The running
+# slot is resolved from BootCurrent via the entry's partition GUID, never
+# from the entry number (firmware numbering varies).
+# TODO: remove legacy img lookup after all hosts migrate. Resolve a supplied
+# slot, never choose the running slot from directories. An existing canonical
+# directory wins even if incomplete: do not silently downgrade a broken slot.
+# The optional state mount is for isolated fixtures; production uses /z.
+_slot_path() {
+  local slot state base
+  slot=${1:?slot required} state=${2:-/z}
+  case "$slot" in 101|102) ;; *) return 1 ;; esac
+  for base in initos img; do
+    if [ -d "$state/$base/$slot" ]; then
+      printf '%s\n' "$state/$base/$slot"
+      return 0
+    fi
+  done
+  echo "setup-initos-host: no payload directory for slot $slot in $state/initos or $state/img" >&2
+  return 1
+}
+
+# devtmpfs does not create udev's by-partuuid links. Resolve the actual GPT
+# identity from kernel partition uevents too; never infer it from a slot name.
+_partition_by_guid() {
+  local guid part found candidate sys
+  guid=$(printf '%s' "${1:?GPT GUID required}" | tr A-F a-f)
+  sys=${2:-/sys/class/block}
+  part=$(readlink -f "/dev/disk/by-partuuid/$guid" 2>/dev/null) || part=
+  if [ -b "$part" ]; then
+    printf '%s\n' "$part"
+    return 0
+  fi
+  found=
+  for candidate in "$sys"/*; do
+    [ -f "$candidate/partition" ] && [ -r "$candidate/uevent" ] || continue
+    if grep -qi "^PARTUUID=$guid\$" "$candidate/uevent"; then
+      [ -z "$found" ] || { echo "ERROR: ambiguous GPT GUID $guid" >&2; return 1; }
+      found="/dev/${candidate##*/}"
+    fi
+  done
+  [ -n "$found" ] || { echo "ERROR: no partition for GPT GUID $guid" >&2; return 1; }
+  printf '%s\n' "$found"
+}
+
+host_info() {
+  local cur guid part disk active inactive esp keyid free payload
+  cur=$(efibootmgr | sed -n 's/^BootCurrent: \([[:xdigit:]]\{4\}\)$/\1/p')
+  guid=$(efibootmgr -v | sed -n "s/^Boot${cur}[* ] .*HD([0-9]*,GPT,\([0-9a-fA-F-]*\),.*/\1/p" | head -1 | tr A-F a-f)
+  part=$(_partition_by_guid "$guid") || return 1
+  [ -b "$part" ] || { echo "setup-initos-host: cannot map BootCurrent to a partition" >&2; return 1; }
+  # sysfs is available in the minimal sidecar too; lsblk's PARTN column is
+  # absent in some util-linux versions.
+  disk=/dev/$(basename "$(dirname "$(readlink -f "/sys/class/block/${part##*/}")")")
+  active=$(cat "/sys/class/block/${part##*/}/partition") || return 1
+  case "$active" in
+    101) inactive=102 ;;
+    102) inactive=101 ;;
+    *) echo "setup-initos-host: running partition $active is not an initos slot" >&2; return 1 ;;
+  esac
+  case "$disk" in *[0-9]) esp="${disk}p${inactive}" ;; *) esp="${disk}${inactive}" ;; esac
+  keyid=""
+  if payload=$(_slot_path "$active" 2>/dev/null); then
+    keyid=$(ls "$payload"/initos.erofs.*.db.sig 2>/dev/null | sed 's/.*\.\([0-9a-f]*\)\.db\.sig/\1/' | head -1)
+  fi
+  free=$(df -BG /z | tail -1 | awk '{print $4}' | tr -d G)
+  echo "disk=$disk"
+  echo "active=$active"
+  echo "inactive=$inactive"
+  echo "esp=$esp"
+  echo "keyid=$keyid"
+  echo "free=$free"
+}
+
+# Read-only guard, callable by the operator-side updater before any transfer.
+boot_preflight() {
+  local facts disk active inactive esp keyid free
+  facts=$(host_info) || return 1
+  eval "$facts"
+  [ "${1:-$inactive}" = "$inactive" ] || { echo "ERROR: expected inactive slot $inactive"; return 1; }
+  [ -b "$esp" ] && [ "$(cat "/sys/class/block/${esp##*/}/partition")" = "$inactive" ] || return 1
+  [ "/dev/$(basename "$(dirname "$(readlink -f "/sys/class/block/${esp##*/}")")")" = "$disk" ] || return 1
+  printf '%s\n' "$facts"
+  echo "esp_capacity=$(blockdev --getsize64 "$esp")"
+  efibootmgr | grep -E '^Boot(Current|Order|Next):'
+  ! efibootmgr | grep -q '^BootNext:' || {
+    echo "ERROR: unexpected BootNext; refusing inactive-slot operation"; return 1;
+  }
+  local efi
+  efi=$("$(_initos_bin)" efi) || return 1
+  printf '%s\n' "$efi"
+  printf '%s\n' "$efi" | sed -n 's/^db\[[0-9]*\]: \([^ ]*\).*/\1/p' |
+    while IFS= read -r public; do
+      printf '%s' "$public" | base64 -d | sha256sum | cut -c1-16
+    done
+}
+
+# Explicit one-shot trial, never rewrite persistent BootOrder. Resolve the
+# entry's actual GPT identity instead of assuming entry number == partition.
+boot_arm() (
+  slot=${1:?inactive slot required}
+  case "$slot" in 101|102) ;; *) exit 1 ;; esac
+  boot_preflight "$slot" || exit 1
+  facts=$(host_info) || exit 1
+  eval "$facts"
+  guid=$(efibootmgr -v | sed -n "s/^Boot0${slot}[* ] .*HD([0-9]*,GPT,\([0-9a-fA-F-]*\),.*/\1/p" | tr A-F a-f)
+  [ -n "$guid" ] && [ "$(_partition_by_guid "$guid")" = "$esp" ] || {
+    echo "ERROR: trial entry does not map to inactive ESP"; exit 1;
+  }
+  efibootmgr -n "0$slot"
+)
+
+# Separate authorization boundary: reboot only an explicitly armed inactive
+# trial. The caller must have issued boot_arm separately.
+boot_reboot() {
+  local facts disk active inactive esp keyid free
+  facts=$(host_info) || return 1
+  eval "$facts"
+  [ "${1:-}" = "$inactive" ] || return 1
+  [ "$(efibootmgr | sed -n 's/^BootNext: //p')" = "0$inactive" ] || return 1
+  sync || return 1
+  reboot
+}
+
+boot_trial_status() {
+  local facts disk active inactive esp keyid free
+  facts=$(host_info) || return 1
+  eval "$facts"
+  [ "$active" = "${1:?expected running slot}" ] || return 1
+  ! efibootmgr | grep -q '^BootNext:' || return 1
+  printf '%s\n' "$facts"
+  efibootmgr -v
+  sha256sum /opt/initos/bin/setup-initos-host /opt/initos/bin/initos-oci
+  for tool in initos regctl composefs-info mount.composefs; do
+    test -x "/opt/initos/bin/$tool" || return 1
+  done
+  findmnt /
+  journalctl -b -p warning --no-pager -n 100
+}
+
+# cas_merge SRC_OBJECTS DEST_OBJECTS - add the digest-named objects of SRC to
+# DEST, add-only: an existing object is never replaced (content-addressed, so
+# same name == same content, and replacing a verity-enabled file fails anyway).
+cas_merge() {
+  [ -d "$1" ] || return 0
+  mkdir -p "$2"
+  rsync -a --ignore-existing "$1/" "$2/"
+}
+
+# Same-filesystem verified staging: publish new inodes, never rewrite live ones.
+cas_link_merge() {
+  [ -d "$1" ] || return 0
+  mkdir -p "$2" || return 1
+  rsync -a --ignore-existing --link-dest="$1" "$1/" "$2/"
+}
+
+# Write only canonical numbered refs; leave existing legacy flat anchors and
+# other installed roots untouched. Boot-store GC remains unavailable.
+_boot_anchors() {
+  local slot repo name
+  slot=$1 repo=$2
+  mkdir -p "$repo/images/refs" || return 1
+  for name in slot firmware-light; do
+    [ -f "$UPDATE_DIR/$slot/$name.composefs" ] || continue
+    ln -f "$UPDATE_DIR/$slot/$name.composefs" "$repo/images/refs/$name-$slot.composefs" || return 1
+  done
+}
+
+# cas_verity STORE - enable fs-verity on every object of STORE and check each
+# digest against its name. Done here, at install time: PID 1 mounts with
+# verity=require and never walks or mutates the store.
+cas_verity() {
+  "$(_initos_bin)" verity-enable "$1"
+}
+
+# cas_copy_closure IMAGE SRC_OBJECTS DEST_OBJECTS - copy only the objects the
+# composefs IMAGE references (no-clobber). Used to build minimal copies: a USB
+# stick, or a staging dir. Needs composefs-info.
+cas_copy_closure() {
+  local image src dest cfs list rc
+  image=$1 src=$2 dest=$3
+  cfs=$(_composefs_info) || { echo "cas_copy_closure: composefs-info not found" >&2; return 1; }
+  list=$(mktemp)
+  "$cfs" --basedir="$src" objects "$image" > "$list" || { rm -f "$list"; return 1; }
+  mkdir -p "$dest"
+  rsync -a --ignore-existing --files-from="$list" "$src/" "$dest/"
+  rc=$?
+  rm -f "$list"
+  return $rc
+}
+
+# cas_missing STORE IMAGE - fail if IMAGE references objects STORE lacks.
+# Fail closed: a verified image is not usable until its closure is present.
+cas_missing() {
+  local cfs out
+  cfs=$(_composefs_info) || { echo "cas_missing: composefs-info required" >&2; return 1; }
+  out=$("$cfs" --basedir="$1" missing-objects "$2") || return 1
+  [ -z "$out" ] || { echo "ERROR: missing objects for $2:"; echo "$out" | head -5; return 1; }
+}
+
+# esp_write VFAT ESPDEV - write the signed boot partition image.
+# Last step of a boot-env update: nothing boots the new slot
+# until the operator arms it (efibootmgr -n 0101 / -n 0102).
+esp_write() {
+  local size capacity
+  size=$(stat -c %s "$1") || return 1
+  capacity=$(blockdev --getsize64 "$2") || return 1
+  [ "$size" -gt 0 ] && [ "$size" -le "$capacity" ] || return 1
+  dd if="$1" of="$2" bs=4M conv=fsync status=none
+}
+
+esp_check() {
+  local size capacity readback h1 h2
+  size=$(stat -c %s "$1") || return 1
+  capacity=$(blockdev --getsize64 "$2") || return 1
+  [ "$size" -gt 0 ] && [ "$size" -le "$capacity" ] || return 1
+  readback=$(mktemp "$UPDATE_DIR/esp-readback.XXXXXX") || return 1
+  head -c "$size" "$2" > "$readback" || { rm -f "$readback"; return 1; }
+  h1=$(sha256sum "$readback" | awk '{print $1}')
+  h2=$(sha256sum "$1" | awk '{print $1}')
+  rm -f "$readback"
+  [ "$h1" = "$h2" ] || { echo "ESP SHA MISMATCH"; return 1; }
+}
+
+# Copy an authenticated slot without trusting the old slot's size/mtime.
+# Detached signatures can differ even when rsync's quick check matches.
+_slot_copy() {
+  rsync -a --ignore-times --delete "$1/" "$2/"
+}
+
+# slot_install SRC SLOT ESPDEV DISK - install a boot environment into SLOT.
+# SRC holds slot/ (vfat, initos.erofs, modules, firmware metadata + their
+# signatures) and optionally composefs/objects (firmware CAS objects to merge).
+# Order matters: CAS objects + verity first, slot files next, ESP last. Also
+# keeps numbered slot/firmware hardlink anchors in the CAS images/refs dir.
+# Existing flat anchors are neither migrated nor deleted; boot GC stays disabled.
+slot_install() {
+  local src slot espdev disk f ini facts active inactive esp requested_disk
+  src=$1 slot=$2 espdev=$3 requested_disk=$4
+  facts=$(host_info) || return 1
+  eval "$facts"
+  [ "$slot" = "$inactive" ] && [ "$espdev" = "$esp" ] && [ "$requested_disk" = "$disk" ] || {
+    echo "ERROR: only the inactive slot $inactive ($esp) may be installed"; return 1;
+  }
+  [ -f "$src/slot/boot-initos-signed.vfat" ] || { echo "ERROR: payload has no signed vfat"; return 1; }
+  ini=$(_initos_bin) || return 1
+  # Never write an ESP merely because its distributor supplied a checksum.
+  "$ini" verify "$src/slot/boot-initos-signed.vfat" || return 1
+  "$ini" verify "$src/slot/firmware-light.composefs" || return 1
+  for f in "$src"/slot/initos.erofs "$src"/slot/modules-*.erofs "$src"/slot/slot.composefs; do
+    # Older OCI materializations do not contain slot.composefs itself.
+    [ "$f" != "$src/slot/slot.composefs" ] || [ -f "$f" ] || continue
+    "$ini" verify "$f" || return 1
+  done
+  # Kernel and rootfs are separate updates.
+  if [ -d "$src/root" ]; then
+    echo "ERROR: payload carries a root image; boot env and root OS are separate updates (use update_root)"
+    return 1
+  fi
+  for f in "$src"/slot/*.composefs; do
+    case "$f" in */firmware-light.composefs|*/slot.composefs|*'*.composefs') ;;
+      *) echo "ERROR: root image $f in a boot payload (use update_root)"; return 1 ;;
+    esac
+  done
+  _update_phase firmware-cas "destination=/z/initos/boot-cfs/objects add-only"
+  cas_merge "$src/composefs/objects" /z/initos/boot-cfs/objects || return 1
+  cas_verity /z/initos/boot-cfs/objects || return 1
+  cas_missing /z/initos/boot-cfs/objects "$src/slot/firmware-light.composefs" || return 1
+  if [ -f "$src/slot/slot.composefs" ]; then
+    cas_missing /z/initos/boot-cfs/objects "$src/slot/slot.composefs" || return 1
+  fi
+  _update_phase slot-payload "inactive=$slot incoming=$src/slot"
+  mkdir -p "/z/initos/$slot" /z/initos/boot-cfs/images
+  _slot_copy "$src/slot" "/z/initos/$slot" || return 1
+  UPDATE_DIR=/z/initos _boot_anchors "$slot" /z/initos/boot-cfs || return 1
+  # Entry provisioning is a setup operation, not an update side effect.
+  _update_phase esp "destination=$espdev write"
+  esp_write "/z/initos/$slot/boot-initos-signed.vfat" "$espdev" || return 1
+  echo "UPDATE-STAMP-OK"
+}
+
+# Compatibility tombstones: boot/disk bootstrap has one implementation.
+# Normal target-side OCI pull_slot and its inactive-slot gate remain separate.
+update_slot() {
+  echo "ERROR: bootstrap moved to initos-installer install-slot; explicit install permission required" >&2
+  return 1
+}
+
+install_release() {
+  update_slot
+}
+
+# fetch_release [OWNER/REPO] [TAG] [DEST] - download the signed release assets
+# and check them. Only useful if you trust that release's signing key (the
+# host's enrolled db key must match, or the slot will not boot).
+fetch_release() {
+  repo=${1:-costinm/initos}; tag=${2:-signed-rolling}; dest=${3:-.}
+  base="https://github.com/${repo}/releases/download/${tag}"
+  mkdir -p "$dest"
+  for f in initos-signed-slot.tar.gz SHA256SUMS; do
+    curl -fL --retry 3 --proto '=https' --tlsv1.2 -o "$dest/$f" "$base/$f" || return 1
+  done
+  (cd "$dest" && sha256sum -c SHA256SUMS)
+}
+
+# update_root - apply a root OS image (debian/nixos composefs) pushed to
+# $UPDATE_DIR/root-incoming (root/images/{<digest>,refs/<name>,sigs}, meta.json)
+# to the OS store /z/composefs. Signatures are verified BEFORE anything is
+# placed; image blobs are add-only, a ref is switched only after its objects
+# (already rsync'd into /z/composefs/objects by the operator) pass the verity
+# gate and missing-objects check. Never touches slots or the ESP.
+update_root() {
+  local stage
+  stage=${1:-$UPDATE_DIR/root-incoming}
+  [ -d "$stage/root" ] || { echo "ERROR: no locally staged root directory"; return 1; }
+  if [ -d "$stage/slot" ]; then
+    echo "ERROR: payload carries a boot environment; use pull_slot for normal boot updates or initos-installer for authorized bootstrap"
+    rm -rf "$stage"; return 1
+  fi
+  [ -d "$stage/root/images/refs" ] || { echo "ERROR: payload has no root images"; rm -rf "$stage"; return 1; }
+  ini=$(_initos_bin) || return 1
+  echo "== verify =="
+  for r in "$stage"/root/images/refs/*.composefs; do
+    "$ini" verify "$r" || { echo "ERROR: signature check failed: $r"; rm -rf "$stage"; return 1; }
+  done
+  echo "== OS CAS =="
+  mkdir -p /z/composefs/objects /z/composefs/images/refs
+  cas_merge "$stage/root/objects" /z/composefs/objects || return 1
+  cas_verity /z/composefs/objects || { rm -rf "$stage"; return 1; }
+  for r in "$stage"/root/images/refs/*.composefs; do
+    cas_missing /z/composefs/objects "$r" || { rm -rf "$stage"; return 1; }
+  done
+  echo "== images =="
+  rsync -a --ignore-existing --exclude=refs/ "$stage/root/images/" /z/composefs/images/ || return 1
+  rsync -a "$stage/root/images/refs/" /z/composefs/images/refs/ || return 1
+  [ -f /z/composefs/meta.json ] || cp "$stage/root/meta.json" /z/composefs/meta.json 2>/dev/null
+  echo "UPDATE-STAMP-OK"
+}
+
+# mount_image IMAGE TARGET [OBJECTS] - mount a signed image read-only for
+# inspection or chroot: a composefs metadata image through the digest store
+# (default the OS store), or a plain erofs. Verified first. VERITY=1 also
+# requires fs-verity on every backing object, like the boot path.
+mount_image() {
+  local img tgt objs meta
+  img=${1:?usage: mount_image IMAGE TARGET [OBJECTS]}; tgt=${2:?TARGET}
+  objs=${3:-/z/composefs/objects}
+  "$(_initos_bin)" verify "$img" || return 1
+  mkdir -p "$tgt"
+  case "$img" in
+    *.composefs)
+      meta=/run/initos-meta/$(basename "$img")
+      mkdir -p "$meta"
+      mount -t erofs -o ro,loop "$img" "$meta" || return 1
+      mount -t overlay composefs \
+        -o "metacopy=on,redirect_dir=on,lowerdir=$meta::$objs${VERITY:+,verity=require}" \
+        "$tgt" ;;
+    *) mount -t erofs -o ro,loop "$img" "$tgt" ;;
+  esac
+}
+
+### OCI transport (pull) ###
+#
+# The distributor - GHCR, a `crane registry serve` on any host, or a peer
+# host - is UNTRUSTED: it only has content-addressed layers. Everything
+# pulled is checked before it becomes usable: the registry client verifies
+# each layer digest, then every object is checked against its own name
+# (fs-verity digest) before it is linked into the store, and the signed
+# composefs image (verified separately, see update_root/slot_install) is what
+# says which objects matter. The firmware/OS object chain is a baseline layer
+# plus bounded delta layers; the host remembers which layers it has applied
+# and fetches only the ones it lacks.
+
+# _oci_client HOST - path of regctl; plain-HTTP registries (localhost, a lab
+# peer, qemu's 10.0.2.2) are allowed only when OCI_INSECURE=1.
+_oci_client() {
+  command -v regctl 2>/dev/null || { [ -x /opt/initos/bin/regctl ] && echo /opt/initos/bin/regctl; } || {
+    echo "setup-initos-host: regctl not found" >&2; return 1; }
+}
+
+# _oci_setup REGISTRY_HOST - prepare regctl calls for a registry: with
+# OCI_INSECURE=1 the registry is reached over plain HTTP. Done through
+# regctl's per-invocation --host option (REGCTL_HOSTOPT), never a config file:
+# HOME is often read-only or unset on an initos host.
+_oci_setup() {
+  REGCTL_HOSTOPT=""
+  [ "${OCI_INSECURE:-0}" = 1 ] && REGCTL_HOSTOPT="--host reg=$1,tls=disabled"
+  export REGCTL_HOSTOPT
+}
+
+# _regctl ARGS... - regctl with the current registry options, HOME-safe.
+_regctl() {
+  local rc limit
+  # Positive integer seconds; metadata defaults to 5m, large blobs to 2h.
+  # Keep independent bounded deadlines for slow multi-GiB baseline transfers.
+  limit=${OCI_METADATA_TIMEOUT:-300}
+  if [ "${1:-}" = blob ] && [ "${2:-}" = get ]; then
+    limit=${OCI_BLOB_TIMEOUT:-7200}
+  fi
+  case "$limit" in ''|*[!0-9]*|0) echo "ERROR: OCI timeout must be positive seconds" >&2; return 2 ;; esac
+  [ "$limit" -gt 0 ] || return 2
+  rc=$(_oci_client) || return 1
+  printf 'RUN target registry-client (untrusted content): %s %s' "$rc" "$REGCTL_HOSTOPT" >&2
+  printf ' %s' "$@" >&2
+  printf '\n' >&2
+  # shellcheck disable=SC2086
+  # Do not leak the update lock into timeout's watchdog/registry children.
+  HOME=${HOME:-/tmp} timeout -k 10 "$limit" "$rc" $REGCTL_HOSTOPT "$@" 9>&-
+}
+
+# oci_layers REF - print the layer digests of REF, in order (baseline first).
+oci_layers() {
+  _regctl manifest get "$1" --format '{{range .Layers}}{{.Digest}}{{"\n"}}{{end}}'
+}
+
+# oci_pull REF STORE [verify|copy] [LIVE_OBJECTS] - make STORE contain every
+# object of the layers of REF. Layers already applied (recorded next to the
+# store in .oci-layers) are skipped, so a host that is one release behind
+# transfers one delta layer, not the baseline. Add-only: existing objects are
+# never replaced. Default callers verify new objects before linking them.
+# Boot staging uses copy into a disposable private store, NEVER the live CAS.
+# LIVE_OBJECTS avoids duplicate persistent copies; activate checks both stores.
+# Copy receipts belong only to this staging attempt, not the live repository.
+# No GC, no reboot, no slot or ESP access.
+oci_pull() {
+  local ref store rc host rec layers d stage o policy live
+  ref=${1:?usage: oci_pull REF STORE}; store=${2:?STORE}
+  policy=${3:-verify}
+  live=${4:-}
+  case "$policy" in verify|copy) ;; *) return 2 ;; esac
+  if [ "$policy" = copy ]; then
+    # This low-level entrypoint must not bypass pull_slot's quarantine.
+    case "$store" in "$UPDATE_DIR"/.next-incoming.*/composefs/objects) ;;
+      *) echo "ERROR: copy policy requires private boot staging" >&2; return 2 ;;
+    esac
+  fi
+  rc=$(_oci_client) || return 1
+  host=${ref%%/*}
+  _oci_setup "$host"
+  mkdir -p "$store"
+  rec="$(dirname "$store")/.oci-layers"
+  [ "$policy" != copy ] || rec="$(dirname "$store")/.oci-copied-layers"
+  touch "$rec"
+  layers=$(oci_layers "$ref") || { echo "ERROR: cannot read manifest $ref"; return 1; }
+  [ -n "$layers" ] || { echo "ERROR: $ref has no layers"; return 1; }
+  # Bounded chains: a host with none of the layers (or missing the base)
+  # takes everything; otherwise only the layers not yet applied.
+  for d in $layers; do
+    if grep -qx "$d" "$rec"; then
+      echo "layer $d: already applied"; continue
+    fi
+    stage=$(mktemp -d "$(dirname "$store")/.oci-pull.XXXXXX") || return 1
+    echo "layer $d: fetching"
+    _oci_extract "$ref" "$d" "$stage" objects \
+      || { chmod -R u+w "$stage"; rm -rf "$stage"; echo "ERROR: layer $d failed to download/extract"; return 1; }
+    if [ "$policy" = verify ]; then
+      # Existing OS/low-level import semantics remain unchanged.
+      chmod -R u+w "$stage"
+      cas_verity "$stage/objects" || { rm -rf "$stage"; echo "ERROR: layer $d has objects that do not match their digest"; return 1; }
+      find "$stage/objects" -type f -exec chmod 0444 {} +
+    fi
+    (cd "$stage/objects" && find . -type f | sed 's#^\./##') > "$stage/list" || return 1
+    _update_phase cas-import "layer=$d policy=$policy add-only"
+    while read -r o; do
+      if [ "$policy" = copy ] && [ -n "$live" ] && [ -f "$live/$o" ]; then
+        continue
+      fi
+      [ -e "$store/$o" ] && continue
+      mkdir -p "$store/$(dirname "$o")" || return 1
+      ln "$stage/objects/$o" "$store/$o" || return 1
+    done < "$stage/list"
+    # Do not chmod linked files here: that would also make the live CAS
+    # inode writable by mode (even though fs-verity still protects content).
+    rm -rf "$stage"
+    echo "$d" >> "$rec"
+  done
+  echo "oci_pull: $ref applied"
+}
+
+# Accept only regular files/directories in the narrow transport namespace.
+# Download and authenticate the complete blob BEFORE inspecting/extracting.
+# No links, special files, traversal, whiteouts, ownership or outside writes.
+_oci_extract() (
+  ref=$1 digest=$2 dest=$3 kind=$4
+  tmp=$(mktemp -d "$UPDATE_DIR/oci-archive.XXXXXX") || exit 1
+  trap 'rm -rf "$tmp"' EXIT
+  _update_phase blob-fetch "ref=$ref digest=$digest"
+  _regctl blob get "$ref" "$digest" > "$tmp/blob.gz" || exit 1
+  _update_phase blob-verify "digest=$digest bytes=$(stat -c %s "$tmp/blob.gz")"
+  actual=$(sha256sum "$tmp/blob.gz"); actual=${actual%% *}
+  [ "$digest" = "sha256:$actual" ] || exit 1
+  gzip -dc "$tmp/blob.gz" > "$tmp/blob.tar" || exit 1
+  _archive_extract "$tmp/blob.tar" "$dest" "$kind"
+)
+
+_archive_extract() (
+  archive=$1 dest=$2 kind=$3
+  tmp=$(mktemp -d "$UPDATE_DIR/archive-check.XXXXXX") || exit 1
+  trap 'rm -rf "$tmp"' EXIT
+  tar -tf "$archive" > "$tmp/names" || exit 1
+  tar -tvf "$archive" > "$tmp/types" || exit 1
+  # Root refs may be symlinks, but ONLY leaf refs to a sibling image blob.
+  # No other link, hardlink, device or special entry is accepted. Paths are
+  # restricted below, so whitespace/verbose-listing ambiguity fails closed.
+  awk -v kind="$kind" '
+    substr($0,1,1)=="l" {
+      if (kind!="root" || NF!=8 ||
+          $6 !~ /^root\/images\/refs\/[a-zA-Z0-9._+-]+\.composefs$/ ||
+          $7!="->" || $8 !~ /^\.\.\/[a-zA-Z0-9_-]+$/) bad=1
+      next
+    }
+    (substr($0,1,1)!="-" && substr($0,1,1)!="d") || / -> | link to / {bad=1}
+    END {exit bad}
+  ' "$tmp/types" || exit 1
+  awk -v kind="$kind" '
+    {
+      p=$0
+      if (kind=="release") {
+        sub(/^\.\//,"",p)
+        if (p=="" || p==".") next
+      }
+      if (seen[p]++) {bad=1; next}
+      if (kind=="objects") {
+        if (p=="objects" || p=="objects/") next
+        if (sub(/^objects\//,"",p)!=1) {bad=1; next}
+        if (p ~ /^[0-9a-f][0-9a-f]\/$/) next
+        if (length(p)==65 && substr(p,3,1)=="/" && p !~ /[^0-9a-f\/]/ && substr(p,4) !~ /\//) next
+      } else if (kind=="release") {
+        if (p=="revision") next
+        if (p ~ /^(slot\.composefs|firmware-light\.composefs|boot-initos-signed\.vfat|initos\.erofs|modules-[a-zA-Z0-9._+-]+\.erofs)(\.[0-9a-f]+\.db\.sig|\.sig)?$/) next
+        if (p=="composefs/" || p=="composefs/objects/") next
+        if (sub(/^composefs\/objects\//,"",p)==1) {
+          if (p ~ /^[0-9a-f][0-9a-f]\/$/) next
+          if (length(p)==65 && substr(p,3,1)=="/" && p !~ /[^0-9a-f\/]/ && substr(p,4) !~ /\//) next
+        }
+      } else if (kind=="slot") {
+        if (p=="slot" || p=="slot/") next
+        if (p ~ /^slot\/(slot\.composefs|firmware-light\.composefs|boot-initos-signed\.vfat|initos\.erofs|modules-[a-zA-Z0-9._+-]+\.erofs)(\.[0-9a-f]+\.db\.sig|\.sig)?$/) next
+      } else if (kind=="root") {
+        if (p ~ /^root\/?$/ || p ~ /^root\/(images\/?|images\/refs\/?|objects\/?)$/) next
+        if (p=="root/meta.json") next
+        if (p ~ /^root\/images\/[a-zA-Z0-9_-]+$/) next
+        if (p ~ /^root\/images\/refs\/[a-zA-Z0-9._+-]+\.composefs(\.[0-9a-f]+\.db\.sig|\.sig)?$/) next
+        if (sub(/^root\/objects\//,"",p)==1) {
+          if (p ~ /^[0-9a-f][0-9a-f]\/$/) next
+          if (length(p)==65 && substr(p,3,1)=="/" && p !~ /[^0-9a-f\/]/ && substr(p,4) !~ /\//) next
+        }
+      } else if (kind=="os-images") {
+        if (p=="images" || p=="images/") next
+        if (p ~ /^images\/(debian|nixos)\.composefs(\.[0-9a-f]+\.db\.sig|\.sig)?$/) next
+      } else {
+        if (p=="images" || p=="images/") next
+        if (p ~ /^images\/(slot\.composefs|firmware-light\.composefs|boot-initos-signed\.vfat)(\.[0-9a-f]+\.db\.sig|\.sig)?$/) next
+      }
+      bad=1
+    }
+    END {exit bad}
+  ' "$tmp/names" || { echo "ERROR: unsafe OCI archive" >&2; exit 1; }
+  tar -xf "$archive" -C "$dest" --no-same-owner || exit 1
+  find "$dest" -type d -exec chmod 0700 {} + || exit 1
+  find "$dest" -type f -exec chmod 0600 {} +
+)
+
+# upgrade REGISTRY/PREFIX[:TAG] [SLOT] - resolve one release index on the
+# target. Discovery is untrusted; the existing signed-metadata gates below
+# authorize the release. No fallback on a missing or malformed tag.
+_upgrade_install() (
+  [ "$#" -ge 1 ] && [ "$#" -le 2 ] || {
+    echo "Usage: setup-initos-host upgrade REGISTRY/PREFIX[:TAG] [SLOT]" >&2; exit 2;
+  }
+  next=$(_next_slot) || exit 1
+  [ -z "${2:-}" ] || [ "$2" = "$next" ] || exit 1
+  refs=$(_release_components "$1") || exit 1
+  read -r images objects firmware <<EOF
+$refs
+EOF
+  pull_slot "$images" "$objects" "$next" "$firmware"
+)
+
+_release_components() (
+  ref=$1
+  case "$ref" in
+    *://*) echo "ERROR: expected registry/prefix[:tag]" >&2; exit 2 ;;
+  esac
+  repo=${ref%/*}
+  case "${ref##*/}" in
+    *@*) repo=${ref%@*}; _release_digest "${ref##*@}" || exit 2 ;;
+    *:*) repo=${ref%:*} ;;
+    *) repo=$ref; ref=$ref:latest ;;
+  esac
+  _oci_setup "${ref%%/*}"
+  # One GET, no second mutable tag lookup. Validate the complete descriptor
+  # list before using it as arguments; registry content is never evaluated.
+  pair=$(_regctl manifest get "$ref" --format '{{range .GetManifestList}}{{index .Annotations "info.webinf.initos.role"}} {{.Digest}}{{"\n"}}{{end}}') || exit 1
+  images="" objects="" firmware="" count=0
+  while read -r role digest extra; do
+    [ -z "$extra" ] || exit 1
+    case "$digest" in sha256:*) hex=${digest#sha256:} ;; *) exit 1 ;; esac
+    [ "${#hex}" -eq 64 ] || exit 1
+    case "$hex" in *[!0-9a-f]*) exit 1 ;; esac
+    case "$role" in
+      images) [ -z "$images" ] || exit 1; images=$repo@$digest ;;
+      objects) [ -z "$objects" ] || exit 1; objects=$repo@$digest ;;
+      firmware) [ -z "$firmware" ] || exit 1; firmware=$repo-firmware@$digest ;;
+      *) echo "ERROR: invalid release descriptor role" >&2; exit 1 ;;
+    esac
+    count=$((count + 1))
+  done <<EOF
+$pair
+EOF
+  [ "$count" -eq 3 ] && [ -n "$images" ] && [ -n "$objects" ] && [ -n "$firmware" ] || exit 1
+  printf '%s %s %s\n' "$images" "$objects" "$firmware"
+)
+
+_release_digest() {
+  case "$1" in sha256:*) ;; *) return 1 ;; esac
+  [ "${#1}" -eq 71 ] || return 1
+  case "${1#sha256:}" in *[!0-9a-f]*) return 1 ;; esac
+}
+
+# Keep the lock filename for compatibility with installed updaters.
+_upgrade_lock() {
+  mkdir -p "$UPDATE_DIR" || return 1
+  exec 9>"$UPDATE_DIR/receiver.lock"
+  flock -n 9 || { echo "ERROR: another update is active" >&2; return 1; }
+}
+
+_upgrade_ref_valid() {
+  case "$1" in ''|*[!a-zA-Z0-9./:_-]*) return 1 ;; esac
+  printf '%s\n' "$1" | grep -Eq '^[a-z0-9]+([.-][a-z0-9]+)*(:[0-9]+)?(/[a-z0-9]+([._-][a-z0-9]+)*)+(:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127})?$'
+}
+
+# Explicit source wins; otherwise require the last successful source.
+# The registry file is data, never sourced as shell.
+upgrade() (
+  [ "$#" -le 2 ] || { echo "Usage: upgrade [REGISTRY/PREFIX[:TAG] [SLOT]]" >&2; exit 2; }
+  if [ "$#" -eq 0 ] && [ ! -e "$UPDATE_DIR/registry" ]; then
+    echo "ERROR: upgrade requires REGISTRY/PREFIX[:TAG] or $UPDATE_DIR/registry" >&2
+    exit 2
+  fi
+  _upgrade_lock || exit 1
+  if [ "$#" -gt 0 ]; then
+    ref=$1
+  elif [ -e "$UPDATE_DIR/registry" ]; then
+    ref=$(awk 'NR==1 {print} END {if (NR!=1) exit 1}' "$UPDATE_DIR/registry") || exit 2
+  else
+    echo "ERROR: upgrade requires REGISTRY/PREFIX[:TAG] or $UPDATE_DIR/registry" >&2
+    exit 2
+  fi
+  _upgrade_ref_valid "$ref" || { echo "ERROR: invalid registry/prefix[:tag]" >&2; exit 2; }
+  _upgrade_install "$ref" "${2:-}" || exit $?
+  tmp=$(mktemp "$UPDATE_DIR/.registry.XXXXXX") || exit 1
+  trap 'rm -f "$tmp"' EXIT
+  printf '%s\n' "$ref" > "$tmp" && chmod 0644 "$tmp" &&
+    mv -f "$tmp" "$UPDATE_DIR/registry"
+)
+
+# A local scheduler calls this, never the publisher. Config is data, not shell.
+# Marker is a bandwidth/no-op hint only; it cannot authorize any payload.
+scheduled_upgrade() (
+  config=${1:-/home/system/etc/initos-update.conf}
+  [ -f "$config" ] || { echo "scheduled upgrade disabled (no local config)"; exit 0; }
+  [ ! -L "$config" ] && [ "$(stat -c %u "$config")" = 0 ] || exit 1
+  case "$(stat -c %a "$config")" in 400|600|640|644) ;; *) exit 1 ;; esac
+  ref="" policy=install-only enabled=no
+  while IFS='=' read -r key value || [ -n "$key" ]; do
+    case "$key" in
+      ''|'#'*) ;;
+      enabled) enabled=$value ;;
+      ref) ref=$value ;;
+      policy) policy=$value ;;
+      *) echo "ERROR: unknown local update option: $key" >&2; exit 2 ;;
+    esac
+  done < "$config"
+  [ "$enabled" = yes ] || { echo "scheduled upgrade disabled"; exit 0; }
+  case "$policy" in
+    install-only) ;;
+    *) echo "ERROR: scheduling activation is postponed; use explicit host activate" >&2; exit 2 ;;
+  esac
+  case "$ref" in ''|*://*|*@*|*[!a-zA-Z0-9_./:-]*) exit 2 ;; esac
+  case "$ref" in */*) ;; *) exit 2 ;; esac
+  case "${ref##*/}" in *:*) repo=${ref%:*} ;; *) repo=$ref; ref=$ref:latest ;; esac
+  _upgrade_lock || exit 1
+  _oci_setup "${ref%%/*}"
+  digest=$(_regctl image digest "$ref") || {
+    echo "ERROR: release discovery failed; retry next schedule" >&2; exit 1;
+  }
+  _release_digest "$digest" || exit 1
+  marker="$UPDATE_DIR/last-installed-release"
+  if [ -f "$marker" ] && [ "$(cat "$marker")" = "$repo@$digest" ]; then
+    echo "scheduled upgrade unchanged: $repo@$digest"
+    exit 0
+  fi
+  # Resolve exactly the index whose digest we compared, not the mutable tag.
+  # Inactive-slot and BootNext guards are rechecked under the same lock.
+  _upgrade_install "$repo@$digest" || exit 1
+  printf '%s\n' "$repo@$digest" > "$marker.new" &&
+    mv -f "$marker.new" "$marker" || exit 1
+  printf '%s\n' "$repo@$digest" > "$UPDATE_DIR/update-pending" || exit 1
+  echo "scheduled upgrade installed; local policy=$policy"
+)
+
+# Initrd selects next from the canonical sidecar it actually used.
+# Directory presence is never a slot-selection mechanism.
+_next_slot() {
+  local next
+  next=$(readlink "$UPDATE_DIR/next") || {
+    echo "ERROR: next unavailable; boot with a canonical signed slot first" >&2; return 1;
+  }
+  case "$next" in 101|102) printf '%s\n' "$next" ;; *) return 1 ;; esac
+}
+
+# Stage one: data only. Metadata authentication and mount-based checkout are
+# deliberately deferred to the active, boot-verified host bootstrap.
+_stage_slot_objects() (
+  local in=$1 slot=$2 iref=$3 oref=$4 d layers
+  _oci_setup "${iref%%/*}"
+  _update_phase metadata "ref=$iref next=$slot authentication=deferred"
+  layers=$(oci_layers "$iref") || return 1
+  [ -n "$layers" ] || exit 1
+  for d in $layers; do
+    _oci_extract "$iref" "$d" "$in" images || { echo "ERROR: cannot fetch $iref"; return 1; }
+  done
+  [ -f "$in/images/slot.composefs" ] && [ -f "$in/images/firmware-light.composefs" ] || exit 1
+  oci_pull "$oref" "$in/composefs/objects" copy "$UPDATE_DIR/boot-cfs/objects" || exit 1
+  [ -z "${5:-}" ] || oci_pull "$5" "$in/composefs/objects" copy "$UPDATE_DIR/boot-cfs/objects" || exit 1
+)
+
+pull_slot() (
+  local iref oref slot in
+  iref=${1:?usage: pull_slot IMAGE_REF OBJECTS_REF [SLOT]}; oref=${2:?OBJECTS_REF}
+  slot=$(_next_slot) || exit 1
+  [ -z "${3:-}" ] || [ "$3" = "$slot" ] || exit 1
+  in=$(mktemp -d "$UPDATE_DIR/.next-incoming.XXXXXX") || exit 1
+  trap 'rm -rf "$in"' EXIT
+  _stage_slot_objects "$in" "$slot" "$iref" "$oref" "${4:-}" || exit 1
+  [ "$(_next_slot)" = "$slot" ] || exit 1
+  printf '%s\n' "$slot" > "$in/slot"
+  # Only this updater-owned staging directory is replaced. No slot/tool writes.
+  rm -rf "$UPDATE_DIR/pending"
+  mv "$in" "$UPDATE_DIR/pending" || exit 1
+  trap - EXIT
+  echo "STAGED: unauthenticated metadata and CAS; tools pending host authentication"
+)
+
+# Read only the authenticated flat slot format produced by pack. Payload
+# files come from digest-named objects or inline ComposeFS data.
+_checkout_boot_slot() (
+  local metadata=$1 repo=$2 dest=$3 cfs object name size data
+  cfs=$(_composefs_info) || exit 1
+  "$cfs" dump "$metadata" > "$dest.dump" || exit 1
+  awk '
+    $1 == "/" && NR == 1 { next }
+    NF != 11 || $1 !~ /^\/[A-Za-z0-9_][A-Za-z0-9_.+-]*$/ ||
+    $3 !~ /^10[0-7][0-7][0-7][0-7]$/ || $2 !~ /^[0-9]+$/ { exit 1 }
+    seen[$1]++ { exit 1 }
+    $9 == "-" {
+      if ($11 != "-") exit 1
+      data = $10
+      gsub(/\\(\\|n|r|t|x[0-9a-fA-F][0-9a-fA-F])/, "", data)
+      if (index(data, "\\")) exit 1
+      print $9, substr($1, 2), $2, $10
+      next
+    }
+    $10 != "-" || $9 !~ /^[0-9a-f][0-9a-f]\/[0-9a-f]+$/ || length($9) != 65 { exit 1 }
+    { digest = $9; sub("/", "", digest); if (digest != $11) exit 1 }
+    { print $9, substr($1, 2), $2, "-" }
+  ' "$dest.dump" > "$dest.links" || exit 1
+  while read -r object name size data; do
+    if [ "$object" = "-" ]; then
+      if [ "$size" = 0 ] && [ "$data" = "-" ]; then data=""; fi
+      printf '%b' "$data" > "$dest/$name" || exit 1
+    else
+      ln -T "$repo/$object" "$dest/$name" || exit 1
+    fi
+    [ "$(stat -c %s "$dest/$name")" = "$size" ] || exit 1
+  done < "$dest.links"
+  [ -s "$dest/boot-initos-signed.vfat" ] && [ -s "$dest/initos.erofs" ] &&
+    [ -s "$dest/firmware-light.composefs" ]
+)
+
+# Prepare an ESP payload without access to host block devices or writable EFI.
+# First install is explicit and only allowed before any slot exists.
+prepare_oci() (
+  [ "$#" -ge 1 ] && [ "$#" -le 2 ] && _upgrade_ref_valid "$1" || exit 2
+  [ "$#" -eq 1 ] || [ "$2" = --first-install ] || exit 2
+  _upgrade_lock || exit 1
+  if [ "$#" -eq 2 ]; then
+    for name in next 101 102; do
+      [ ! -e "$UPDATE_DIR/$name" ] && [ ! -L "$UPDATE_DIR/$name" ] || exit 1
+    done
+    slot=101
+  else
+    slot=$(_next_slot) || exit 1
+  fi
+  unset INITOS_PUB_KEY INITOS_TRUSTED_RECOVERY
+  ini=$(_initos_bin) || exit 1
+  repo="$UPDATE_DIR/boot-cfs"
+  [ ! -L "$repo" ] && [ ! -L "$repo/objects" ] && [ ! -L "$UPDATE_DIR/$slot" ] || exit 1
+  refs=$(_release_components "$1") || exit 1
+  read -r images objects firmware <<EOF
+$refs
+EOF
+  stage=$(mktemp -d "$UPDATE_DIR/.next-incoming.XXXXXX") || exit 1
+  trap 'rm -rf "$stage"' EXIT
+  _stage_slot_objects "$stage" "$slot" "$images" "$objects" "$firmware" || exit 1
+  for name in slot firmware-light; do
+    "$ini" verify "$stage/images/$name.composefs" || exit 1
+  done
+  cas_verity "$stage/composefs/objects" || exit 1
+  mkdir -p "$repo/objects" "$stage/slot" || exit 1
+  cas_verity "$repo/objects" || exit 1
+  cas_link_merge "$stage/composefs/objects" "$repo/objects" || exit 1
+  for name in slot firmware-light; do
+    cas_missing "$repo/objects" "$stage/images/$name.composefs" || exit 1
+  done
+  _checkout_boot_slot "$stage/images/slot.composefs" "$repo/objects" "$stage/slot" || exit 1
+  cmp -s "$stage/images/firmware-light.composefs" "$stage/slot/firmware-light.composefs" || exit 1
+  "$ini" verify "$stage/slot/boot-initos-signed.vfat" || exit 1
+  cp "$stage/images/slot.composefs"* "$stage/slot/" || exit 1
+  [ "$#" -eq 2 ] || [ "$(_next_slot)" = "$slot" ] || exit 1
+  mkdir -p "$UPDATE_DIR/$slot" || exit 1
+  _slot_copy "$stage/slot" "$UPDATE_DIR/$slot" || exit 1
+  _boot_anchors "$slot" "$repo" || exit 1
+  printf 'Prepared slot %s: %s/%s/boot-initos-signed.vfat\n' "$slot" "$UPDATE_DIR" "$slot"
+)
+
+# Stage two MUST start from the active signed sidecar, not STATE helpers.
+# Keep every utility lookup on that sidecar until the fresh tools are verified.
+activate() (
+  no_reboot=no
+  case "$#" in
+    0) ;;
+    1) [ "$1" = --no-reboot ] || {
+      echo "Usage: activate [--no-reboot]" >&2; exit 2;
+    }; no_reboot=yes ;;
+    *) echo "Usage: activate [--no-reboot]" >&2; exit 2 ;;
+  esac
+  PATH=/opt/initos/bin:/opt/busybox/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  export PATH
+  unset INITOS_PUB_KEY INITOS_EFI_PATH INITOS_TRUSTED_RECOVERY
+  _upgrade_lock || exit 1
+  slot=$(_next_slot) || exit 1
+  in=$UPDATE_DIR/pending
+  [ "$(cat "$in/slot")" = "$slot" ] || exit 1
+  ini=/opt/initos/bin/initos
+  "$ini" verify "$in/images/slot.composefs" || exit 1
+  "$ini" verify "$in/images/firmware-light.composefs" || exit 1
+  # Reject bad private inodes before any publication. On failure, re-stage
+  # into a fresh directory/receipt; never delete or chmod live CAS hardlinks.
+  cas_verity "$in/composefs/objects" || exit 1
+  mkdir -p "$UPDATE_DIR/boot-cfs/objects" || exit 1
+  cas_verity "$UPDATE_DIR/boot-cfs/objects" || exit 1
+  cas_link_merge "$in/composefs/objects" "$UPDATE_DIR/boot-cfs/objects" || exit 1
+  cas_missing "$UPDATE_DIR/boot-cfs/objects" "$in/images/slot.composefs" || exit 1
+  cas_missing "$UPDATE_DIR/boot-cfs/objects" "$in/images/firmware-light.composefs" || exit 1
+  stage=$(mktemp -d "$UPDATE_DIR/.activate.XXXXXX") || exit 1
+  trap 'umount "$stage/sidecar" 2>/dev/null; umount "$stage/mnt" 2>/dev/null; umount /run/initos-meta/slot.composefs 2>/dev/null; rm -rf "$stage"' EXIT
+  VERITY=1 mount_image "$in/images/slot.composefs" "$stage/mnt" "$UPDATE_DIR/boot-cfs/objects" || exit 1
+  mkdir "$stage/slot" || exit 1
+  cp -a "$stage/mnt/." "$stage/slot/" || exit 1
+  # Enrolled-db authority before installing any payload or executing helpers.
+  for image in "$stage/slot/boot-initos-signed.vfat" "$stage/slot/initos.erofs" \
+      "$stage/slot/firmware-light.composefs" "$stage/slot"/modules-*.erofs; do
+    "$ini" verify "$image" || exit 1
+  done
+  [ ! -e "$stage/slot/root" ] || exit 1
+  for image in "$stage/slot"/*.composefs; do
+    case "${image##*/}" in slot.composefs|firmware-light.composefs) ;; *) exit 1 ;; esac
+  done
+  cas_missing "$UPDATE_DIR/boot-cfs/objects" "$stage/slot/firmware-light.composefs" || exit 1
+  # Stage one never interprets this filesystem. Now it is authenticated.
+  mount_image "$stage/slot/initos.erofs" "$stage/sidecar" || exit 1
+  mkdir "$stage/opt" || exit 1
+  for pkg in initos busybox; do
+    [ -d "$stage/sidecar/opt/$pkg" ] && [ ! -L "$stage/sidecar/opt/$pkg" ] || exit 1
+    cp -a "$stage/sidecar/opt/$pkg" "$stage/opt/$pkg" || exit 1
+  done
+  # No EFI inventory/preflight: just current/target GPT-to-device consistency.
+  entries=$(efibootmgr -v) || exit 1
+  cur=$(printf '%s\n' "$entries" | sed -n 's/^BootCurrent: \([[:xdigit:]]\{4\}\)$/\1/p')
+  active=$(printf '%s\n' "$entries" | sed -n "s/^Boot${cur}[* ] .*HD(\\([0-9]*\\),GPT,.*/\\1/p")
+  case "$active:$slot" in 101:102|102:101) ;; *) exit 1 ;; esac
+  active_guid=$(printf '%s\n' "$entries" | sed -n "s/^Boot${cur}[* ] .*HD(${active},GPT,\\([0-9a-fA-F-]*\\),.*/\\1/p" | tr A-F a-f)
+  [ -n "$active_guid" ] || exit 1
+  active_dev=$(_partition_by_guid "$active_guid") || exit 1
+  [ -b "$active_dev" ] && [ "$(cat "/sys/class/block/${active_dev##*/}/partition")" = "$active" ] || exit 1
+  guid=$(printf '%s\n' "$entries" | sed -n "s/^Boot0${slot}[* ] .*HD(${slot},GPT,\\([0-9a-fA-F-]*\\),.*/\\1/p" | tr A-F a-f)
+  [ -n "$guid" ] || exit 1
+  esp=$(_partition_by_guid "$guid") || exit 1
+  [ -b "$esp" ] && [ "$(cat "/sys/class/block/${esp##*/}/partition")" = "$slot" ] || exit 1
+  [ "$(dirname "$(readlink -f "/sys/class/block/${active_dev##*/}")")" = \
+    "$(dirname "$(readlink -f "/sys/class/block/${esp##*/}")")" ] || exit 1
+  [ "$(_next_slot)" = "$slot" ] || exit 1
+  [ ! -L "$UPDATE_DIR/opt" ] && [ ! -L "$UPDATE_DIR/$slot" ] || exit 1
+  mkdir -p "$UPDATE_DIR/opt" "$UPDATE_DIR/$slot" "$UPDATE_DIR/boot-cfs/images" || exit 1
+  for pkg in initos busybox; do
+    rm -rf "$UPDATE_DIR/opt/$pkg"
+    mv "$stage/opt/$pkg" "$UPDATE_DIR/opt/$pkg" || exit 1
+  done
+  _slot_copy "$stage/slot" "$UPDATE_DIR/$slot" || exit 1
+  cp "$in/images/slot.composefs"* "$UPDATE_DIR/$slot/" || exit 1
+  _boot_anchors "$slot" "$UPDATE_DIR/boot-cfs" || exit 1
+  # Use only the freshly copied authenticated binary, never preexisting tools.
+  "$UPDATE_DIR/opt/initos/bin/initos" verify "$UPDATE_DIR/$slot/boot-initos-signed.vfat" || exit 1
+  esp_write "$UPDATE_DIR/$slot/boot-initos-signed.vfat" "$esp" || exit 1
+  efibootmgr -n "0$slot" || exit 1
+  sync || exit 1
+  if [ "$no_reboot" = yes ]; then
+    echo "ACTIVATED: slot $slot armed with BootNext; reboot deferred"
+    exit 0
+  fi
+  if [ -d /run/systemd/system ]; then
+    systemctl reboot
+  else
+    # The minimal PID1 need not implement BusyBox init's signal protocol.
+    # Data is already synced; request the kernel restart directly.
+    reboot -f
+  fi
+)
+
+# Shared target-side signed OS import. Distro entrypoints select their own
+# root image; this function owns verification/CAS only. It never installs a
+# boot environment, activates a running root, writes an ESP, or sets BootNext.
+pull_root() (
+  iref=${1:?metadata OCI ref} oref=${2:?objects OCI ref} name=${3:?image name}
+  case "$name" in debian.composefs|nixos.composefs) ;; *) return 2 ;; esac
+  mkdir -p "$UPDATE_DIR"
+  in=$(mktemp -d "$UPDATE_DIR/os-incoming.XXXXXX") || exit 1
+  trap 'rm -rf "$in"' EXIT
+  _oci_setup "${iref%%/*}"
+  layers=$(oci_layers "$iref") || exit 1
+  [ -n "$layers" ] || exit 1
+  for d in $layers; do _oci_extract "$iref" "$d" "$in" os-images || exit 1; done
+  "$(_initos_bin)" verify "$in/images/$name" || exit 1
+  # No object manifest/layer access before the signed metadata gate above.
+  oci_pull "$oref" /z/composefs/objects || exit 1
+  cas_verity /z/composefs/objects || exit 1
+  cas_missing /z/composefs/objects "$in/images/$name" || exit 1
+  mkdir -p "$in/root/images/refs"
+  blob=$(sha256sum "$in/images/$name"); blob=${blob%% *}
+  cp "$in/images/$name" "$in/root/images/$blob" || exit 1
+  ln -s "../$blob" "$in/root/images/refs/$name" || exit 1
+  cp "$in/images/$name".*.db.sig "$in/root/images/refs/" || exit 1
+  update_root "$in"
+)
+
+if [ "$#" -gt 0 ]; then
+  UPDATE_STARTED=$(date +%s)
+  printf 'RUN target (privileged operations require local root):' >&2
+  printf ' %s' "$@" >&2
+  printf '\n' >&2
+fi
+if "$@"; then
+  [ "$#" -eq 0 ] || _update_phase complete "rc=0"
+else
+  rc=$?
+  _update_phase failed "rc=$rc"
+  echo "ERROR: setup-initos-host command failed (exit $rc)" >&2
+  exit "$rc"
+fi

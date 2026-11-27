@@ -1,35 +1,22 @@
 #!/usr/bin/env bash
-#
-# sign.sh 
-#  - Use or create signing keys in ${SECRETS:-/var/run/secrets/uefi-keys}
-#  - Sign and package .vfat EFI partitions signed with the user specific keys
-#  - sign .erofs files - initos second stage, modules, firmware
-#
-# This script provides reusable functions for:
-#   - Checking prerequisites (openssl, fsverity, mkfs.erofs)
-#   - Generating Ed25519 keypairs
-#   - Signing digests
-#   - Creating signed images with fs-verity
-#   - Generating EFI signing keys
-#   - Generating boot configs and sigining EFI.
+# Signs boot inputs on trusted builders for operators, build.sh and release builds.
+# Kept for EFI and image signatures; initos-oci packs the resulting signed release.
 #
 # Usage (function dispatch):
 #   sign.sh sign_init
-#   sign.sh artifacts <output_dir> [kernel-dir] [artifacts-dir]
+#   sign.sh sign-boot <output_dir> [kernel-dir] [artifacts-dir]
 
 set -euo pipefail
 PATH="/usr/sbin:/sbin:${PATH}"
 
+signing_secrets_explicit="${SECRETS:+1}"
 SECRETS=${SECRETS:-/var/run/secrets/uefi-keys}
 NIX_PROFILE=${NIX_PROFILE:-${PWD}/target/nix/profile}
 
 # --- Key generation ---
 
 require_signing_keys() {
-    # Artifact signing needs ONLY db.key (db.crt beside it supplies the
-    # key id). PK/KEK/root.material matters solely when the UEFI key
-    # database itself is (re)generated - deliberately NOT checked here:
-    # a release signing host carries nothing else.
+    # Release signing needs db.key and its certificate, not PK/KEK material.
     if [ ! -s "${SECRETS}/db.key" ]; then
         echo "ERROR: missing signing key: ${SECRETS}/db.key" >&2
         return 1
@@ -252,7 +239,7 @@ image() {
 
 # Sign an fs-verity digest with EVERY available db key: the primary
 # (${SECRETS}/db.key) plus any ${SECRETS}/<key-id>/{db.key,db.crt}
-# subdirectories (see target/signing for the layout). Produces
+# subdirectories (e.g. $HOME/.config/initos/signing/<key-id>). Produces
 # <img>.<key_id>.db.sig per key; the boot verifier (verify.rs) accepts a
 # signature matching ANY certificate enrolled in the UEFI db, so extra
 # signatures enable rotation without re-signing old payloads.
@@ -424,7 +411,10 @@ _run_depmod_for_modules_stage() {
     depmod_root=$(mktemp -d)
     mkdir -p "${depmod_root}/lib/modules"
     ln -s "${stage}" "${depmod_root}/lib/modules/${kernel_release}"
-    depmod -b "${depmod_root}" "${kernel_release}"
+    depmod -b "${depmod_root}" "${kernel_release}" || {
+        rm -rf "${depmod_root}"
+        return 1
+    }
     rm -rf "${depmod_root}"
 
     if [ ! -s "${stage}/modules.dep" ]; then
@@ -434,7 +424,8 @@ _run_depmod_for_modules_stage() {
     echo "  Regenerated module dependency metadata with depmod for ${kernel_release}"
 }
 
-_build_signed_modules_image() {
+_build_signed_modules_image() (
+    set -euo pipefail
     local modules_src="${1:?Usage: _build_signed_modules_image <modules-dir> <kernel-dir> <output-img-dir> <secrets-dir>}"
     local kernel_dir="${2:?Usage: _build_signed_modules_image <modules-dir> <kernel-dir> <output-img-dir> <secrets-dir>}"
     local img_dir="${3:?Usage: _build_signed_modules_image <modules-dir> <kernel-dir> <output-img-dir> <secrets-dir>}"
@@ -454,13 +445,15 @@ _build_signed_modules_image() {
         return 1
     fi
 
+    local SECRETS="${sec_dir}"
+    local image_name
+    mkdir -p "${img_dir}"
+    image_name="${modules_name}.erofs"
     stage=$(mktemp -d)
-    # Docker package roots may be a symlink forest into /nix/store.  Dereference
-    # it before signing so the EROFS contains the module contents, never store
-    # references.  The generated kernel module tree currently has no meaningful
-    # symlinks; reject any residual link rather than emitting a broken image.
-    cp -aL "${modules_src}/." "${stage}/"
-    chmod -R u+w "${stage}"
+    trap 'rm -rf "${stage}"' EXIT
+    # Dereference Nix store symlink forests into a private writable module tree.
+    cp -aL "${modules_src}/." "${stage}/" || exit 1
+    chmod -R u+w "${stage}" || exit 1
     if find "${stage}" -type l -print -quit | grep -q .; then
         echo "ERROR: module staging tree still contains symlinks" >&2
         find "${stage}" -type l -printf '  %p -> %l\\n' >&2 || true
@@ -478,12 +471,12 @@ _build_signed_modules_image() {
     stripped=0
     while IFS= read -r -d '' module; do
         before_size=$(stat -c %s "${module}")
-        _strip_kernel_module_signature "${module}"
+        _strip_kernel_module_signature "${module}" || exit 1
         after_size=$(stat -c %s "${module}")
         if [ "${after_size}" -lt "${before_size}" ]; then
             stripped=$((stripped + 1))
         fi
-        _sign_kernel_module "${sign_file}" "${sec_dir}/db.key" "${sec_dir}/db.crt" "${module}"
+        _sign_kernel_module "${sign_file}" "${sec_dir}/db.key" "${sec_dir}/db.crt" "${module}" || exit 1
         count=$((count + 1))
     done < <(find "${stage}" -type f -name '*.ko' -print0)
 
@@ -491,11 +484,12 @@ _build_signed_modules_image() {
         echo "  Stripped existing signatures from ${stripped} kernel modules"
     fi
     echo "  Signed ${count} kernel modules with db.key"
-    _run_depmod_for_modules_stage "${modules_name}" "${stage}"
+    _run_depmod_for_modules_stage "${modules_name}" "${stage}" || exit 1
     _print_module_signing_key_info "${sec_dir}/db.crt" "${stage}"
-    mkfs.erofs -zlz4 "${img_dir}/${modules_name}.erofs" "${stage}"
-    rm -rf "${stage}"
-}
+    rm -f "${img_dir}/${image_name}" "${img_dir}/${image_name}.sig" "${img_dir}/${image_name}."*.db.sig
+    mkfs.erofs -zlz4 "${img_dir}/${image_name}" "${stage}" || exit 1
+    image "${img_dir}" "${image_name}" || exit 1
+)
 
 _copy_kernel_bzimage() {
     local kernel_dir="${1:?Usage: _copy_kernel_bzimage <kernel-dir> <output-bzimage>}"
@@ -514,10 +508,29 @@ _copy_kernel_bzimage() {
 }
 
 # Sign a Nix artifact tree produced by .#initos-signer.
-artifacts() {
-    local output_dir="${1:?Usage: artifacts <output_dir> [kernel_dir] [artifact_dir]}"
-    mkdir -p "${output_dir}/img"
+sign-boot() (
+    case "${INITOS_BUILD_TEST_PROVISION:-0}:${INITOS_CMDLINE:-}" in
+        1:*|*INITOS_TEST_*)
+            echo "ERROR: production sign-boot refuses test provisioning/configuration" >&2
+            return 1 ;;
+    esac
+    export SIGNING_KEYS_REQUIRED=1
+    [[ "$signing_secrets_explicit" = 1 ]] || {
+        echo "ERROR: sign-boot requires an explicit SECRETS directory" >&2; return 1;
+    }
+    require_signing_keys || return 1
+    _artifacts_build "$@"
+)
+
+# Produce signed boot files only; composefs packaging belongs to initos-oci pack.
+_artifacts_build() {
+    local output_dir="${1:?Usage: sign-boot <output_dir> [kernel_dir] [artifact_dir]}"
+    mkdir -p "${output_dir}"
+    [ -z "$(find "${output_dir}" -mindepth 1 -maxdepth 1 -print -quit)" ] || {
+        echo "ERROR: signed output must be empty: ${output_dir}" >&2; return 1;
+    }
     output_dir=$(cd "${output_dir}" && pwd)
+    mkdir "${output_dir}/img"
 
     local kernel_dir="${2:-}"
     local artifact_dir="${3:-}"
@@ -564,7 +577,6 @@ artifacts() {
         exit 1
     fi
 
-    sign_init
     local bzimage
     bzimage="${output_dir}/kernel/bzImage"
     _copy_kernel_bzimage "${kernel_dir}" "${bzimage}"
@@ -578,7 +590,7 @@ artifacts() {
     image "${output_dir}/img" "initos.erofs"
 
     # Build signed module images from unpacked kernel modules when available.
-    # Fall back to copying prebuilt EROFS images for older kernel artifacts.
+    # Prebuilt module images are signed as opaque files.
     shopt -s nullglob
     local module_dirs=()
     local module_candidate module_dir
@@ -596,6 +608,7 @@ artifacts() {
                     chmod u+w "${dest}"
                 fi
                 cp "$m" "${output_dir}/img/"
+                image "${output_dir}/img" "$(basename "$m")"
             fi
         done
     fi
@@ -605,25 +618,9 @@ artifacts() {
             chmod u+w "${output_dir}/img/firmware-light.composefs"
         fi
         cp "${kernel_dir}/firmware-light.composefs" "${output_dir}/img/"
-        # The light metadata is useless without its backing digest store.
-        # New kernel payloads ship composefs/ objects; merge them into the
-        # release so imports can seed /z/img/composefs/objects in one step.
-        if [ -d "${kernel_dir}/composefs-objects" ]; then
-            mkdir -p "${output_dir}/img/composefs/objects"
-            rsync -a --ignore-existing "${kernel_dir}/composefs-objects/" \
-                "${output_dir}/img/composefs/objects/"
-            echo "  staged firmware digest objects: $(find "${output_dir}/img/composefs/objects" -type f | wc -l) files"
-        else
-            echo "  WARN: kernel payload lacks composefs-objects - firmware reads will fail on fresh hosts (rebuild with linux flake >= objects shipping)" >&2
-        fi
     fi
 
-    # Sign modules and composefs firmware metadata if they exist.
-    for m in "${output_dir}"/img/modules-*.erofs; do
-        if [ -f "$m" ]; then
-            image "${output_dir}/img" "$(basename "$m")"
-        fi
-    done
+    # Firmware metadata is an opaque signing input.
     if [ -f "${output_dir}/img/firmware-light.composefs" ]; then
         image "${output_dir}/img" "firmware-light.composefs"
     fi
@@ -636,7 +633,7 @@ artifacts() {
     for payload_tree in "${kernel_dir}"/*/; do
         payload_name=$(basename "${payload_tree}")
         # composefs-objects travels as loose digest-named files (per-digest
-        # rsync delta into /z/img/composefs/objects) - packing it as a
+        # rsync delta into /z/initos/boot-cfs/objects) - packing it as a
         # monolithic erofs would defeat the point of the CAS.
         case "${payload_name}" in modules-*|build|composefs-objects) continue ;; esac
         rm -f "${output_dir}/img/${payload_name}.erofs" \
@@ -654,17 +651,15 @@ artifacts() {
     # This stage is temporary and is never retained in the signer package or
     # emitted artifact set.
     local boot_stage
-    boot_stage=$(mktemp -d)
+    boot_stage=$(mktemp -d "${output_dir}/.boot.XXXXXXXX")
     mkdir -p "${boot_stage}/EFI/BOOT"
 
     cp "${artifact_dir}/img/initrd.img" "${boot_stage}/EFI/BOOT/initrd.img"
     cp "${artifact_dir}/img/initos.EFI" "${boot_stage}/EFI/BOOT/initos.EFI"
     cp "${bzimage}" "${boot_stage}/EFI/BOOT/bzImage"
 
-    # Build the three boot variants from the staging area
-    #build_boot_limine_unsigned "${boot_stage}" "${output_dir}" "${sec_dir}"
-    build_boot_initos_signed "${boot_stage}" "${output_dir}" "${sec_dir}"
-    #build_boot_limine_signed "${boot_stage}" "${output_dir}" "${sec_dir}"
+    build_boot_initos_signed "${boot_stage}" "${output_dir}" "${sec_dir}" || return 1
+    image "${output_dir}/img" boot-initos-signed.vfat || return 1
 
     rm -rf "${boot_stage}"
 }
@@ -677,7 +672,7 @@ _host_runtime_nix() {
     fi
     if [ ! -f /result-closure/registration ] || [ ! -f /result-path ]; then
         echo "ERROR: host runtime closure metadata is missing - the core initos-signer image no longer ships /result;" >&2
-        echo "       run init_nix/copy_nix from the locally built docker-nix-sync-image (nix build .#docker-nix-sync-image; docs/oci-nix-bootstrap.md)" >&2
+        echo "       run init_nix/copy_nix from the locally built docker-nix-sync-image (nix build .#docker-nix-sync-image)" >&2
         return 1
     fi
     printf '%s\n' "${nix_bin}"
@@ -877,7 +872,7 @@ build_boot_limine_unsigned() {
 
     mkdir -p "${output_dir}/img"
     _build_fat_image "${boot_path}" "${output_dir}/img/boot-limine-unsigned.vfat" "INITOS-DEV"
-    rm -rf "${boot_path}"d
+    rm -rf "${boot_path}"
 }
 
 build_boot_limine_signed() {
@@ -922,15 +917,17 @@ LIMINECFG
     local cfg_sha
     cfg_sha=$(b2sum "${boot_path}/EFI/BOOT/limine.conf" | awk '{print $1}')
     if command -v limine >/dev/null 2>&1; then
-        _safe_cp "$bootx64_src" /tmp/limine-tmp.EFI
-        
-        limine enroll-config /tmp/limine-tmp.EFI "${cfg_sha}"
+        local limine_tmp
+        limine_tmp=$(mktemp "${TMPDIR:-/tmp}/limine-tmp.XXXXXX.EFI")
+        _safe_cp "$bootx64_src" "${limine_tmp}"
+
+        limine enroll-config "${limine_tmp}" "${cfg_sha}"
 
         sbsign --key "${sec_dir}/db.key" \
                --cert "${sec_dir}/db.crt" \
                --output "${boot_path}/EFI/BOOT/BOOTX64.EFI" \
-               /tmp/limine-tmp.EFI
-        rm -f /tmp/limine-tmp.EFI
+               "${limine_tmp}"
+        rm -f "${limine_tmp}"
     else
         echo "  WARNING: limine tool not installed — skipping config hash enrollment"
         echo "  Install limine for full config verification: https://github.com/limine-bootloader/limine"
@@ -951,7 +948,7 @@ build_boot_initos_signed() {
     
     local SECRETS="${sec_dir}"
 
-    local boot_path=$(mktemp -d)
+    local boot_path=$(mktemp -d "${output_dir}/.efi.XXXXXXXX")
     
     echo "=== Building initos-signed boot ==="
 
@@ -1013,8 +1010,9 @@ show_help() {
     echo "  sign_digest <file> <key> <out>         Sign a binary digest"
     echo "  sign_hex_digest <hex> <key> <out>      Sign a hex digest string"
     echo "  image <dir> <file>                     Sign an fsverity digest for an image"
-    echo "  artifacts <out_dir> [kernel_dir] [artifact_dir]"
+    echo "  sign-boot <out_dir> [kernel_dir] [artifact_dir]"
     echo "                                         Sign a Nix artifact tree"
+    echo "                                         Requires explicit SECRETS; forces SIGNING_KEYS_REQUIRED=1"
     echo "  copy_nix [daemon-socket]               Copy /result to an existing Nix daemon (needs docker-nix-sync-image, built locally)"
     echo "  init_nix [host-store-parent]           Initialize mounted host /nix from /result (needs docker-nix-sync-image, built locally)"
     echo "  build_boot_limine_unsigned <artifact_dir> <output_dir> [keys]"
@@ -1024,10 +1022,10 @@ show_help() {
 }
 
     if [[ -z "${1+x}" ]]; then
-        set -- artifacts /tmp/initos
+        set -- help
     fi
     case "${1}" in
-        help)
+        help|--help|-h)
             show_help
             exit 0
             ;;

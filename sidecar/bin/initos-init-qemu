@@ -1,6 +1,6 @@
 #!/opt/busybox/bin/sh
-#
-# Test script - will run in Qemu for integration/e2e testing.
+# QEMU-only guest init, staged as initos-init by build.sh for integration tests.
+# Kept for guest assertions and test shutdown; production boot does not need it.
 
 
 export PATH=/opt/initos/bin:/opt/busybox/bin:/z/a/initos/bin:/bin:/sbin:/usr/bin:/usr/sbin
@@ -8,7 +8,6 @@ export PATH=/opt/initos/bin:/opt/busybox/bin:/z/a/initos/bin:/bin:/sbin:/usr/bin
 export initos_dbg=1
 set -x
 
-TPM_TEST_KEY="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 TPM_UNLOCK_FILE=/z/c/qemu-tpm-unlock.txt
 TPM_UNLOCK_TEXT="tpm-initrd-unlock-ok"
 QEMU_MODE_FILE=/z/qemu-test-mode
@@ -19,20 +18,13 @@ qemu_mode() {
 
 run_tpm_setup() {
     echo "=== INITRD TPM UNLOCK SETUP ==="
-    mkdir -p /z/initos/tpm /z/c
-
-    initos primary
-    echo "primary exit=$?"
-    echo "primary handle=0x81000000"
-
-    INITOS_SECRET="${TPM_TEST_KEY}" initos seal
-    echo "seal exit=$?"
-    echo "sealed handles dev=0x81001002 secure=0x81001003"
-
-    FSCRYPT_KEY="${TPM_TEST_KEY}" initos fscrypt-setup /z/c
-    echo "fscrypt-setup (/z/c tpm) exit=$?"
-
-    mkdir -p /z/c/home/root
+    # Provisioning belongs to the Rust initrd path, never this sidecar.
+    # This legacy focused fixture only writes data inside already-unlocked c.
+    [ -s /z/initos/c.age ] && [ -d /z/c/home/root ] || {
+        echo "=== INITRD TPM UNLOCK SETUP FAIL (canonical provisioning absent) ==="
+        poweroff -f
+        exit 1
+    }
     mkdir -p /z/c/nix
     echo "${TPM_UNLOCK_TEXT}" > "${TPM_UNLOCK_FILE}"
     echo "initos-qemu-root-bind-ok" > /z/c/home/root/bind-check.txt
@@ -149,11 +141,12 @@ verify_composefs_9p() {
     fi
     cfs_data=$(cat /mnt/qemu-composefs/test/fixture.txt 2>&1)
     echo "QEMU COMPOSEFS FIXTURE READ: [${cfs_data}]"
-    if [ "${cfs_data}" = "initos qemu composefs fixture" ]; then
-        echo "=== QEMU COMPOSEFS 9P OK ==="
-    else
-        echo "=== QEMU COMPOSEFS 9P FAIL (CONTENT) ==="
-    fi
+    # prefix compare: the fixture is padded past the 64-byte composefs
+    # inline threshold so a real digest-store object exists
+    case "${cfs_data}" in
+      "initos qemu composefs fixture"*) echo "=== QEMU COMPOSEFS 9P OK ===";;
+      *) echo "=== QEMU COMPOSEFS 9P FAIL (CONTENT) ===";;
+    esac
 }
 
 run_tests() {
@@ -195,17 +188,9 @@ run_tests() {
             ;;
     esac
 
-    echo "=== TPM2 TEST ==="
-
-    mkdir -p /z/initos/tpm /z/tmp
-
-    initos primary
-    echo "primary exit=$?"
-    echo "primary handle=0x81000000"
-
-    INITOS_SECRET="${TPM_TEST_KEY}" initos seal
-    echo "seal exit=$?"
-    echo "sealed handles dev=0x81001002 secure=0x81001003"
+    # Canonical firstboot owns the TPM primary and sealed key. Never overwrite
+    # them with a fixture key while testing later boots.
+    mkdir -p /z/tmp
 
     echo "=== FSCRYPT ENV KEY TEST ==="
     FSCRYPT_DIR=/z/tmp/test_env_encrypted
@@ -227,46 +212,66 @@ run_tests() {
         ls -la "${FSCRYPT_DIR}/" 2>&1
     fi
 
-    echo "=== FSCRYPT TPM TEST ==="
-    FSCRYPT_DIR2=/z/tmp/test_tpm_encrypted
-    mkdir -p "${FSCRYPT_DIR2}"
-
-    FSCRYPT_KEY="${TPM_TEST_KEY}" initos fscrypt-setup "${FSCRYPT_DIR2}"
-    echo "fscrypt-setup (tpm) exit=$?"
-
-    echo "tpm-secret-data" > "${FSCRYPT_DIR2}/test.txt"
-    sync
-    TDATA=$(cat "${FSCRYPT_DIR2}/test.txt" 2>&1)
-    echo "FSCRYPT TPM READ: [${TDATA}]"
-
-    if [ "${TDATA}" = "tpm-secret-data" ]; then
-        echo "=== FSCRYPT TPM OK ==="
-    else
-        echo "=== FSCRYPT TPM FAIL (got: ${TDATA}) ==="
-        ls -la "${FSCRYPT_DIR2}/" 2>&1
-    fi
-
     echo "=== ANTI-REPLAY TEST ==="
     initos lock_tpm
     echo "lock_tpm exit=$?"
 
-    RESULT2=$(initos unseal 2>&1)
+    # Never capture/print a key if this negative test unexpectedly succeeds.
+    initos unseal >/dev/null 2>&1
     rc=$?
     echo "second unseal exit=$rc"
     if [ $rc -ne 0 ]; then
         echo "=== ANTI-REPLAY OK (second unseal correctly rejected) ==="
     else
         echo "=== ANTI-REPLAY FAIL (second unseal should have failed) ==="
-        echo "${RESULT2}"
+    fi
+
+    echo "=== MESH STACK TEST ==="
+    if [ ! -e /opt/ssh-mesh ]; then
+        # Debian sidecar container builds ship no mesh stack.
+        echo "=== INITRD MESH STACK SKIP (root built without mesh stack) ==="
+    else
+        lmesh_rc=0
+        /opt/dmesh/bin/lmesh --version >/dev/null 2>&1 || lmesh_rc=$?
+        if [ -x /opt/ssh-mesh/bin/mesh-init ] && [ -x /opt/ssh-mesh/bin/ssh-mesh ] && \
+            [ "$lmesh_rc" -lt 126 ] && \
+            [ -f /opt/ssh-mesh/share/mesh-init/defaults/ssh-mesh.toml ] && \
+            /opt/ssh-mesh/bin/mesh-init --version; then
+            echo "=== INITRD MESH STACK OK ==="
+        else
+            echo "=== INITRD MESH STACK FAIL ==="
+        fi
     fi
 
     echo "=== ALL TESTS COMPLETE ==="
+
+    # Optional test-only supervised mesh run (not a PID1 takeover).
+    if [ "${INITOS_MESH:-0}" = 1 ] && [ -x /opt/ssh-mesh/bin/mesh-init ]; then
+        mkdir -p /home/system/logs /home/system/etc/mesh-init
+        export HOME=/home/system
+        export MESH_INIT_DIR=/home/system/etc/mesh-init
+        export MESH_INIT_DEFAULTS_DIR=/opt/ssh-mesh/share/mesh-init/defaults
+        echo "MESH-BOOT: starting test supervisor (PID1 remains the QEMU harness)"
+        # Test-mode: start supervised so the console can show the daemon's
+        # file log + liveness (production initos-init execs it directly).
+        /opt/ssh-mesh/bin/mesh-init &
+        mi=$!
+        sleep 8
+        kill -0 $mi 2>/dev/null && echo "MESH-BOOT: mesh-init pid=$mi alive=yes" || echo "MESH-BOOT: mesh-init died"
+        head -12 /home/system/logs/mesh-init.log 2>/dev/null
+        ls /system 2>/dev/null >/dev/null
+        wait $mi
+    fi
 
     sleep 2
     reboot -f
 }
 
-initos-init-base mount_sys
+if command -v initos-init-base >/dev/null 2>&1; then
+    initos-init-base mount_sys
+elif [ -x /opt/initos/bin/initos-init ] && [ "$0" != /opt/initos/bin/initos-init ]; then
+    /opt/initos/bin/initos-init mount_sys
+fi
 
 case "$(qemu_mode)" in
     setup)

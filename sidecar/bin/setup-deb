@@ -1,20 +1,10 @@
 #!/bin/sh
-
-# Build script for adding debian packages in a container to use
-# as 'read only' or 'distroless'.
+# Debian image/tool setup helpers called explicitly by operators/builders.
+# Kept for baseline package profiles, rootfs export and Debian root acquisition.
 #
 # - no 'apt' or package operations after the image is built
 #   read-only and signed.
 # - kernel/modules/boot loader are separate, not included in the rootfs.
-#
-# Main target are 2 variants for 'dev' and 'host'. 
-#
-# The dev image should be able to build kernel and run in a container.
-# 'devui' will also include KasmVnc, code, chrome and other UI tools for devel.
-# 
-# The hostui image will not include dev tools - but adds host-management tools
-# (efibootmgr, etc) and labwc.
-# 
  
 
 set -x
@@ -75,39 +65,49 @@ base() {
 
 }
 
-# Add a set of core users. Using Android ID for system, separate users for each app
-# and separate user profiles. User 1 is the main user - unlocked by a separate key from
-# the TPM/boot key.
+# Image-building only. Validate every identity before creating anything; an
+# existing name/number mismatch is a migration decision, never a usermod.
+check_group() {
+  local name=$1 number=$2 record
+  record=$(getent group "$name") || record=
+  [ -z "$record" ] || [ "$(printf '%s\n' "$record" | cut -d: -f3)" = "$number" ] || return 1
+  record=$(getent group "$number") || record=
+  [ -z "$record" ] || [ "${record%%:*}" = "$name" ]
+}
+
+check_user() {
+  local name=$1 number=$2 record
+  record=$(getent passwd "$name") || record=
+  [ -z "$record" ] || [ "$(printf '%s\n' "$record" | cut -d: -f3,4)" = "$number:$number" ] || return 1
+  record=$(getent passwd "$number") || record=
+  [ -z "$record" ] || [ "${record%%:*}" = "$name" ]
+}
+
 add_base_users() {
-  local u=system
-  local h=/home/system
-
-  mkdir -p /home
-
-  if id -u 1000 >/dev/null 2>&1; then
-    return 0
+  if ! check_group users 100 ||
+     ! check_group system 1000 || ! check_user system 1000 ||
+     ! check_group build 1005 || ! check_user build 1005 ||
+     ! check_group restic 2000 || ! check_user restic 2000; then
+    echo "Account ID collision: refusing to renumber existing accounts." >&2
+    return 1
   fi
 
-  groupadd -g 1000 system || true
-  groupadd -g 2000 restic || true
+  getent group users >/dev/null || groupadd -g 100 users
+  getent group system >/dev/null || groupadd -g 1000 system
+  getent group build >/dev/null || groupadd -g 1005 build
+  getent group restic >/dev/null || groupadd -g 2000 restic
 
-  useradd -u 1000 -g system -G users,restic -s /bin/bash \
-         -d /home/system system || true
+  getent passwd system >/dev/null ||
+    useradd -m -u 1000 -g system -G users,restic -s /bin/bash \
+      -d /home/system system
+  getent passwd restic >/dev/null ||
+    useradd -m -u 2000 -g restic -s /bin/bash -d /home/backup restic
+  getent passwd build >/dev/null ||
+    useradd -m -u 1005 -g build -s /bin/bash -d /home/build build
 
-  # p sets encrypted pass - * is not a valid one, so pass login disabled.
-  usermod -p '*' system || true
-
-  useradd -u 2000 -g restic -G restic -s /bin/bash \
-         -d /home/backup restic || true
-  usermod -p '*' restic || true
-
-  chown system /home/system
-  echo "system ALL=NOPASSWD: ALL" >> /etc/sudoers
-
-  # this maps to user 10000 in a userspace pod created by system 
-  # with 100.000 mapped to user 0.
-  groupadd -g 109999 build || true
-  useradd -u 109999 -g build -s /bin/bash -d /home/build build || true
+  # Do not reset existing passwords or recursively change ownership.
+  grep -qxF 'system ALL=NOPASSWD: ALL' /etc/sudoers ||
+    echo "system ALL=NOPASSWD: ALL" >> /etc/sudoers
 
 }
 
@@ -232,7 +232,6 @@ deb_host() {
   #virt_install
 }
 
-
 # Download the binaries required for running VMs.
 # 
 # Currently using cloud-hypervisor and virtiofsd.
@@ -294,7 +293,6 @@ add_host_ui() {
            rofi alttab d-feet  \
           libinput-tools keyd  kbd \
           libnotify-bin fonts-font-awesome 
-
 
   add_chrome
 
@@ -417,7 +415,6 @@ build_way_secure() {
 #       bash -c 'echo "exec /etc/X11/Xsession /usr/bin/cinnamon-session-cinnamon2d" > /etc/chrome-remote-desktop-session'
 # }
 
-
 # On dev machine only, not on hosts.
 add_kasm() {
   KASM_VER=${KASM_VER:-1.4.0}
@@ -462,7 +459,6 @@ ui() {
   # eterm: 1.3M, but can't find font
   # xfce4-terminal: +74M
   # kitty: 16M
-
 
   # This adds fonts and a lot of stuff - let's add sway and labwc too.
   # for use as real rootfs. Alpine is great for sidecars but still not
@@ -518,6 +514,7 @@ kernel_build_tools() {
     libelf-dev \
     libssl-dev \
     erofs-utils \
+    busybox-static \
     lz4 kmod ncurses-dev \
     python3 gawk xz-utils g++ zstd musl-tools
 
@@ -548,7 +545,6 @@ add_dev_tools() {
         patch file \
        build-essential libc6-dev gawk g++ ripgrep
 
-
   # rg - codex likes it
   # TODO: maybe install zed too?
   #curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
@@ -574,5 +570,102 @@ add_code() {
 
 }
 
+# Container/rootfs export helpers (moved from setup-initos-host: they are
+# image-building tools, not host setup).
+erofs() {
+    d=$(podman unshare podman mount ${NAME})
+    IMG_DIR=${IMG_DIR:-${HOME}/.cache/img}
+    mkdir -p $IMG_DIR
+    
+    ROOTFS_IMG="${IMG_DIR}/${NAME}.erofs"
+
+    podman unshare mkfs.erofs -zlz4hc "${ROOTFS_IMG}" $d
+
+}
+
+exportfs_podman() {
+    local IMG=$1
+    shift
+
+    local mount_path=$(podman unshare podman image mount $IMG)
+
+    cp -rp $mount_path ./
+
+    podman unshare podman image unmount $IMG
+}
+
+# cpimg copies the content of an image to a dir. 
+cpimg() {
+  SRC=$1
+  DST=$2
+
+  ${DOCKER} run --rm \
+    --mount type=image,source=$SRC,destination=/src \
+    -v $DST:/out \
+    alpine \
+      cp -a /src/* /out/
+}
+
+clean() {
+    docker rmi $(docker images -q)
+    docker image prune -a -f
+}
+
+docker_extract() {
+  img=${1}
+  mkdir ${WORK}/rootfs
+
+  docker export $img | \
+    (cd ${WORK}/rootfs && tar -xf  - )
+}
+
+# Export with crane - image must be remote or created.
+exportfs_crane() {
+    local IMG=$1
+    shift
+
+    crane export ${IMG} | tar -C $NAME -xf -
+}
+
+erofs_img() {
+    d=$(podman unshare podman image mount ${REPO}/${s})
+    
+    ROOTFS_IMG="${out}/test/img/initos.erofs"
+
+    podman unshare mkfs.erofs -zlz4hc "${ROOTFS_IMG}" $d
+
+}
+
+# Configure an offline Debian root before making it read-only.
+post_install() {
+    local root=${1:?target root required}
+    local units="$root/etc/systemd/system"
+    local mesh=/mnt/initos/opt/initos/lib/systemd/system/mesh-init.service
+    mkdir -p "$units" || return 1
+    if [ ! -e "$units/mesh-init.service" ] && [ ! -L "$units/mesh-init.service" ]; then
+        ln -s "$mesh" "$units/mesh-init.service" || return 1
+    fi
+    if [ "$(readlink "$units/mesh-init.service" || true)" = "$mesh" ]; then
+        mkdir -p "$units/sysinit.target.wants" || return 1
+        if [ ! -e "$units/sysinit.target.wants/mesh-init.service" ] &&
+           [ ! -L "$units/sysinit.target.wants/mesh-init.service" ]; then
+            ln -s ../mesh-init.service "$units/sysinit.target.wants/mesh-init.service" || return 1
+        fi
+    fi
+
+    if [ -e "$root/usr/lib/systemd/system/systemd-boot-update.service" ] ||
+       [ -e "$root/lib/systemd/system/systemd-boot-update.service" ]; then
+        # Keep operator links, including dangling ones.
+        if [ ! -e "$root/etc/systemd/system/systemd-boot-update.service" ] &&
+           [ ! -L "$root/etc/systemd/system/systemd-boot-update.service" ]; then
+            ln -s /dev/null "$root/etc/systemd/system/systemd-boot-update.service"
+        fi
+    fi
+}
+
+# Shared signature and fs-verity validation lives in setup-initos-host.
+pull_root() {
+    setup-initos-host pull_root "${1:?metadata OCI ref}" "${2:?objects OCI ref}" debian.composefs
+}
 
 "$@"

@@ -1,12 +1,30 @@
 #!/usr/bin/env bash
+# Optional NixOS build/transfer/configure helper called explicitly by operators.
+# Kept for closure delivery and explicit activation, not boot OCI updates.
 
 set -euo pipefail
 
 SETUP_WORK=""
 SETUP_TARGET=""
 SETUP_REMOTE_CONFIG=""
+SETUP_RESTORE_RO=0
+# Delivery state shared by the store_* helpers (see batched_import).
+declare -a missing=()
+declare -A narbytes=()
 
 setup_cleanup() {
+    if [ "${SETUP_RESTORE_RO}" = 1 ]; then
+        # $? after `for ... && break` is break's own 0 (or the trailing
+        # sleep's), so it can never signal failure - use an explicit flag.
+        local ro_done=0 _t
+        for _t in 1 2 3 4 5; do
+            if ssh "${SETUP_TARGET}" "mount -o remount,ro /nix/store" 2>/dev/null; then
+                ro_done=1; break
+            fi
+            sleep 5
+        done
+        [ "${ro_done}" = 1 ] || echo "WARNING: /nix/store left rw on ${SETUP_TARGET} - remount manually" >&2
+    fi
     if [ -n "${SETUP_WORK}" ] && [ -d "${SETUP_WORK}" ]; then
         rm -rf -- "${SETUP_WORK}"
     fi
@@ -18,25 +36,57 @@ setup_cleanup() {
 usage() {
     cat >&2 <<'EOF'
 Usage:
-  setup-nixos CONFIGURATION_NIX HOSTNAME TARGET [--reboot] [--no-boot-next]
+  setup-nixos build-push CONFIGURATION_NIX HOSTNAME TARGET
+  setup-nixos push TARGET STORE_PATH [STORE_PATH...]
+  setup-nixos pull-root METADATA_REF OBJECTS_REF
+  setup-nixos configure CONFIGURATION_NIX SYSTEM_PATH [--boot-next] [--reboot]
+  setup-nixos post-install ROOT SYSTEM_PATH
+  setup-nixos install-root ROOT SYSTEM_PATH
 
-Render a hostname-neutral InitOS NixOS configuration and build it on this
-machine. Then transfer the complete store closure and rendered configuration
-to TARGET over SSH, activate the already-built system there, and set the next
-boot to the alternate InitOS slot. --reboot reboots after a successful upgrade.
---no-boot-next skips the alternate-slot boot-next step entirely, leaving the
-UBEF boot configuration untouched; bootstrap hosts (which did not boot from an
-InitOS slot) can also use this to activate without cycling the slot.
+CONFIGURATION_NIX is a hostname-neutral .nix file. The legacy keywords
+ui/server both select examples/etc/nixos/configuration.nix; install the UI
+separately from examples/profiles/ui. HOSTNAME is a build label only.
+
+Build a hostname-neutral InitOS NixOS configuration on this
+machine. Then transfer the complete store closure
+to TARGET over trusted SSH. build-push stops after closure transfer; it does
+not activate a system or change boot selection. configure is a separate,
+explicit target-side legacy activation operation, not a boot OCI update.
+install-root stages a fresh native root using a dedicated root-named Nix
+profile, never the shared system profile; see docs/3-root-nixos.md.
+For a recognized inactive root at the same generation, rerunning only reapplies
+local identity files; it does not activate or change the profile.
+It copies only saved hostname and Ed25519/RSA host keys, not other machine-local
+settings, and does not change boot selection. post-install
+activates the selected generation offline with the shared /nix already mounted
+in ROOT; it never mounts, changes boot selection, or starts services.
+Other same-host local configuration remains an explicit operator step.
 
 Run from the source tree (sidecar/bin/setup-nixos) or from a packaged sidecar
 (/opt/initos/bin/setup-nixos) on the build/signing machine.
 
-TARGET is an ssh destination such as root@host17. The SSH user must be root.
-The target does not need initos-upgrade installed: the version packaged with
-the system closure (examples/base/configuration.nix, exposed at
-/opt/initos/bin/initos-upgrade) is transferred with the store and run from
-there, so the tool on the target cannot drift from the upgrade flow the build
-machine expects.
+TARGET is an ssh destination such as root@<host>. The SSH user must be root.
+The target does not need setup-nixos installed for closure delivery. No
+transferred tool is executed as an implicit activation step. pull-root runs
+on the target using independently acquired tools; shared validation is in
+setup-initos-host.
+
+Environment:
+   NIX_BATCH_MB          batched import budget in MB (default 256)
+   SETUP_ALLOW_NIX_COPY  =1 opts back into `nix copy` through the target
+   NIX_PUSH_DAEMON       push only: =1 (default) imports missing paths via the
+                         daemon without remounting (1 GiB NAR per transfer,
+                         300-second import timeout); =0 opts into local-store
+                         batches and may temporarily remount /nix/store
+
+The target store is always addressed by its URI, never by a path:
+`store = local` is the physical /nix/store (daemonless delivery), and
+`store = daemon` is the target's socket-activated nix-daemon. A
+path-valued string such as `store = /nix/store` is parsed as a local
+store ROOT and silently addresses a nested /nix/store/nix/store.
+
+The default push requires a working target nix-daemon with a writable store.
+Legacy build-push still uses daemonless batches unless SETUP_ALLOW_NIX_COPY=1.
 EOF
     exit 2
 }
@@ -50,6 +100,48 @@ validate_hostname() {
     esac
 }
 
+# Store delivery requires complete, valid probe evidence before
+# exporting anything. Nix reports ordinary absent paths as null entries.
+store_probe_missing() {
+    local have present_paths p requested
+    local probe="${1:-NIX_CONFIG=\"store = local\" xargs -r -n 200 nix path-info --json}"
+    have=$(printf '%s\n' "${closure[@]}" | ssh "${target}" "$probe") \
+        || { echo "ERROR: validity probe on ${target} failed" >&2; return 1; }
+    requested=$(printf '%s\n' "${closure[@]}" | jq -Rsc 'split("\n")[:-1]') || return 1
+    present_paths=$(jq -ers --argjson requested "$requested" '
+        [ .[] |
+          if type == "object" then
+            to_entries[] |
+            if .value == null or (.value | type) == "object"
+            then {path: .key, present: (.value != null)}
+            else error("invalid path-info entry") end
+          elif type == "array" then
+            .[] | if . == null then {path: null, present: false}
+                  elif type == "object" and (.path | type) == "string"
+                  then {path: .path, present: true}
+                  else error("invalid path-info entry") end
+          else error("invalid path-info response") end
+        ] |
+        if length != ($requested | length) or
+           any(.[]; .path != null and (.path as $p | $requested | index($p)) == null) or
+           ([.[] | .path | select(. != null)] | length) !=
+           ([.[] | .path | select(. != null)] | unique | length)
+        then error("incomplete or unexpected path-info evidence")
+        else [.[] | select(.present) | .path] | join("\n") end
+    ' <<< "$have") || {
+        echo "ERROR: invalid validity probe on ${target}" >&2
+        return 1
+    }
+    local -A present=()
+    while IFS= read -r p; do
+        [ -z "$p" ] || present["$p"]=1
+    done <<< "$present_paths"
+    missing=()
+    for p in "${closure[@]}"; do
+        [ -n "${present["$p"]:-}" ] || missing+=("$p")
+    done
+}
+
 main() {
     [ "$#" -ge 3 ] || usage
 
@@ -57,23 +149,12 @@ main() {
     local hostname="${2}"
     local target="${3}"
     shift 3
-    local reboot_option=no boot_next=yes
-    while [ "$#" -gt 0 ]; do
-        case "${1}" in
-            --reboot) reboot_option=--reboot ;;
-            --no-boot-next) boot_next=no ;;
-            *) usage ;;
-        esac
-        shift
-    done
+    [ "$#" -eq 0 ] || usage
     local work rendered system_link system_path remote_config remote_upgrade
+    local conf_source sidecar_path
     local -a closure
 
-    [ -f "${source}" ] || { echo "ERROR: NixOS configuration not found: ${source}" >&2; exit 1; }
     validate_hostname "${hostname}"
-    if [ "${reboot_option}" != no ] && [ "${reboot_option}" != --reboot ]; then
-        usage
-    fi
     case "${target}" in
         ''|*[!A-Za-z0-9._@:\[\]-]*)
             echo "ERROR: invalid SSH target: ${target}" >&2
@@ -93,7 +174,8 @@ main() {
     trap setup_cleanup EXIT
     # Resolve the initos root: the source tree (sidecar/bin) or a packaged
     # sidecar (e.g. /opt/initos/bin). The root holds the example
-    # configurations, referenced as <initos/examples/...>.
+    # standalone configuration. Keep <initos> available for custom configs;
+    # the bundled example no longer needs repository package inputs.
     tool_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     root="$(cd "${tool_dir}/../.." && pwd)"
     if [ ! -d "${root}/examples" ]; then
@@ -106,9 +188,15 @@ main() {
     export NIX_PATH="${NIX_PATH:+${NIX_PATH}:}initos=${root}"
     rendered="${work}/configuration.nix"
     system_link="${work}/result"
-    sed "s/\\\$INITOS_HOSTNAME/${hostname}/g" "${source}" > "${rendered}"
-    if grep -q '\$INITOS_HOSTNAME' "${rendered}"; then
-        echo "ERROR: failed to render INITOS_HOSTNAME in ${source}" >&2
+    # Keep legacy role aliases, but build the same host-neutral root for both.
+    conf_source="${source}"
+    case "${source}" in
+        ui|server) conf_source="${root}/examples/etc/nixos/configuration.nix" ;;
+    esac
+    [ -f "${conf_source}" ] || { echo "ERROR: config not found: ${conf_source}" >&2; exit 1; }
+    cp "${conf_source}" "${rendered}"
+    if grep -qE '\$INITOS_HOSTNAME|\$INITOS_UI' "${rendered}"; then
+        echo "ERROR: remove legacy host/role placeholders from ${conf_source}; hostname belongs to installation and UI to profiles/ui" >&2
         exit 1
     fi
 
@@ -122,51 +210,620 @@ main() {
 
     mapfile -t closure < <(nix-store --query --requisites "${system_path}")
     echo "Transferring ${#closure[@]} store paths to ${target}"
-    # nix copy only sends paths the target is missing and streams NARs over
-    # the store serve protocol, which is much faster than a full export over
-    # SSH. Fall back to the plain nix-store export if the target's nix is too
-    # old for the serve protocol.
-    if ! nix --extra-experimental-features 'nix-command' \
-            copy --to "ssh://${target}" "${system_path}"; then
-        echo "nix copy failed; falling back to nix-store export/import"
-        nix-store --export "${closure[@]}" | ssh "${target}" 'nix-store --import >/dev/null'
-    fi
 
-    remote_config=$(ssh "${target}" 'mktemp /tmp/initos-configuration.XXXXXX')
-    case "${remote_config}" in
-        /tmp/initos-configuration.*) ;;
-        *) echo "ERROR: target returned an unsafe temporary path: ${remote_config}" >&2; exit 1 ;;
-    esac
-    SETUP_REMOTE_CONFIG="${remote_config}"
+    # Delivery policy: the nix DAEMON is for builds on the build machine
+    # only, never for store delivery to hosts (nix copy through a target
+    # running `store = daemon` fork-bombs the host). Default path: batched,
+    # size-bounded, topologically ordered, daemonless streaming; a dropped
+    # connection costs one batch and reruns resume from target validity.
 
-    # Run the initos-upgrade from the sidecar package transferred with the
-    # system closure. On the target it is exposed at
-    # /opt/initos/bin/initos-upgrade; before activation that link does not
-    # exist yet, so resolve the store path from the closure. Operational
-    # scripts are kept out of /run/current-system/sw/bin.
-    sidecar_path=$(printf '%s\n' "${closure[@]}" | grep -E '/[a-z0-9]+-initos-sidecar$' | head -n 1)
-    if [ -z "${sidecar_path}" ]; then
-        echo "ERROR: no initos-sidecar package in the system closure; examples/base/configuration.nix must package sidecar/bin under /opt/initos" >&2
-        exit 1
-    fi
-    remote_upgrade="${sidecar_path}/bin/initos-upgrade"
-    ssh "${target}" test -x "${remote_upgrade}" || {
-        echo "ERROR: ${remote_upgrade} is missing on ${target}" >&2
-        exit 1
+    # Prepare the target store for daemonless writes (remount rw if ro;
+    # setup_cleanup restores the original flags).
+    store_prepare_rw() {
+        local store_flags
+        store_flags=$(ssh "${target}" 'awk "\$2 == \"/nix/store\" {print \$4; exit}" /proc/mounts' 2>/dev/null || true)
+        if [ "${store_flags#ro}" != "${store_flags}" ]; then
+            echo "remounting target /nix/store rw for delivery"
+            ssh "${target}" "mount -o remount,rw /nix/store" || return 1
+            SETUP_RESTORE_RO=1
+        fi
     }
-    scp "${rendered}" "${target}:${remote_config}"
-    if [ "${reboot_option}" = --reboot ]; then
-        [ "${boot_next}" = yes ] || { echo "ERROR: --reboot requires a boot-next slot switch (omit --no-boot-next)" >&2; exit 1; }
-        ssh "${target}" "${remote_upgrade}" configure "${remote_config}" "${system_path}" --boot-next --reboot
-    elif [ "${boot_next}" = yes ]; then
-        ssh "${target}" "${remote_upgrade}" configure "${remote_config}" "${system_path}" --boot-next
-    else
-        ssh "${target}" "${remote_upgrade}" configure "${remote_config}" "${system_path}"
-    fi
-    ssh "${target}" rm -f -- "${remote_config}"
-    SETUP_REMOTE_CONFIG=""
 
-    echo "Activated ${system_path} on ${target}"
+    # Set ${narbytes[@]} to path -> narSize bytes for ${missing[@]}.
+    store_size_map() {
+        local p sz
+        narbytes=()
+        while IFS=$'\t' read -r p sz; do
+            [ -n "$p" ] && narbytes["$p"]=${sz:-0}
+        done < <(nix path-info -S --json "${missing[@]}" |
+            # nix returns a path-keyed object or (older) an array; accept both.
+            jq -r 'if type == "array"
+                   then .[] | [.path, (.narSize // 0)]
+                   else to_entries[] | [.key, (.value.narSize // 0)]
+                   end | @tsv')
+        if [ "${#narbytes[@]}" -eq 0 ] && [ "${#missing[@]}" -gt 0 ]; then
+            echo "ERROR: nix path-info produced no narSize map for ${#missing[@]} missing paths" >&2
+            return 1
+        fi
+    }
+
+    # Export the given paths and import them on the target, daemonless.
+    # `store = local` is the physical /nix/store; see store_probe_missing
+    # for why a path string must never be used here.
+    store_stream_batch() {
+        nix-store --export "$@" |
+            ssh -o ServerAliveInterval=15 "${target}" 'NIX_CONFIG="store = local" nix-store --import'
+    }
+
+    # Pack ${missing[@]} into batches under NIX_BATCH_MB and stream each.
+    store_pack_send() {
+        local budget=$(( ${NIX_BATCH_MB:-256} * 1048576 ))
+        local -a batch=()
+        local p sz bytes=0
+        for p in "${missing[@]}"; do
+            sz=${narbytes["$p"]:-0}
+            if [ "$bytes" -gt 0 ] && [ $((bytes + sz)) -gt "$budget" ]; then
+                store_stream_batch "${batch[@]}" || return 1
+                batch=(); bytes=0
+            fi
+            batch+=("$p"); bytes=$((bytes + sz))
+        done
+        [ ${#batch[@]} -gt 0 ] && store_stream_batch "${batch[@]}"
+    }
+
+    batched_import() {
+        store_prepare_rw || return 1
+        store_probe_missing || return 1
+        [ "${#missing[@]}" -gt 0 ] || return 0
+        store_size_map || return 1
+        store_pack_send
+    }
+    if [ "${SETUP_ALLOW_NIX_COPY:-0}" = 1 ]; then
+        nix --extra-experimental-features 'nix-command' \
+            copy --to "ssh://${target}" "${system_path}" || batched_import
+    else
+    batched_import
+    fi
+
+    echo "DELIVERED ${system_path} to ${target}; no activation, BootNext or reboot"
+    echo "Root OS acquisition/activation is a separate explicit target operation."
 }
 
-main "$@"
+# Machine-side nixos helpers moved here from setup-initos-host (distro specific).
+WORKSPACE=${R:-"/ws/nixos"}
+
+nixinstall() {
+    local d=${1}
+    
+    # This is for machine-specific install - initos handles the first stage and mounting.
+    # nixos-generate-config --root ${d}
+
+    nixos-install --root ${WORKSPACE} --no-bootloader --no-root-password -v 
+    # Can also take a system path - instead of the config.
+}
+
+# Fresh-root staging uses only root-named profiles; no legacy system selection.
+install_root() (
+    [ "$#" -eq 2 ] || usage
+    [ "$(id -u)" -eq 0 ] || { echo "ERROR: install-root requires root" >&2; exit 1; }
+    local root="$1" system="$2" name profile
+    # Only new direct children of the existing, unlocked STATE roots directory.
+    name=$(basename -- "$root")
+    case "$name" in
+        ''|[!A-Za-z0-9]*|*[!A-Za-z0-9_-]*)
+            echo "ERROR: invalid root name" >&2; exit 1 ;;
+    esac
+    [ "$root" = "/z/c/roots/$name" ] &&
+        [ "$(realpath -e /z/c/roots)" = /z/c/roots ] || {
+        echo "ERROR: use a direct child of existing /z/c/roots" >&2; exit 1;
+    }
+    case "$system" in
+        /nix/store/*) ;;
+        *) echo "ERROR: expected immutable system store path" >&2; exit 1 ;;
+    esac
+    [ "$(readlink -e -- "$system")" = "$system" ] &&
+        [ -x "$system/activate" ] && [ -x "$system/sw/bin/sh" ] || {
+        echo "ERROR: system must be a present canonical NixOS closure" >&2; exit 1;
+    }
+    export NIX_REMOTE=local
+    export NIX_CONFIG="${NIX_CONFIG:-}
+store = local"
+    mkdir -p /nix/var/nix/profiles/initos
+    exec 9>/nix/var/nix/profiles/initos/.install.lock
+    flock -n 9 || { echo "ERROR: another native install is running" >&2; exit 1; }
+    profile="/nix/var/nix/profiles/initos/$(printf '%s' "$name" | LC_ALL=C tr A-Z a-z)"
+    if [ -e "$root" ] || [ -L "$root" ]; then
+        reapply_local_etc "$root" "$system" "$profile"
+        exit
+    fi
+    if [ -e "$profile" ] || [ -L "$profile" ] ||
+        compgen -G "$profile-*-link" >/dev/null; then
+        echo "ERROR: profile already exists without a recognized root" >&2
+        exit 1
+    fi
+    nix-store --query --requisites "$system" | xargs -r nix-store --check-validity
+    # Namespace creation happens before any root/profile registration. Mounts
+    # disappear on exit, including failure/signals; no live profile is hidden.
+    unshare --mount --propagation private bash -c '
+        source "$1"
+        install_root_private "$2" "$3" "$4"
+    ' bash "${BASH_SOURCE[0]}" "$root" "$system" "$profile"
+)
+
+# Reuse is identity-only, never a partial-install resume or generation update.
+reapply_local_etc() {
+    local root="$1" system="$2" profile="$3" identity current pid1 mounts
+    [ "$(realpath -e -- "$root")" = "$root" ] &&
+        [ -d "$root/etc" ] && [ ! -L "$root/etc" ] &&
+        [ -d "$root/etc/initos" ] && [ ! -L "$root/etc/initos" ] &&
+        [ -f "$root/etc/initos/nixos-profile" ] &&
+        [ ! -L "$root/etc/initos/nixos-profile" ] &&
+        [ -f "$root/etc/NIXOS" ] && [ -x "$root/sbin/init" ] &&
+        [ "$(cat "$root/etc/initos/nixos-profile")" = "$profile" ] &&
+        [ "$(readlink -e -- "$profile")" = "$system" ] || {
+        echo "ERROR: existing root is unknown, incomplete, or at a different generation" >&2
+        return 1
+    }
+    identity=$(stat -Lc '%d:%i' -- "$root") || return 1
+    current=$(stat -Lc '%d:%i' /) || return 1
+    pid1=$(stat -Lc '%d:%i' /proc/1/root) || return 1
+    if [ "$identity" = "$current" ] || [ "$identity" = "$pid1" ]; then
+        echo "ERROR: refusing identity changes to an active root" >&2
+        return 1
+    fi
+    if [ -e /etc/initos/nixos-profile ]; then
+        current=$(cat /etc/initos/nixos-profile) || return 1
+        if [ "$current" = "$profile" ]; then
+            echo "ERROR: root profile is active" >&2
+            return 1
+        fi
+    fi
+    mounts=$(findmnt -rn -o TARGET) || return 1
+    if printf '%s\n' "$mounts" | awk -v root="$root" \
+        '$0 == root || index($0, root "/") == 1 { found=1 } END { exit !found }'; then
+        echo "ERROR: unmount existing root and its children before identity reapply" >&2
+        return 1
+    fi
+    install_local_etc "$root" || return 1
+    echo "REAPPLIED local identity to $root; no activation, profile or boot selection changed"
+}
+
+install_root_private() {
+    local root="$1" system="$2" profile="$3"
+    mkdir -m 755 -- "$root" || return 1
+    mkdir -p "$root"/{nix,run,proc,sys,dev,etc/initos,bin,var}
+    ln -s /run "$root/var/run"
+    ln -s "$system/sw/bin/sh" "$root/bin/sh"
+    touch "$root/etc/NIXOS"
+    # Register an ordinary GC-rooted profile before activation, retaining it
+    # and the partial root on failure for inspection (never automatic deletion).
+    nix-env --profile "$profile" --set "$system"
+    printf '%s\n' "$profile" > "$root/etc/initos/nixos-profile"
+    system=$(readlink -e -- "$profile")
+    mount --rbind /nix "$root/nix"
+    mount -t tmpfs -o mode=755 tmpfs "$root/run"
+    mount -t proc proc "$root/proc"
+    install_mounts "$root"
+    post_install "$root" "$system"
+    install_local_etc "$root"
+    echo "STAGED $root using $profile -> $system"
+    echo "Other machine-local configuration and boot/network verification remain required; no boot selection changed."
+}
+
+# Only same-host identity files, after activation has populated /etc.
+install_local_etc() {
+    local root="$1" source="${2:-/z/c/initos/etc}" file mode
+    if [ -L "$root" ] || [ -L "$root/etc" ] || [ ! -d "$root/etc" ]; then
+        echo "ERROR: local identity requires a real ROOT/etc directory" >&2
+        return 1
+    fi
+    if [ -L "$source" ]; then
+        echo "ERROR: local identity source directory is a symlink: $source" >&2
+        return 1
+    fi
+    for file in hostname ssh/ssh_host_ed25519_key ssh/ssh_host_ed25519_key.pub \
+        ssh/ssh_host_rsa_key ssh/ssh_host_rsa_key.pub; do
+        if [ "$file" != hostname ] && [ -L "$source/ssh" ]; then
+            echo "ERROR: local identity source ssh directory is a symlink" >&2
+            return 1
+        fi
+        if [ -L "$source/$file" ]; then
+            echo "ERROR: local identity source is a symlink: $source/$file" >&2
+            return 1
+        fi
+        if [ ! -e "$source/$file" ]; then
+            echo "Skipping missing local identity: $source/$file"
+            continue
+        fi
+        if [ ! -f "$source/$file" ]; then
+            echo "ERROR: local identity source is not a regular file: $source/$file" >&2
+            return 1
+        fi
+        if [ "$file" != hostname ]; then
+            if [ -L "$root/etc/ssh" ]; then
+                echo "ERROR: refusing symlink destination: $root/etc/ssh" >&2
+                return 1
+            fi
+            mkdir -p "$root/etc/ssh" || return 1
+        fi
+        # NixOS may link hostname into the immutable store. Remove only the
+        # directory entry, never write through it (including dangling links).
+        if [ "$file" = hostname ] && [ -L "$root/etc/hostname" ]; then
+            rm -- "$root/etc/hostname" || return 1
+        fi
+        if [ -L "$root/etc/$file" ]; then
+            echo "ERROR: refusing symlink destination: $root/etc/$file" >&2
+            return 1
+        fi
+        mode=0644
+        case "$file" in ssh/*_key) mode=0600 ;; esac
+        install -T -o 0 -g 0 -m "$mode" -- "$source/$file" "$root/etc/$file" || return 1
+        echo "Installed local identity: $file"
+    done
+}
+
+# Activation remounts special filesystems and writes kernel helper paths.
+# Keep those writes and device-tree changes entirely away from the live host.
+install_mounts() {
+    local root="$1"
+    mount -t tmpfs tmpfs "$root/proc/sys"
+    mkdir -p "$root/proc/sys/kernel"
+    touch "$root/proc/sys/kernel/modprobe"
+    mount -t tmpfs tmpfs "$root/sys"
+    mount -t tmpfs -o mode=755 tmpfs "$root/dev"
+    mkdir -p "$root/dev/pts" "$root/dev/shm"
+    mknod -m 666 "$root/dev/null" c 1 3
+    mknod -m 666 "$root/dev/zero" c 1 5
+    mknod -m 666 "$root/dev/random" c 1 8
+    mknod -m 666 "$root/dev/urandom" c 1 9
+    ln -s /proc/self/fd "$root/dev/fd"
+}
+
+# Legacy offline hook; callers provide the mounts.
+post_install() {
+    local root="${1:?target root required}" system="${2:?selected generation required}"
+    chroot "$root" "$system/activate"
+    mkdir -p "$root/sbin" "$root/usr/lib/systemd"
+    if [ ! -e "$root/sbin/init" ] && [ ! -L "$root/sbin/init" ]; then
+        cp "$(dirname "${BASH_SOURCE[0]}")/initos-init-nixos" "$root/sbin/init"
+        chmod 755 "$root/sbin/init"
+    fi
+    if [ ! -e "$root/sbin/modprobe" ] && [ ! -L "$root/sbin/modprobe" ]; then
+        ln -s /run/current-system/sw/bin/modprobe "$root/sbin/modprobe"
+    fi
+    if [ ! -e "$root/usr/lib/systemd/systemd" ] && [ ! -L "$root/usr/lib/systemd/systemd" ]; then
+        ln -s "$system/systemd/lib/systemd/systemd" "$root/usr/lib/systemd/systemd"
+    fi
+}
+
+# Run the installed nixos in bwrap - assume WORKSPACE is a rootfs with /nix dir.
+# This doesn't work with systemd.
+bnix() {
+    set -euo pipefail
+
+    # 2. Extract the absolute path of the built NixOS system profile
+    # This follows the official Nix profile link and strips the host prefix
+    FULL_PATH=$(readlink -f "$WORKSPACE/nix/var/nix/profiles/system")
+    TARGET_SYS="${FULL_PATH#$WORKSPACE}"
+
+    rm -rf ${WORKSPACE}/bin ${WORKSPACE}/run
+    
+    echo $TARGET_SYS
+
+    exec bwrap \
+    --bind "$WORKSPACE" / \
+    --proc /proc \
+    --dev /dev \
+    --ro-bind /etc/resolv.conf /etc/resolv.conf \
+    --ro-bind /sys /sys \
+    --unshare-all \
+    --share-net \
+    --as-pid-1 \
+    --uid 1 \
+    --gid 1 \
+    --dir /bin \
+    --dir /run \
+    --setenv HOME "/home/user1" \
+    --setenv USER "user1" \
+    --symlink "$TARGET_SYS/sw/bin/sh" /bin/sh \
+    --symlink "$TARGET_SYS" /run/current-system \
+    --setenv PATH "/run/current-system/sw/bin:/bin" \
+    /bin/sh
+
+# /run/current-system/activate
+
+# --extra-experimental-features "nix-command flakes"
+#/nix/store/q1b3vwc8lcj11piixjnhqbz8p8phjr40-nixos-system-nixos-26.11pre-git/init
+}
+
+# configure_nixos CONFIGURATION_NIX SYSTEM_PATH [--boot-next] [--reboot]
+# Runs ON the target (as root): records an already-rendered configuration and
+# a pre-built SYSTEM_PATH under /z/c/initos/upgrades, points the system
+# profile at it, activates it (unless a reboot follows) and optionally arms
+# BootNext for the alternate slot. Invoked by main() through the sidecar copy
+# shipped inside the closure ("setup-nixos configure ...").
+configure_nixos() (
+    local source="${1:?configuration.nix path is required}"
+    local system_path="${2:?pre-built NixOS system path is required}"
+    shift 2
+    local boot_next=0 reboot_after=0
+    local state_root=/z/c/initos upgrades_root record stamp system_name
+    local current_boot current_slot next_boot next_slot
+
+    if [ -e /etc/initos/nixos-profile ] || [ -L /etc/initos/nixos-profile ]; then
+        echo "ERROR: configure is legacy shared-profile only; see docs/3-root-nixos.md" >&2
+        exit 1
+    fi
+
+    # Force the LOCAL nix store for this CLI and every child invocation: hosts
+    # whose nix.conf says `store = daemon` otherwise re-dial nix-daemon for
+    # verify/nix-env calls and fork-bomb small machines. The local store URI
+    # is `store = local` (the physical /nix/store); a path-valued string like
+    # `store = /nix/store` would be parsed as a store ROOT and silently
+    # address a nested /nix/store/nix/store instead. Ours goes last, so it
+    # overrides any inherited NIX_CONFIG store setting. Only the configure
+    # subcommand uses nix; install is nix-free.
+    export NIX_CONFIG="${NIX_CONFIG:+${NIX_CONFIG} }store = local"
+    for candidate in /nix/var/nix/profiles/default/bin /nix/var/nix/profiles/profile/bin; do
+        [ -d "${candidate}" ] && PATH="${candidate}:${PATH}"
+    done
+    export PATH
+    local -a old_records
+
+    while [ "$#" -gt 0 ]; do
+        case "${1}" in
+            --boot-next) boot_next=1 ;;
+            --reboot) reboot_after=1 ;;
+            *) echo "ERROR: unknown configure option: ${1}" >&2; exit 2 ;;
+        esac
+        shift
+    done
+    if [ "${reboot_after}" -eq 1 ] && [ "${boot_next}" -ne 1 ]; then
+        echo "ERROR: --reboot requires --boot-next" >&2
+        exit 2
+    fi
+    upgrades_root="${state_root}/upgrades"
+
+    if [ "$(id -u)" -ne 0 ]; then
+        echo "ERROR: configure must run as root" >&2
+        exit 1
+    fi
+    if [ ! -f "${source}" ]; then
+        echo "ERROR: NixOS configuration not found: ${source}" >&2
+        exit 1
+    fi
+    if ! command -v nix-env >/dev/null 2>&1; then
+        echo "ERROR: nix-env is not available" >&2
+        exit 1
+    fi
+    if [ "${boot_next}" -eq 1 ] && ! command -v efibootmgr >/dev/null 2>&1; then
+        echo "ERROR: efibootmgr is not available" >&2
+        exit 1
+    fi
+    case "${system_path}" in
+        /nix/store/*) ;;
+        *) echo "ERROR: invalid NixOS system path: ${system_path}" >&2; exit 1 ;;
+    esac
+    if [ ! -x "${system_path}/bin/switch-to-configuration" ]; then
+        echo "ERROR: pre-built NixOS system is not present in the local store: ${system_path}" >&2
+        exit 1
+    fi
+    if ! nix-store --verify-path "${system_path}"; then
+        echo "ERROR: pre-built NixOS system failed store verification: ${system_path}" >&2
+        exit 1
+    fi
+
+    if grep -q '\$INITOS_HOSTNAME' "${source}"; then
+        echo "ERROR: configuration was not rendered on the build machine: ${source}" >&2
+        exit 1
+    fi
+
+    install -d -m 0755 "${upgrades_root}"
+    stamp=$(date -u +%Y%m%dT%H%M%SZ)
+    system_name=$(printf '%s' "$(basename "${system_path}")" | tr -c 'A-Za-z0-9._-' '_')
+    record="${upgrades_root}/${stamp}-${system_name}"
+    install -d -m 0755 "${record}"
+    install -m 0644 "${source}" "${record}/configuration.nix"
+    if [ -f /etc/nixos/configuration.nix ]; then
+        install -m 0644 /etc/nixos/configuration.nix "${record}/configuration.before.nix"
+    fi
+    printf '%s\n' "${system_path}" > "${record}/system-path"
+    printf 'running\n' > "${record}/status"
+    ln -sfn "upgrades/$(basename "${record}")" "${state_root}/latest-upgrade"
+
+    exec > >(tee -a "${record}/activation.log") 2>&1
+    trap 'rc=$?; if [ "${rc}" -eq 0 ]; then printf "complete\n" > "'"${record}"'/status"; else printf "failed exit=%s\n" "${rc}" > "'"${record}"'/status"; fi' EXIT
+
+    if command -v efibootmgr >/dev/null 2>&1; then
+        efibootmgr -v > "${record}/efibootmgr.before" 2>&1 || true
+        current_boot=$(sed -n 's/^BootCurrent: \([[:xdigit:]]\{4\}\)$/\1/p' "${record}/efibootmgr.before" | head -n 1)
+        if [ -n "${current_boot}" ]; then
+            current_slot=$(sed -n "/^Boot${current_boot}[* ]/s/.*HD(\([0-9][0-9]*\),.*/\1/p" "${record}/efibootmgr.before" | head -n 1)
+        fi
+        case "${current_slot:-}" in
+            101|102)
+                printf 'efibootmgr\n' > "${record}/current-slot-source"
+                printf '%s\n' "${current_slot}" > "${record}/current-slot"
+                printf '%s\n' "${current_slot}" > "${state_root}/current-slot"
+                ;;
+            *)
+                # A bootstrap/USB entry is not evidence of an active InitOS
+                # slot.  Do not use stale state to select or modify a slot.
+                current_slot=""
+                printf 'not-initos\n' > "${record}/current-slot-source"
+                ;;
+        esac
+    fi
+
+    echo "Upgrade record: ${record}"
+    nix-env --profile /nix/var/nix/profiles/system --set "${system_path}"
+    # InitOS owns boot, NixOS never does. When a reboot follows (BootNext
+    # armed below), skip hot activation entirely - the new profile is
+    # picked up by initrd stage-2 on next boot. Only activate in place
+    # when staying up.
+    if [ "${reboot_after}" -ne 1 ]; then
+        "${system_path}/bin/switch-to-configuration" switch
+    fi
+
+    if [ "${boot_next}" -eq 1 ]; then
+        case "${current_slot:-}" in
+            101) next_slot=102 ;;
+            102) next_slot=101 ;;
+            *)
+                echo "Current EFI boot entry is not InitOS slot 101 or 102; skipping BootNext"
+                boot_next=0
+                ;;
+        esac
+        if [ "${boot_next}" -eq 1 ]; then
+            # InitOS owns the canonical EFI ids Boot0101 and Boot0102: "01"
+            # plus the slot's last two digits (101 -> 0101, 102 -> 0102).
+            # A firmware can retain duplicate stale entries for the same
+            # partition (for example Boot1001), so never choose merely by a
+            # partition-number match. Verify that the canonical entry still
+            # addresses the alternate slot partition before using it.
+            next_boot=$(printf '01%02d' "$((10#${next_slot} % 100))")
+            mapfile -t old_records < <(sed -n "s/^Boot${next_boot}[* ] .*HD(${next_slot},.*/${next_boot}/p" "${record}/efibootmgr.before")
+            if [ "${#old_records[@]}" -ne 1 ]; then
+                echo "ERROR: canonical EFI entry Boot${next_boot} does not match alternate slot ${next_slot}" >&2
+                exit 1
+            fi
+            efibootmgr --bootnext "${next_boot}"
+            efibootmgr -v > "${record}/efibootmgr.after" 2>&1
+            printf '%s\n' "${next_slot}" > "${record}/next-slot"
+            printf '%s\n' "${next_boot}" > "${record}/next-boot-entry"
+            echo "Next boot is temporarily set to InitOS slot ${next_slot} (Boot${next_boot})"
+        fi
+    fi
+
+    # Keep every record from the last three weeks and always retain the ten
+    # newest records, even if upgrades have been infrequent.
+    mapfile -d '' -t old_records < <(find "${upgrades_root}" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\0' | sort -zrn)
+    if [ "${#old_records[@]}" -gt 10 ]; then
+        for old_record in "${old_records[@]:10}"; do
+            old_record=${old_record#* }
+            case "${old_record}" in "${upgrades_root}"/*) ;; *) continue ;; esac
+            if [ -d "${old_record}" ] && [ -n "$(find "${old_record}" -maxdepth 0 -mtime +21 -print -quit)" ]; then
+                rm -rf -- "${old_record}"
+            fi
+        done
+    fi
+
+    if [ "${reboot_after}" -eq 1 ]; then
+        printf 'rebooting\n' > "${record}/status"
+        sync
+        systemctl reboot
+    fi
+)
+
+# Deliver only missing closure paths. Default to one bounded serial daemon
+# import; NIX_PUSH_DAEMON=0 selects the legacy direct-store batches.
+nix_push() (
+
+    target="${1:?usage: setup-nixos push TARGET PATH [PATH...]}"
+    shift
+    paths=("$@")
+    [ "${#paths[@]}" -gt 0 ] || { echo "ERROR: no paths given" >&2; exit 2; }
+
+    batch_mb="${NIX_BATCH_MB:-256}"
+    budget=$((batch_mb * 1048576))
+
+    closure_text=$(nix-store -qR "${paths[@]}" | awk '!seen[$0]++') || exit 1
+    [ -n "$closure_text" ] || { echo "ERROR: empty closure" >&2; exit 1; }
+    mapfile -t closure <<< "$closure_text"
+
+    if [ "${NIX_PUSH_DAEMON:-1}" != 0 ]; then
+        store_probe_missing \
+            'timeout 60 env NIX_REMOTE=daemon NIX_CONFIG="store = daemon" xargs -r -n 200 nix path-info --json' || exit 1
+        total=0
+        if [ "${#missing[@]}" -gt 0 ]; then
+            total=$(nix path-info --json "${missing[@]}" | jq -er --argjson count "${#missing[@]}" '
+              (if type == "array" then . else [.[]] end)
+              | map(.narSize)
+              | if length == $count and all(.[]; type == "number" and . >= 0 and floor == .)
+                then add else error("invalid NAR sizes") end') || exit 1
+            [ "$total" -le 1073741824 ] || {
+                echo "ERROR: daemon push exceeds 1 GiB NAR limit ($total bytes)" >&2
+                exit 1
+            }
+            # nix-store --export orders references before their referrers.
+            nix-store --export "${missing[@]}" |
+                ssh -o ServerAliveInterval=15 "${target}" \
+                    'timeout 300 env NIX_REMOTE=daemon NIX_CONFIG="store = daemon" nix-store --import' || exit 1
+        fi
+        # One daemon client verifies all requested outputs, not one per path.
+        printf '%s\n' "${paths[@]}" | ssh "${target}" \
+            'timeout 30 env NIX_REMOTE=daemon NIX_CONFIG="store = daemon" xargs -r nix-store --query --hash' || exit 1
+        echo "PUSH-DAEMON-DONE ${target} ${#missing[@]} paths ${total} NAR bytes"
+        exit 0
+    fi
+
+    store_probe_missing || exit 1
+    echo "setup-nixos push: ${#missing[@]} of ${#closure[@]} paths missing on ${target} (${batch_mb} MB batches)"
+    [ "${#missing[@]}" -gt 0 ] || exit 0
+
+    declare -A narbytes=()
+    while IFS=$'\t' read -r p sz; do
+        [ -n "$p" ] && narbytes["$p"]=${sz:-0}
+    done < <(nix path-info -S --json "${missing[@]}" |
+        jq -r 'if type == "array"
+               then .[] | [.path, (.narSize // 0)]
+               else to_entries[] | [.key, (.value.narSize // 0)]
+               end | @tsv')
+    if [ "${#narbytes[@]}" -eq 0 ]; then
+        echo "ERROR: nix path-info produced no narSize map; refusing undelimited import" >&2
+        exit 1
+    fi
+
+    store_flags=$(ssh "${target}" 'awk "\$2 == \"/nix/store\" {print \$4; exit}" /proc/mounts' 2>/dev/null || true)
+    restore_ro=0
+    if [ "${store_flags#ro}" != "${store_flags}" ]; then
+        echo "remounting target /nix/store rw for delivery"
+        ssh "${target}" "mount -o remount,rw /nix/store" || exit 1
+        restore_ro=1
+    fi
+    cleanup() {
+        if [ "${restore_ro}" = 1 ]; then
+            done=0
+            for _ in 1 2 3 4 5; do
+                if ssh "${target}" "mount -o remount,ro /nix/store" 2>/dev/null; then done=1; break; fi
+                sleep 5
+            done
+            [ "${done}" = 1 ] || echo "WARNING: /nix/store left rw on ${target} - remount manually" >&2
+        fi
+    }
+    trap cleanup EXIT
+
+    batch=(); bytes=0
+    stream_batch() {
+        [ "${#batch[@]}" -gt 0 ] || return 0
+        nix-store --export "${batch[@]}" |
+            ssh -o ServerAliveInterval=15 "${target}" 'NIX_CONFIG="store = local" nix-store --import'
+    }
+    for p in "${missing[@]}"; do
+        sz=${narbytes["$p"]:-0}
+        if [ "$bytes" -gt 0 ] && [ $((bytes + sz)) -gt "$budget" ]; then
+            stream_batch || exit 1
+            batch=(); bytes=0
+        fi
+        batch+=("$p"); bytes=$((bytes + sz))
+    done
+    stream_batch || exit 1
+    echo "PUSH-CLOSURE-DONE ${target} ${#missing[@]} paths"
+
+)
+
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+case "${1:-}" in
+    pull-root)
+        shift
+        exec setup-initos-host pull_root "${1:?metadata OCI ref}" "${2:?objects OCI ref}" nixos.composefs ;;
+    build-push) shift; main "$@" ;;
+    push) shift; nix_push "$@" ;;
+    configure) shift; configure_nixos "$@" ;;
+    post-install) shift; post_install "$@" ;;
+    install-root) shift; install_root "$@" ;;
+    nixinstall|bnix) "$@" ;;
+    *) usage ;;
+esac
+fi

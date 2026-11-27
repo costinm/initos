@@ -1,12 +1,6 @@
 #!/opt/busybox/bin/sh
-#
-# Main 'init' script, post switch_root - if no other init is found (/sbin/init, systemd).
-# 
-# This is expected to be located as /opt/initos/bin/initos-init in the rootfs.
-#
-# The script used to do have all the logic - now almost all moved to the rust
-# initrd, which will attempt to run systemd or /sbin/init if they are found -
-# and only fallback to this init.
+# Legacy explicit rescue/dev launcher; not an initrd error fallback.
+# Kept for shell root handoff and rescue when the normal init path is unavailable.
 
 
 export PATH=/opt/initos/bin:/opt/busybox/bin:/z/c/opt/initos/bin:/z/c/opt/busybox/bin:/bin:/sbin:/usr/bin:/usr/sbin
@@ -39,7 +33,7 @@ secure_boot_enabled() {
   return 1
 }
 
-# ovl mounts an image named $1 from /z/img/$n.erofs to /z/a/$n 
+# ovl mounts an image named $1 from /z/initos/$n.erofs to /z/a/$n
 # as overlayfs. RW data will be in /z/initos/rw/$n
 # 
 # /z is the main ext4 drive and is R/W.
@@ -52,7 +46,7 @@ ovl() {
        OVL_BASE=/z/c
     fi
 
-    local f=/z/img/$n.erofs
+    local f=/z/initos/$n.erofs
     if [ ! -e "$f" ]; then
       f=/x/img/$n.erofs
     fi
@@ -76,7 +70,7 @@ mnt() {
     local n=$1
     local dst=${2:-/z/a/${n}}
 
-    local f=/z/img/$n.erofs
+    local f=/z/initos/$n.erofs
     if [ ! -e "$f" ]; then
       f=/x/img/$n.erofs
     fi
@@ -380,6 +374,11 @@ move_mounted_to_sysroot() {
 
 # Finish init by giving control (exec) to a real init.
 end_init() {
+  [ "$$" = 1 ] || { logi "end_init requires PID 1"; return 1; }
+  [ "${INITOS_LOCKED_RESCUE:-0}" != 1 ] || {
+      logi "locked rescue requires direct signed mesh handoff"
+      return 1
+  }
   cp -a /z/c/initos/etc/* /etc
   
   # Just to be sure
@@ -388,10 +387,11 @@ end_init() {
  
   mount --bind /z/c/nix /nix
 
-  if [ -f /z/c/initos/init ]; then
-      /z/c/initos/init
+  # Match Rust override eligibility and precedence; the override owns PID 1.
+  if [ -f /z/c/home/system/etc/init ] && [ -x /z/c/home/system/etc/init ]; then
+      exec /z/c/home/system/etc/init
   fi
-  if [ -f /z/c/start ]; then
+  if [ -f /z/c/start ] && [ -x /z/c/start ]; then
       exec /z/c/start
   fi
 
@@ -400,6 +400,11 @@ end_init() {
     #  systemd --log-level=err --unit=rescue.target --system --default-standard-output=tty --default-standard-error=tty
   elif [ -f /sbin/init ]; then
     exec /sbin/init
+  fi
+  # Mesh manifests and distro init own their hooks; only the shell fallback
+  # runs this optional compatibility hook itself.
+  if [ -x /opt/initos/bin/initos-boot-hook ]; then
+      /opt/initos/bin/initos-boot-hook || logi "boot hook failed"
   fi
   if [ -f /sbin/openrc ]; then
     # Not using init - openrc (like s5) is just a launcher for 

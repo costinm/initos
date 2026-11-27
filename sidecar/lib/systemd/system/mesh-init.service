@@ -1,0 +1,27 @@
+# Optional adapter from the verified sidecar; operator units take precedence.
+[Unit]
+Description=Mesh supervisor and activated ssh-mesh services
+DefaultDependencies=no
+After=local-fs.target systemd-tmpfiles-setup.service systemd-modules-load.service systemd-udev-trigger.service
+# Trigger completion is not device readiness; do not wait for udev settle.
+# Ordering only: do not pull in optional distro services.
+Before=sysinit.target shutdown.target network-pre.target
+Conflicts=shutdown.target
+ConditionFileIsExecutable=/mnt/initos/opt/ssh-mesh/bin/mesh-init
+AssertPathExists=!/home/system/etc/mesh-init/initos-console.toml
+
+[Service]
+Type=simple
+Environment=HOME=/home/system
+Environment=PATH=/mnt/initos/opt/ssh-mesh/bin:/mnt/initos/opt/initos/bin:/mnt/initos/opt/dmesh/bin:/mnt/initos/opt/busybox/bin:/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=MESH_SCHEMA_DIR=/mnt/initos/opt/dmesh/etc/schemas
+Environment=MESH_INIT_FALLBACK_DIR=/mnt/initos/opt/initos/share/mesh-init/defaults
+Environment=INITOS=/mnt/initos/opt/initos/bin/initos
+ExecStart=/mnt/initos/opt/ssh-mesh/bin/mesh-init
+Restart=on-failure
+RestartSec=2s
+# Delegate only this service's subtree, not the entire host cgroup tree.
+Delegate=yes
+
+[Install]
+WantedBy=sysinit.target

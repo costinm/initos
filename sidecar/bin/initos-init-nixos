@@ -1,0 +1,44 @@
+#!/mnt/initos/opt/busybox/bin/sh
+# Explicit PID 1 override on an already mounted/unlocked NixOS root.
+# Legacy roots activate offline; explicit per-root history activates at boot.
+export PATH=/mnt/initos/opt/busybox/bin:/mnt/initos/opt/initos/bin:/run/current-system/sw/bin:/bin:/usr/bin
+export HOME=/root
+
+# Preserve native booted-generation links and all operator-owned paths.
+for name in current-system booted-system; do
+    if [ -d /nix/var/nix/profiles/system ] && [ ! -e "/run/$name" ] && [ ! -L "/run/$name" ]; then
+        ln -sT /nix/var/nix/profiles/system "/run/$name"
+    fi
+done
+
+# Explicit alternative on this same mounted root; manifests are operator-owned.
+if [ "${INITOS_MESH:-0}" = 1 ]; then
+    export HOME=/home/system
+    export MESH_INIT_FALLBACK_DIR=/mnt/initos/opt/initos/share/mesh-init/defaults
+    export PATH=/mnt/initos/opt/ssh-mesh/bin:/mnt/initos/opt/initos/bin:/mnt/initos/opt/dmesh/bin:/mnt/initos/opt/busybox/bin:/run/current-system/sw/bin:/bin:/usr/bin
+    export MESH_SCHEMA_DIR=/mnt/initos/opt/dmesh/etc/schemas
+    legacy_console=/home/system/etc/mesh-init/initos-console.toml
+    if [ -e "$legacy_console" ] || [ -L "$legacy_console" ]; then
+        echo "initos: legacy initos-console.toml conflicts with signed init-console.toml" >&2
+        exit 1
+    fi
+    exec /mnt/initos/opt/ssh-mesh/bin/mesh-init
+fi
+
+# Explicit opt-in, never a passwordless root shell. Shell exit resumes boot.
+if [ "${INITOS_NIXOS_DEBUG:-0}" = 1 ]; then
+    /mnt/initos/opt/initos/bin/initos-login
+fi
+
+export SYSTEMD_MASK='local-fs.target remote-fs.target'
+export SYSTEMD_FSTAB=/dev/null
+# export SYSTEMD_SULOGIN_FORCE=1
+mkdir -p /run/systemd/system.conf.d && cat > /run/systemd/system.conf.d/10-initos-defaults.conf <<'EOF'
+[Manager]
+DefaultTimeoutStartSec=5s
+DefaultDeviceTimeoutSec=5s
+EOF
+if [ -e /etc/initos/nixos-profile ] || [ -L /etc/initos/nixos-profile ]; then
+    exec /mnt/initos/opt/initos/bin/initos nixos-boot
+fi
+exec /usr/lib/systemd/systemd --system
