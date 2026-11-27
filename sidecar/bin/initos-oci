@@ -233,7 +233,7 @@ publish() (
         echo "ERROR: publish requires REGISTRY/PREFIX or INITOS_OCI" >&2; exit 2;
     }
     local version="${3:-$(date -u +%Y%m%dT%H%M%SZ)}"
-    local output="${4:-$release/release.refs}" stage host img firmware rebased=0
+    local output="${4:-$release/release.refs}" stage host img firmware channel rebased=0
     case "$prefix" in
         http://*) export OCI_INSECURE=1; prefix=${prefix#http://} ;;
         https://*) prefix=${prefix#https://} ;;
@@ -261,12 +261,16 @@ publish() (
     local -a opts=()
     [ "${OCI_INSECURE:-0}" != 1 ] || opts=(--host "reg=$host,tls=disabled")
     firmware="$prefix-firmware"
+    case "$version" in
+        gpu-*|latest-gpu) channel=latest-gpu ;;
+        *) channel=latest ;;
+    esac
     [[ "$version" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]] || {
         echo "ERROR: invalid release tag" >&2; exit 2;
     }
     # Firmware alone has an independent add-only baseline/delta history.
     # Its inventory is embedded in its OCI config, never an extraction path.
-    if regctl "${opts[@]}" image copy "$firmware:latest" "ocidir://$stage/firmware:base"; then
+    if regctl "${opts[@]}" image copy "$firmware:$channel" "ocidir://$stage/firmware:base"; then
         regctl image config "ocidir://$stage/firmware:base" \
             --format '{{index .Config.Labels "info.webinf.initos.inventory"}}' > "$stage/base.inventory"
         LC_ALL=C sort -u "$stage/base.inventory" -o "$stage/base.inventory"
@@ -288,7 +292,7 @@ publish() (
     fi
     regctl "${opts[@]}" image copy "ocidir://$stage/firmware:release" "$firmware:$version"
     if [ "${INITOS_PUBLISH_LATEST:-1}" = 1 ]; then
-        regctl "${opts[@]}" image copy "ocidir://$stage/firmware:release" "$firmware:latest"
+        regctl "${opts[@]}" image copy "ocidir://$stage/firmware:release" "$firmware:$channel"
     fi
     local kind digest
     : > "$stage/refs"
@@ -311,13 +315,13 @@ publish() (
     regctl "${opts[@]}" manifest put "$prefix:$version" \
         --content-type application/vnd.oci.image.index.v1+json < "$stage/index"
     if [ "${INITOS_PUBLISH_LATEST:-1}" = 1 ]; then
-        regctl "${opts[@]}" manifest put "$prefix:latest" \
+        regctl "${opts[@]}" manifest put "$prefix:$channel" \
             --content-type application/vnd.oci.image.index.v1+json < "$stage/index"
     fi
     install -m 0644 "$stage/refs" "$output"
     cat "$output"
     echo "release=$prefix:$version"
-    [ "${INITOS_PUBLISH_LATEST:-1}" != 1 ] || echo "release=$prefix:latest"
+    [ "${INITOS_PUBLISH_LATEST:-1}" != 1 ] || echo "release=$prefix:$channel"
 )
 
 # Build-only composefs-info enumeration. Symlinks avoid another payload-sized

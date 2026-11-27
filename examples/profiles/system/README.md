@@ -1,6 +1,6 @@
 # Optional `system` user tools
 
-The root flake's `initos-system-user` x86_64-linux package bundles its pinned `ssh-mesh` package
+`examples/profiles/system/flake.nix`'s `initos-system-user` x86_64-linux package bundles the InitOS flake's pinned `ssh-mesh` package
 (`mesh`, `mesh-init`, `ssh-mesh`), its adapted `dmeshPkg` (`lmesh`, `mesh-tun`,
 schemas), and the `initos` userspace CLI. It does not install services, activate
 anything, grant capabilities, or replace the verified sidecar. `initos-login`
@@ -9,10 +9,11 @@ privileges; installing the bundle does not confer them.
 
 ## Build centrally, transfer the closure, select as the user
 
-From the build checkout (use `path:` to include local changes):
+From a local build checkout (override `initos` with `path:.` to include local changes, or build remotely with `github:costinm/initos?dir=examples/profiles/system#initos-system-user`):
 
 ```sh
-nix build 'path:.#initos-system-user' \
+nix build 'path:./examples/profiles/system#initos-system-user' \
+  --no-write-lock-file --override-input initos path:. \
   -o target/nix/system-user
 bundle=$(readlink -f target/nix/system-user)
 nix copy --to ssh://system@HOST "$bundle"
@@ -38,11 +39,12 @@ executables at `/home/system/.nix-profile/bin`. Keep either selection stable
 across updates; do not put a generation-specific store hash into unit files.
 This profile has no kernel, image, signing or boot-update dependency.
 
-`default.nix` is imported by the root flake and reuses its existing packages
-and lock without additional inputs or a second lock. Build from the checkout;
+`flake.nix` imports `default.nix` and consumes `initos` as a flake input (with
+`nixpkgs.follows = "initos/nixpkgs"`), reusing its pinned packages without
+duplicating the root flake outputs. Build from `examples/profiles/system`;
 deployment of the resulting closure needs neither source nor a published flake.
-Update dependency pins in the root flake only. This is intentionally not the
-independently pinned UI profile.
+Update dependency pins in the upstream InitOS flake input. This is intentionally
+not the independently pinned UI profile.
 
 ## Select a service binary
 

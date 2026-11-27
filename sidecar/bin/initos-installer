@@ -397,7 +397,7 @@ status() {
     run cat /etc/machine-id
     run lsblk -o NAME,SIZE,FSTYPE,PARTTYPE,PARTUUID,MOUNTPOINTS
     run findmnt -T /z
-    run ls -ld /z/initos /z/img /z/initos/boot-cfs /opt/initos/bin || true
+    run ls -ld /z/initos /z/initos/boot-cfs /mnt/initos/opt/initos/bin /opt/initos/bin || true
     for tool in initos bash rsync; do
         command -v "$tool" || true
     done

@@ -636,11 +636,15 @@ erofs_img() {
 
 }
 
-# Configure an offline Debian root before making it read-only.
-post_install() {
+# Install optional mesh-init.service unit links referencing the /mnt/initos sidecar.
+# Operator units, masks (including dangling links), and symlinked systemd dirs are preserved.
+install_mesh_unit() {
     local root=${1:?target root required}
     local units="$root/etc/systemd/system"
     local mesh=/mnt/initos/opt/initos/lib/systemd/system/mesh-init.service
+    if [ -L "$root/etc" ] || [ -L "$root/etc/systemd" ] || [ -L "$units" ]; then
+        return 0
+    fi
     mkdir -p "$units" || return 1
     if [ ! -e "$units/mesh-init.service" ] && [ ! -L "$units/mesh-init.service" ]; then
         ln -s "$mesh" "$units/mesh-init.service" || return 1
@@ -651,6 +655,14 @@ post_install() {
            [ ! -L "$units/sysinit.target.wants/mesh-init.service" ]; then
             ln -s ../mesh-init.service "$units/sysinit.target.wants/mesh-init.service" || return 1
         fi
+    fi
+}
+
+# Configure an offline Debian root before making it read-only.
+post_install() {
+    local root=${1:?target root required}
+    if [ "${INITOS_ENABLE_MESH:-1}" = 1 ]; then
+        install_mesh_unit "$root" || return 1
     fi
 
     if [ -e "$root/usr/lib/systemd/system/systemd-boot-update.service" ] ||

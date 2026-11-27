@@ -1,4 +1,4 @@
-#!/opt/busybox/bin/sh
+#!/bin/sh
 # Live-host update/admin commands called by operators.
 # Kept for target-side OCI verification/install, shared update locking and host tools.
 
@@ -125,7 +125,7 @@ find_mac() {
 ### Post boot ###
 
 adduser() {
-  echo "Account creation is image-build policy; rebuild with setup-deb add_base_users or the NixOS account configuration." >&2
+  echo "Account creation is image-build policy; configure users in your distro image (see examples/bin/setup-deb or examples/etc/nixos/configuration.nix)." >&2
   return 1
 }
 
@@ -213,12 +213,14 @@ mksubvol() {
 # host_status - read-only report of the host's boot, slot, CAS and root
 # state. Runs on the host itself, by hand.
 mesh_status() {
+  local mesh_bin=/opt/ssh-mesh/bin binary
+  [ -d /mnt/initos/opt/ssh-mesh/bin ] && mesh_bin=/mnt/initos/opt/ssh-mesh/bin
   echo "== mesh package =="
   for binary in mesh-init ssh-mesh; do
-    if [ -x "/opt/ssh-mesh/bin/$binary" ]; then
-      echo "/opt/ssh-mesh/bin/$binary executable=yes"
+    if [ -x "$mesh_bin/$binary" ]; then
+      echo "$mesh_bin/$binary executable=yes"
     else
-      echo "/opt/ssh-mesh/bin/$binary executable=no"
+      echo "$mesh_bin/$binary executable=no"
     fi
   done
   if [ -d /run/systemd/system ]; then
@@ -232,9 +234,9 @@ mesh_status() {
   # Read-only supervisor API; reports children/listeners separately from the
   # systemd supervisor's state. Never infer child health from an enable link.
   echo "== mesh managed services =="
-  [ -x /opt/ssh-mesh/bin/mesh ] || return 1
+  [ -x "$mesh_bin/mesh" ] || return 1
   MESH_INIT_SOCK=/run/mesh/mesh-init/mesh.sock \
-    timeout 5 /opt/ssh-mesh/bin/mesh mesh-init mesh-init status
+    timeout 5 "$mesh_bin/mesh" mesh-init mesh-init status
 }
 
 host_status() {
@@ -316,7 +318,7 @@ _initos_bin() {
     echo "$UPDATE_DIR/tools/initos"; return 0
   fi
   command -v initos 2>/dev/null && return 0
-  for b in /opt/initos/bin/initos; do
+  for b in /mnt/initos/opt/initos/bin/initos /opt/initos/bin/initos; do
     [ -x "$b" ] && { echo "$b"; return 0; }
   done
   echo "setup-initos-host: initos binary not found" >&2
@@ -469,9 +471,11 @@ boot_trial_status() {
   ! efibootmgr | grep -q '^BootNext:' || return 1
   printf '%s\n' "$facts"
   efibootmgr -v
-  sha256sum /opt/initos/bin/setup-initos-host /opt/initos/bin/initos-oci
+  local initos_bin=/opt/initos/bin tool
+  [ -d /mnt/initos/opt/initos/bin ] && initos_bin=/mnt/initos/opt/initos/bin
+  sha256sum "$initos_bin/setup-initos-host" "$initos_bin/initos-oci"
   for tool in initos regctl composefs-info mount.composefs; do
-    test -x "/opt/initos/bin/$tool" || return 1
+    test -x "$initos_bin/$tool" || return 1
   done
   findmnt /
   journalctl -b -p warning --no-pager -n 100
@@ -713,8 +717,12 @@ mount_image() {
 # _oci_client HOST - path of regctl; plain-HTTP registries (localhost, a lab
 # peer, qemu's 10.0.2.2) are allowed only when OCI_INSECURE=1.
 _oci_client() {
-  command -v regctl 2>/dev/null || { [ -x /opt/initos/bin/regctl ] && echo /opt/initos/bin/regctl; } || {
-    echo "setup-initos-host: regctl not found" >&2; return 1; }
+  local b
+  command -v regctl 2>/dev/null && return 0
+  for b in /mnt/initos/opt/initos/bin/regctl /opt/initos/bin/regctl; do
+    [ -x "$b" ] && { echo "$b"; return 0; }
+  done
+  echo "setup-initos-host: regctl not found" >&2; return 1
 }
 
 # _oci_setup REGISTRY_HOST - prepare regctl calls for a registry: with
@@ -1121,6 +1129,7 @@ _checkout_boot_slot() (
 # Prepare an ESP payload without access to host block devices or writable EFI.
 # First install is explicit and only allowed before any slot exists.
 prepare_oci() (
+  receipts=
   [ "$#" -ge 1 ] && [ "$#" -le 2 ] && _upgrade_ref_valid "$1" || exit 2
   [ "$#" -eq 1 ] || [ "$2" = --first-install ] || exit 2
   _upgrade_lock || exit 1
@@ -1142,7 +1151,7 @@ $refs
 EOF
   stage=$(mktemp -d "$UPDATE_DIR/.next-incoming.XXXXXX") || exit 1
   trap 'rm -rf "$stage"' EXIT
-  _stage_slot_objects "$stage" "$slot" "$images" "$objects" "$firmware" || exit 1
+  _stage_slot_objects "$stage" "$slot" "$images" "$objects" || exit 1
   for name in slot firmware-light; do
     "$ini" verify "$stage/images/$name.composefs" || exit 1
   done
@@ -1150,6 +1159,23 @@ EOF
   mkdir -p "$repo/objects" "$stage/slot" || exit 1
   cas_verity "$repo/objects" || exit 1
   cas_link_merge "$stage/composefs/objects" "$repo/objects" || exit 1
+  if ! cas_missing "$repo/objects" "$stage/images/firmware-light.composefs" >/dev/null; then
+    receipts="$stage/composefs/.oci-copied-layers"
+    : > "$receipts" || exit 1
+    if [ -f "$repo/.firmware-layers" ]; then
+      cp "$repo/.firmware-layers" "$receipts" || exit 1
+    fi
+    oci_pull "$firmware" "$stage/composefs/objects" copy "$repo/objects" || exit 1
+    cas_verity "$stage/composefs/objects" || exit 1
+    cas_link_merge "$stage/composefs/objects" "$repo/objects" || exit 1
+    if ! cas_missing "$repo/objects" "$stage/images/firmware-light.composefs" >/dev/null; then
+      # Stale receipts can skip a missing object, never approve its use.
+      : > "$receipts" || exit 1
+      oci_pull "$firmware" "$stage/composefs/objects" copy "$repo/objects" || exit 1
+      cas_verity "$stage/composefs/objects" || exit 1
+      cas_link_merge "$stage/composefs/objects" "$repo/objects" || exit 1
+    fi
+  fi
   for name in slot firmware-light; do
     cas_missing "$repo/objects" "$stage/images/$name.composefs" || exit 1
   done
@@ -1161,6 +1187,9 @@ EOF
   mkdir -p "$UPDATE_DIR/$slot" || exit 1
   _slot_copy "$stage/slot" "$UPDATE_DIR/$slot" || exit 1
   _boot_anchors "$slot" "$repo" || exit 1
+  if [ -n "$receipts" ]; then
+    mv -f "$receipts" "$repo/.firmware-layers" || exit 1
+  fi
   printf 'Prepared slot %s: %s/%s/boot-initos-signed.vfat\n' "$slot" "$UPDATE_DIR" "$slot"
 )
 
@@ -1175,14 +1204,18 @@ activate() (
     }; no_reboot=yes ;;
     *) echo "Usage: activate [--no-reboot]" >&2; exit 2 ;;
   esac
-  PATH=/opt/initos/bin:/opt/busybox/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  PATH=/mnt/initos/opt/initos/bin:/mnt/initos/opt/busybox/bin:/opt/initos/bin:/opt/busybox/bin:/usr/sbin:/usr/bin:/sbin:/bin
   export PATH
   unset INITOS_PUB_KEY INITOS_EFI_PATH INITOS_TRUSTED_RECOVERY
   _upgrade_lock || exit 1
   slot=$(_next_slot) || exit 1
   in=$UPDATE_DIR/pending
   [ "$(cat "$in/slot")" = "$slot" ] || exit 1
-  ini=/opt/initos/bin/initos
+  if [ -x /mnt/initos/opt/initos/bin/initos ]; then
+    ini=/mnt/initos/opt/initos/bin/initos
+  else
+    ini=/opt/initos/bin/initos
+  fi
   "$ini" verify "$in/images/slot.composefs" || exit 1
   "$ini" verify "$in/images/firmware-light.composefs" || exit 1
   # Reject bad private inodes before any publication. On failure, re-stage

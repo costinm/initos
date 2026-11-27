@@ -51,7 +51,7 @@
         #   paths=$(nix build --no-link --print-out-paths \
         #     'path:/ws/initos/examples/profiles/ui#browser' \
         #     'path:/ws/initos/examples/profiles/ui#firefox')
-        #   sidecar/bin/setup-nixos push host17 $paths
+        #   examples/bin/setup-nixos push host17 $paths
         #   ssh host17 "nix profile install '<store-path>'"   # per app, as the user
         # Explicit Google Chrome profile; browser remains a compatibility alias.
         inherit chrome;
@@ -73,6 +73,14 @@
           nativeBuildInputs = [ pkgs.makeWrapper ];
           # Extend this aggregate here; keep Chrome's wrapper/dependency bundle.
           paths = [ chrome ] ++ (with pkgs; [
+            mesa # run/opengl-driver  
+            
+            intel-gpu-tools
+            level-zero
+            clinfo
+            intel-compute-runtime
+            intel-media-driver
+              
             waySecure
             lockWayland
             # Desktop applications and their user-session helpers.

@@ -8,16 +8,14 @@ See [fresh boot installation](../docs/2-boot-install.md) or [boot upgrades](../d
 InitOS focus is secure EFI boot, with signed and verified kernel/modules/firmware and early init. At the end of the init, it gives control to the 'real' operating system - Debian,
 Nix, etc, leaving behind a rootfs and few mount points.
 
-The /lib/firmware, /lib/modules/VER are backed by signed erofs and match the kernel.
+`/lib/modules/<VER>` is backed by signed `modules-<VER>.erofs` and `/lib/firmware` is backed by signed `firmware-light.composefs` (with CAS objects in `/z/initos/boot-cfs/objects`).
 
-In /mnt - it mounts any other signed image that it can verify in /z/composefs/images.
+In `/mnt` - it mounts any other signed image that it can verify in `/z/composefs/images/refs/*.composefs`.
 
-Among the images is the 'initos' sidecar - which is also the rescue image, used if no
-OS is found. The sidecar includes scripts and apps that are used for rescue and also for
-normal operations: upgrade, an optional 'mesh' with Istio-Like protocol and SSH.
+Among the images is the 'initos' sidecar - which is also the rescue image, used for Recovery or mesh-only boot. Post-boot, the verified sidecar is mounted at `/mnt/initos`, supplying tools for upgrades and optional mesh networking.
 
 `lib/systemd/system/mesh-init.service` starts the bundled
-`/opt/ssh-mesh/bin/mesh-init` supervisor during sysinit, after local filesystems,
+`/mnt/initos/opt/ssh-mesh/bin/mesh-init` supervisor during sysinit, after local filesystems,
 tmpfiles, module loading and the udev coldplug trigger, before sysinit and
 network-pre, without waiting for network-online or udev settle. Trigger
 completion does not mean asynchronous devices are ready: mesh networking must
@@ -29,7 +27,8 @@ Optional native manifests `init-host-hook.toml` (one-shot) and
 `init-console.toml` (`initos-login --user 1000`) replace the former systemd
 oneshot/console units. Install these explicitly with `install-config` from
 a reviewed normal-defaults directory containing the packaged `ssh-mesh.toml`
-and selected files from `/opt/initos/share/mesh-init/defaults`.
+and selected files from `/mnt/initos/opt/initos/share/mesh-init/defaults` (or
+`/opt/initos/share/mesh-init/defaults` on standalone sidecar roots).
 There is no recovery service manifest: recovery runs before mesh.
 Mask distro gettys only when the normal console manifest is installed.
 Remove obsolete enablement links during the authorized distro rollout, not
@@ -37,8 +36,8 @@ by copying unsigned units onto a running host.
 The packaged `share/mesh-init/defaults/ssh-mesh.toml` is the **ssh-mesh service
 unit**: mesh-init owns its listeners, activation FDs and child restart policy.
 InitOS adds `Type = "exec"` and `Restart = "always"` to the pinned upstream
-activation-only manifest, so its existing server starts eagerly. The command
-is `/opt/ssh-mesh/bin/ssh-mesh` (no `sshd` subcommand), uid/gid 150.
+activation-only manifest, so its existing server starts eagerly. It sets
+`ExecStart = "ssh-mesh"` resolved via `PATH = "/mnt/initos/opt/ssh-mesh/bin:/opt/ssh-mesh/bin:/mnt/initos/opt/busybox/bin:/opt/busybox/bin"`, uid/gid 150.
 `SSH_BASEDIR=/home/ssh-mesh/.ssh`: the P-256 host key is loaded/generated
 as `id_ecdsa` (0600), and public-key authorization reads `authorized_keys`
 there, not `/home/ssh-mesh/etc/authorized_keys`. No authorized keys are
@@ -67,9 +66,9 @@ to UID/GID 1000 (`system`); it is installed only by `install-config`.
 `initos-login --user NAME|UID` does **not** read `/etc/passwd` or `/etc/group` so
 minimal sidecar/initrd consoles do not depend on distro account files:
 - Built-in names and fixed UID/GID/home/supplementary-GID mappings (matching
-  `examples/etc/nixos/configuration.nix` and `sidecar/bin/setup-deb`, NixOS
-  `ids.nix` GIDs `wheel=1`, `audio=17`, `video=26`, `networkmanager=57`,
-  `users=100`, `input=174`, `render=303`):
+  the reference examples `examples/etc/nixos/configuration.nix` and
+  `examples/bin/setup-deb`, NixOS `ids.nix` GIDs `wheel=1`, `audio=17`,
+  `video=26`, `networkmanager=57`, `users=100`, `input=174`, `render=303`):
   `root` (`0:0`, `/root`), `ssh-mesh` (`150:150`, `/home/ssh-mesh`),
   `system` (`1000:1000`, `/home/system`, gids `[1, 17, 26, 57, 100, 174, 303]`),
   `ui` (`1001:1001`, `/home/ui`, gids `[17, 26, 174, 303]`),
@@ -86,32 +85,35 @@ manifest it has no console login service (SSH remains available if configured).
 Already-installed `initos-console.toml` is **not migrated or overwritten**.
 The installer refuses to add `init-console.toml` alongside that old identity;
 explicit Rust mesh boot refuses to start mesh if both names exist, including
-dangling links. An operator must review and retain one manifest. A lone old
-manifest retains its existing authentication/privilege policy, not a silent
-upgrade to UID 1000. Normal systemd startup does not migrate or validate old
-operator manifests: review any pre-existing dual-console configuration before
-rollout. Arbitrarily named custom tty services/gettys also remain operator
-policy; disable competing tty owners explicitly, never automatically.
+dangling links; and systemd's `mesh-init.service` carries
+`AssertPathExists=!/home/system/etc/mesh-init/initos-console.toml`, so systemd
+refuses to start `mesh-init.service` while legacy `initos-console.toml` is
+present until an operator reviews and removes one manifest. Arbitrarily named
+custom tty services/gettys also remain operator policy; disable competing tty
+owners explicitly, never automatically.
 Select `mesh-init` in the InitOS boot menu to run it directly as PID 1.
 The VM launcher starts its own `mesh-init` directly for the VM-specific
 vsock configuration.
 
 Sidecar contains static binaries and scripts. Scripts declare their interpreter:
 `initos-init-nixos` is an explicit PID 1 launcher for an already mounted,
-unlocked NixOS root, not an installer or stock NixOS stage 1/2. Its minimal
-sequence fills missing `/run/current-system` and `/run/booted-system` from the
-system profile, then execs `/usr/lib/systemd/systemd`. Activation runs offline
-at installation, never at boot.
+unlocked NixOS root, not an installer or stock NixOS stage 1/2. For per-root
+profiles (`/etc/initos/nixos-profile`, see the [NixOS runbook](../docs/3-root-nixos.md)),
+it hands off to `/mnt/initos/opt/initos/bin/initos nixos-boot` to activate the
+selected generation at boot. For legacy shared-profile roots
+(`/nix/var/nix/profiles/system`, such as roots prepared via the optional
+`examples/bin/setup-nixos post-install`),
+activation runs offline at installation and `initos-init-nixos` fills missing
+`/run/current-system` and `/run/booted-system` links before execing
+`/usr/lib/systemd/systemd`.
 It does not copy host-specific setup, force sulogin, or replace `/proc/cmdline`.
 `INITOS_NIXOS_DEBUG=1` opts into the packaged authenticated `initos-login`
 before systemd, using `/mnt/initos/opt/initos/bin/initos-login`; exiting the
 shell continues boot. There are no traps or automatic shell fallbacks.
 
-This ships in the sidecar through the existing script staging glob. It is
-installed as `/sbin/init` only by explicit `setup-nixos post-install ROOT SYSTEM`
-after official `nixos-install`, while the shared `/nix` is still mounted.
-The hook activates SYSTEM in the target chroot and adds the conventional
-systemd link; existing operator init files/links remain untouched.
+This ships in the sidecar through the existing script staging glob. As an example,
+it is installed as `/sbin/init` by `examples/bin/setup-nixos install-root ROOT SYSTEM`
+(or legacy `examples/bin/setup-nixos post-install ROOT SYSTEM` while `/nix` is mounted).
 Rust no longer detects `/etc/NIXOS` or runs activation. NixOS-specific
 preparation must be owned by this explicitly selected launcher or another
 operator-reviewed init; otherwise Rust uses the root's generic init paths.
@@ -130,31 +132,39 @@ does not need the optional post-mesh host hook.
 instead of systemd. Operator manifests must already be suitable; no defaults
 are seeded by the launcher. See the [NixOS runbook](../docs/3-root-nixos.md).
 
-Legacy boot helpers use `/opt/busybox/bin/sh`, POSIX helpers use `sh`, and
-builder/transfer tools such as `sign.sh` and `setup-nixos` require Bash.
+Legacy standalone boot helpers use `/opt/busybox/bin/sh`, POSIX helpers (including
+`setup-initos-host`) use `#!/bin/sh`, and builder/transfer tools such as
+`sign.sh` (and the optional `examples/bin/setup-nixos`) require Bash.
 The interpreters are packaged with the signed `initos.erofs` sidecar image.
 Post-boot, the verified sidecar is mounted at `/mnt/initos` and BusyBox
 applet symlinks under `/mnt/initos/opt/busybox/bin/` are relative (`busybox`),
 so `/mnt/initos/opt/busybox/bin/<applet>` and `/mnt/initos/opt/initos/bin/...`
 work directly on NixOS and distro roots without `/opt/busybox` binds. Non-NixOS
 roots may still bind `/mnt/initos/opt/*` into missing `/opt/*` directories, and
-`initos-login` prefers `/mnt/initos/opt/busybox/bin/sh` when `/mnt/initos` is
-present while falling back to `/opt/busybox/bin/sh` on standalone sidecar roots.
+`initos-login`, `initos-boot-hook`, and `setup-initos-host` prefer
+`/mnt/initos/opt/...` when `/mnt/initos` is present while falling back to `/opt/...`
+on standalone sidecar roots.
 
-A systemd **root startup** creates missing lookup and sysinit wants links in
-Rust before handoff, only with this boot's successful verified sidecar mount.
-The source is `/mnt/initos/opt/initos/lib/systemd/system/mesh-init.service`;
-its supervisor and optional host-hook adapter execute from that signed mount.
-Operator units, masks (including dangling links) and enablement remain intact.
-Read-only roots must prepackage the lookup link to that source and
-`sysinit.target.wants/mesh-init.service -> ../mesh-init.service`.
-Failure to create links is nonfatal. Standalone sidecar builds use a local
-drop-in for `/opt` paths; it is not exported into distro roots.
+`mesh-init.service` is **opt-in during distro setup or image build**, never
+patched into `/etc/systemd/system` by initrd at boot (so read-only composefs
+and operator-managed distro images work untouched without `initos.erofs` or
+`mesh-init`):
+The optional unit source is `/mnt/initos/opt/initos/lib/systemd/system/mesh-init.service`;
+its supervisor and optional host-hook adapter execute from `/mnt/initos`.
+- As reference examples, `examples/bin/setup-deb post_install` and
+  `examples/bin/setup-nixos post-install` (or `install-mesh-unit`)
+  add `/etc/systemd/system/mesh-init.service` and
+  `sysinit.target.wants/mesh-init.service -> ../mesh-init.service` when
+  `INITOS_ENABLE_MESH=1` (default; set `INITOS_ENABLE_MESH=0` to skip), while
+  preserving existing operator units, masks (including dangling links), and
+  symlinked `/etc/systemd/system` directories.
+- Standalone sidecar builds use a local drop-in for `/opt` paths; it is not
+  exported into distro roots.
 Ship static mesh binaries and defaults at
 `/opt/ssh-mesh/share/mesh-init/defaults` (not only the old `/defaults` path).
-NixOS uses the upstream mesh module for identities/keys plus the early
-ordering glue in `examples/etc/nixos/configuration.nix`; its generated unit
-overrides the portable vendor unit.
+As one example, `examples/etc/nixos/configuration.nix` uses the upstream mesh module
+for identities/keys plus early ordering glue, and its generated unit overrides
+the portable vendor unit.
 
 The pinned mesh-init starts native `init-*` services first but does not wait
 for their completion in normal daemon startup. Optional hook failure does not
@@ -166,18 +176,17 @@ After an authorized signed rollout, inspect `systemctl status mesh-init`,
 `journalctl -b -u mesh-init`, `ss -ltnp` and `ss -lxnp` on the target.
 Check ownership of ports 22 and 15022 separately; a listening activation socket
 alone is not proof of a running server. Use
-`/opt/ssh-mesh/bin/mesh /run/mesh/mesh-init/mesh.sock mesh-init status name=ssh-mesh`
-to confirm its child PID, then test `ssh -p 15022` with an existing authorized
-key and independently verified host fingerprint. This source change has not
-verified live listeners.
+`/mnt/initos/opt/ssh-mesh/bin/mesh /run/mesh/mesh-init/mesh.sock mesh-init status name=ssh-mesh`
+(or `/opt/ssh-mesh/bin/mesh` on standalone sidecar roots) to confirm its child
+PID, then test `ssh -p 15022` with an existing authorized key and independently
+verified host fingerprint.
 
 After a reviewed signed-package rollout, the installed helper supports
 `setup-initos-host mesh_status` (read-only); `host_status` also includes it.
 This reports systemd's actual supervisor state and the mesh control API,
 not just an enable symlink. Older installed helpers may lack the operation.
 Do not upload unsigned replacement scripts/units to activate a host; rebuild
-and sign the package and arrange a separately authorized rollout. These
-source changes alone do not establish that any running host is active.
+and sign the package and arrange a separately authorized rollout.
 
 ## InitOS Upgrade
 
@@ -192,12 +201,15 @@ See the [boot upgrade runbook](../docs/2-boot-upgrade.md).
 verification, plus standalone `init_c` provisioning and general storage helpers.
 Disk/STATE installation belongs only to `initos-installer`.
 
-`setup-deb` provides container build helpers, not a native root installer.
-`setup-nixos build-push`/`push` deliver closures; `post-install` activates an
-already installed offline root with shared `/nix` mounted. Legacy `configure`
-changes the shared system profile, not a parallel root or per-root profile.
-See the [NixOS runbook](../docs/3-root-nixos.md) for staging a new root.
-Distro policy belongs in distro-specific tools, not `setup-initos-host`.
+`setup-deb` and `setup-nixos` are optional reference helpers in `examples/bin/`,
+not part of `initos.erofs` or `initos-host-tools`. `setup-deb` provides container
+build helpers, not a native root installer. `setup-nixos build-push`/`push` deliver
+closures; `install-root` stages per-root NixOS installations; `post-install`
+activates an already installed offline root with shared `/nix` mounted. Legacy
+`configure` changes the shared system profile, not a parallel root or per-root
+profile. See the [NixOS runbook](../docs/3-root-nixos.md) for an example of
+staging a NixOS root. Distro policy belongs in distro-specific example tools or
+operator images (`examples/bin/`), not `setup-initos-host` or `initos.erofs`.
 
 `initos-installer` provides independent local `efi-partitions`, `state-partition`,
 `label-state`, `mount`, `copy-composefs` and

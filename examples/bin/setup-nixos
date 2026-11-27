@@ -41,6 +41,7 @@ Usage:
   setup-nixos pull-root METADATA_REF OBJECTS_REF
   setup-nixos configure CONFIGURATION_NIX SYSTEM_PATH [--boot-next] [--reboot]
   setup-nixos post-install ROOT SYSTEM_PATH
+  setup-nixos install-mesh-unit ROOT
   setup-nixos install-root ROOT SYSTEM_PATH
 
 CONFIGURATION_NIX is a hostname-neutral .nix file. The legacy keywords
@@ -62,8 +63,9 @@ activates the selected generation offline with the shared /nix already mounted
 in ROOT; it never mounts, changes boot selection, or starts services.
 Other same-host local configuration remains an explicit operator step.
 
-Run from the source tree (sidecar/bin/setup-nixos) or from a packaged sidecar
-(/opt/initos/bin/setup-nixos) on the build/signing machine.
+Run as an optional example helper from a checkout (`examples/bin/setup-nixos`)
+or copied onto the build/signing or target machine; it is not part of
+`initos.erofs` or `initos-host-tools`.
 
 TARGET is an ssh destination such as root@<host>. The SSH user must be root.
 The target does not need setup-nixos installed for closure delivery. No
@@ -72,11 +74,12 @@ on the target using independently acquired tools; shared validation is in
 setup-initos-host.
 
 Environment:
+   INITOS_ENABLE_MESH    =0 skips optional mesh-init.service linking in post-install
    NIX_BATCH_MB          batched import budget in MB (default 256)
    SETUP_ALLOW_NIX_COPY  =1 opts back into `nix copy` through the target
    NIX_PUSH_DAEMON       push only: =1 (default) imports missing paths via the
-                         daemon without remounting (1 GiB NAR per transfer,
-                         300-second import timeout); =0 opts into local-store
+                          daemon without remounting (300-second import timeout);
+                          =0 opts into local-store
                          batches and may temporarily remount /nix/store
 
 The target store is always addressed by its URI, never by a path:
@@ -151,7 +154,7 @@ main() {
     shift 3
     [ "$#" -eq 0 ] || usage
     local work rendered system_link system_path remote_config remote_upgrade
-    local conf_source sidecar_path
+    local conf_source sidecar_path cand tool_dir examples_dir root
     local -a closure
 
     validate_hostname "${hostname}"
@@ -172,26 +175,35 @@ main() {
     SETUP_WORK="${work}"
     SETUP_TARGET="${target}"
     trap setup_cleanup EXIT
-    # Resolve the initos root: the source tree (sidecar/bin) or a packaged
-    # sidecar (e.g. /opt/initos/bin). The root holds the example
-    # standalone configuration. Keep <initos> available for custom configs;
-    # the bundled example no longer needs repository package inputs.
+    # Opportunistically resolve an InitOS checkout so `initos=<root>` is
+    # available on NIX_PATH if custom configs reference `<initos>`, and so
+    # the optional `ui`/`server` aliases can find the example config. An
+    # explicit CONFIGURATION_NIX path works even outside a checkout.
     tool_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    root="$(cd "${tool_dir}/../.." && pwd)"
-    if [ ! -d "${root}/examples" ]; then
-        root="$(cd "${tool_dir}/.." && pwd)"
-    fi
-    [ -d "${root}/examples" ] || {
-        echo "ERROR: initos root with examples/ not found relative to ${BASH_SOURCE[0]}" >&2
-        exit 1
-    }
-    export NIX_PATH="${NIX_PATH:+${NIX_PATH}:}initos=${root}"
+    examples_dir="$(cd "${tool_dir}/.." && pwd)"
+    root=""
+    for cand in "${tool_dir}/../.." "${tool_dir}/.."; do
+        if [ -d "${cand}/examples" ]; then
+            root="$(cd "${cand}" && pwd)"
+            export NIX_PATH="${NIX_PATH:+${NIX_PATH}:}initos=${root}"
+            break
+        fi
+    done
     rendered="${work}/configuration.nix"
     system_link="${work}/result"
-    # Keep legacy role aliases, but build the same host-neutral root for both.
+    # Keep legacy role aliases as shorthand for the example configuration.
     conf_source="${source}"
     case "${source}" in
-        ui|server) conf_source="${root}/examples/etc/nixos/configuration.nix" ;;
+        ui|server)
+            if [ -f "${examples_dir}/etc/nixos/configuration.nix" ]; then
+                conf_source="${examples_dir}/etc/nixos/configuration.nix"
+            elif [ -n "${root}" ] && [ -f "${root}/examples/etc/nixos/configuration.nix" ]; then
+                conf_source="${root}/examples/etc/nixos/configuration.nix"
+            else
+                echo "ERROR: example configuration.nix not found relative to ${BASH_SOURCE[0]} (pass a .nix path directly)" >&2
+                exit 1
+            fi
+            ;;
     esac
     [ -f "${conf_source}" ] || { echo "ERROR: config not found: ${conf_source}" >&2; exit 1; }
     cp "${conf_source}" "${rendered}"
@@ -479,13 +491,53 @@ install_mounts() {
     ln -s /proc/self/fd "$root/dev/fd"
 }
 
+# Install optional mesh-init.service unit links referencing the /mnt/initos sidecar.
+# Declarative NixOS roots whose /etc/systemd/system is a store symlink use
+# configuration.nix instead and are left untouched; operator units/masks win.
+install_mesh_unit() {
+    local root="${1:?target root required}"
+    local units="$root/etc/systemd/system"
+    local mesh=/mnt/initos/opt/initos/lib/systemd/system/mesh-init.service
+    if [ -L "$root/etc" ] || [ -L "$root/etc/systemd" ] || [ -L "$units" ]; then
+        return 0
+    fi
+    mkdir -p "$units" || return 1
+    if [ ! -e "$units/mesh-init.service" ] && [ ! -L "$units/mesh-init.service" ]; then
+        ln -s "$mesh" "$units/mesh-init.service" || return 1
+    fi
+    if [ "$(readlink "$units/mesh-init.service" || true)" = "$mesh" ]; then
+        mkdir -p "$units/sysinit.target.wants" || return 1
+        if [ ! -e "$units/sysinit.target.wants/mesh-init.service" ] &&
+           [ ! -L "$units/sysinit.target.wants/mesh-init.service" ]; then
+            ln -s ../mesh-init.service "$units/sysinit.target.wants/mesh-init.service" || return 1
+        fi
+    fi
+}
+
 # Legacy offline hook; callers provide the mounts.
 post_install() {
     local root="${1:?target root required}" system="${2:?selected generation required}"
     chroot "$root" "$system/activate"
     mkdir -p "$root/sbin" "$root/usr/lib/systemd"
     if [ ! -e "$root/sbin/init" ] && [ ! -L "$root/sbin/init" ]; then
-        cp "$(dirname "${BASH_SOURCE[0]}")/initos-init-nixos" "$root/sbin/init"
+        local tool_dir launcher="" cand
+        tool_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+        for cand in \
+            "${INITOS_INIT_NIXOS:-}" \
+            "$tool_dir/initos-init-nixos" \
+            "$tool_dir/../../sidecar/bin/initos-init-nixos" \
+            "/mnt/initos/opt/initos/bin/initos-init-nixos" \
+            "/opt/initos/bin/initos-init-nixos"; do
+            if [ -n "$cand" ] && [ -f "$cand" ]; then
+                launcher="$cand"
+                break
+            fi
+        done
+        [ -n "$launcher" ] || {
+            echo "ERROR: initos-init-nixos launcher not found" >&2
+            return 1
+        }
+        cp "$launcher" "$root/sbin/init"
         chmod 755 "$root/sbin/init"
     fi
     if [ ! -e "$root/sbin/modprobe" ] && [ ! -L "$root/sbin/modprobe" ]; then
@@ -493,6 +545,9 @@ post_install() {
     fi
     if [ ! -e "$root/usr/lib/systemd/systemd" ] && [ ! -L "$root/usr/lib/systemd/systemd" ]; then
         ln -s "$system/systemd/lib/systemd/systemd" "$root/usr/lib/systemd/systemd"
+    fi
+    if [ "${INITOS_ENABLE_MESH:-1}" = 1 ]; then
+        install_mesh_unit "$root"
     fi
 }
 
@@ -715,7 +770,7 @@ configure_nixos() (
     fi
 )
 
-# Deliver only missing closure paths. Default to one bounded serial daemon
+# Deliver only missing closure paths. Default to one serial daemon
 # import; NIX_PUSH_DAEMON=0 selects the legacy direct-store batches.
 nix_push() (
 
@@ -734,17 +789,7 @@ nix_push() (
     if [ "${NIX_PUSH_DAEMON:-1}" != 0 ]; then
         store_probe_missing \
             'timeout 60 env NIX_REMOTE=daemon NIX_CONFIG="store = daemon" xargs -r -n 200 nix path-info --json' || exit 1
-        total=0
         if [ "${#missing[@]}" -gt 0 ]; then
-            total=$(nix path-info --json "${missing[@]}" | jq -er --argjson count "${#missing[@]}" '
-              (if type == "array" then . else [.[]] end)
-              | map(.narSize)
-              | if length == $count and all(.[]; type == "number" and . >= 0 and floor == .)
-                then add else error("invalid NAR sizes") end') || exit 1
-            [ "$total" -le 1073741824 ] || {
-                echo "ERROR: daemon push exceeds 1 GiB NAR limit ($total bytes)" >&2
-                exit 1
-            }
             # nix-store --export orders references before their referrers.
             nix-store --export "${missing[@]}" |
                 ssh -o ServerAliveInterval=15 "${target}" \
@@ -753,7 +798,7 @@ nix_push() (
         # One daemon client verifies all requested outputs, not one per path.
         printf '%s\n' "${paths[@]}" | ssh "${target}" \
             'timeout 30 env NIX_REMOTE=daemon NIX_CONFIG="store = daemon" xargs -r nix-store --query --hash' || exit 1
-        echo "PUSH-DAEMON-DONE ${target} ${#missing[@]} paths ${total} NAR bytes"
+        echo "PUSH-DAEMON-DONE ${target} ${#missing[@]} paths"
         exit 0
     fi
 
@@ -822,6 +867,7 @@ case "${1:-}" in
     push) shift; nix_push "$@" ;;
     configure) shift; configure_nixos "$@" ;;
     post-install) shift; post_install "$@" ;;
+    install-mesh-unit) shift; install_mesh_unit "$@" ;;
     install-root) shift; install_root "$@" ;;
     nixinstall|bnix) "$@" ;;
     *) usage ;;
