@@ -674,7 +674,8 @@ mod uefi_bin {
         let config_str = String::from_utf8_lossy(&config_data);
         let cmdline = config_str.lines().next().unwrap_or("").trim().to_string();
 
-        // 2. Check Secure Boot status (treat missing/unreadable/malformed SecureBoot as enabled)
+        // 2. Only firmware NOT_FOUND means Secure Boot is absent. Other
+        // read errors and malformed values still require verification.
         let mut sb_name_buf = [0u16; 16];
         let sb_name = uefi::CStr16::from_str_with_buf("SecureBoot", &mut sb_name_buf).unwrap();
         let mut sb_buf = [0u8; 1];
@@ -685,6 +686,10 @@ mod uefi_bin {
         ) {
             Ok((data, _)) if data.len() == 1 && data[0] == 0 => false,
             Ok((data, _)) if data.len() == 1 && data[0] == 1 => true,
+            Err(e) if e.status() == Status::NOT_FOUND => {
+                println!("SecureBoot variable not found; booting unverified");
+                false
+            }
             Ok((data, _)) => {
                 println!(
                     "Unexpected SecureBoot value len={}; treating SecureBoot as enabled",

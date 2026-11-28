@@ -5,9 +5,11 @@
 //! - `BootCurrent` → boot entry number (u16)
 //! - `db` (Signature Database) → list of X.509 certificates with public keys and SANs
 
+use std::ffi::CString;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::Path;
 
 use base64::Engine;
@@ -89,16 +91,56 @@ pub fn read_efi_var_file(path: &Path) -> io::Result<Vec<u8>> {
     Ok(data[4..].to_vec())
 }
 
-/// Read SecureBoot EFI variable. Returns 0 (disabled) or 1 (enabled).
+/// Read SecureBoot EFI variable. Returns 0 (disabled or absent) or 1 (enabled).
 pub fn read_secure_boot(base_path: &str) -> io::Result<u8> {
-    let payload = read_efi_var("SecureBoot", base_path)?;
-    if payload.is_empty() {
-        return Err(io::Error::new(
+    let name = format!("SecureBoot-{}", EFI_GLOBAL_GUID);
+    let mut file = match fs::File::open(Path::new(base_path).join(&name)) {
+        Ok(file) => file,
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+            // A missing pathname alone cannot distinguish unsupported Secure
+            // Boot from an unavailable efivarfs. Verify the store and retry
+            // relative to its open directory so the lookup uses that mount.
+            let dir = fs::File::open(base_path)?;
+            let mut sfs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+            if unsafe { libc::fstatfs(dir.as_raw_fd(), sfs.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            const EFIVARFS_MAGIC: u32 = 0xde5e_81e4;
+            if unsafe { sfs.assume_init() }.f_type as u32 != EFIVARFS_MAGIC
+                || !fs::metadata("/sys/firmware/efi")?.is_dir()
+            {
+                return Err(e);
+            }
+            let name = CString::new(name).expect("fixed EFI variable name");
+            let fd = unsafe {
+                libc::openat(
+                    dir.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                )
+            };
+            if fd < 0 {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::ENOENT) {
+                    eprintln!("initos: EFI SecureBoot variable not found; treating it as disabled");
+                    return Ok(0);
+                }
+                return Err(e);
+            }
+            unsafe { fs::File::from_raw_fd(fd) }
+        }
+        Err(e) => return Err(e),
+    };
+    // A read error on an existing variable (even ENOENT) is not absence.
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)?;
+    match data.as_slice() {
+        [_, _, _, _, value @ (0 | 1)] => Ok(*value),
+        _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "SecureBoot payload is empty",
-        ));
+            "SecureBoot must contain a four-byte attribute header and a single byte of 0 or 1",
+        )),
     }
-    Ok(payload[0])
 }
 
 /// Read BootCurrent EFI variable. Returns the boot entry number.
@@ -555,27 +597,45 @@ mod tests {
     }
 
     #[test]
-    fn test_efi_secure_boot_value_zero() {
-        // Construct a synthetic SecureBoot variable with value 0
-        let data = [0x06, 0x00, 0x00, 0x00, 0x00]; // attrs=6, value=0
+    fn test_efi_secure_boot_off_and_on() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir
             .path()
             .join("SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c");
-        std::fs::write(&path, &data).unwrap();
-        let val = read_secure_boot(dir.path().to_str().unwrap()).unwrap();
-        assert_eq!(val, 0);
+        for value in [0, 1] {
+            fs::write(&path, [6, 0, 0, 0, value]).unwrap();
+            assert_eq!(
+                read_secure_boot(dir.path().to_str().unwrap()).unwrap(),
+                value
+            );
+        }
     }
 
     #[test]
-    fn test_efi_var_too_short() {
+    fn test_efi_secure_boot_malformed() {
         let dir = tempfile::tempdir().unwrap();
         let var_path = dir
             .path()
             .join("SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c");
-        std::fs::write(&var_path, &[0x01, 0x02]).unwrap(); // only 2 bytes
-        let result = read_secure_boot(dir.path().to_str().unwrap());
-        assert!(result.is_err());
+        for data in [
+            &[6, 0][..],
+            &[6, 0, 0, 0],
+            &[6, 0, 0, 0, 2],
+            &[6, 0, 0, 0, 0, 1],
+        ] {
+            fs::write(&var_path, data).unwrap();
+            let err = read_secure_boot(dir.path().to_str().unwrap()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn test_efi_secure_boot_missing_without_efivarfs_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in [dir.path().to_owned(), dir.path().join("unmounted")] {
+            let err = read_secure_boot(path.to_str().unwrap()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        }
     }
 
     #[test]

@@ -361,7 +361,7 @@ fn mount_os_store_images(
 pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
     boot_log::enable();
     // None  = EFI SecureBoot state could not be read (hard fail, no dev fallback)
-    // Some(false) = SecureBoot explicitly disabled (dev initrd fallback applies)
+    // Some(false) = SecureBoot disabled or absent (dev initrd fallback applies)
     // Some(true)  = SecureBoot enabled (verified mode, hard fail on errors)
     let verified_boot_mode: std::cell::Cell<Option<bool>> = std::cell::Cell::new(None);
 
@@ -1406,11 +1406,8 @@ fn select_init(
     })
 }
 
-/// Check EFI SecureBoot strictly: fails hard if the EFI SecureBoot variable
-/// cannot be read. Used by the PID 1 boot path: a missing/unreadable SecureBoot
-/// variable is treated as a configuration error rather than silently falling
-/// back to development mode. When the variable is present and reports SecureBoot
-/// disabled, development mode is used (with the existing dev-initrd fallback).
+/// Use development mode only when EFI SecureBoot is disabled or genuinely absent.
+/// An unavailable EFI variable store or an invalid value is still a boot error.
 pub fn detect_verified_boot_strict() -> Result<bool, Box<dyn std::error::Error>> {
     let base_path =
         env::var("INITOS_EFI_PATH").unwrap_or_else(|_| "/sys/firmware/efi/efivars".to_string());
