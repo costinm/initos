@@ -4,7 +4,7 @@
 
 0. [Build unsigned inputs from source](docs/0-build.md)
 1. [Sign a boot release](docs/1-sign.md)
-2. [Install InitOS boot](docs/2-boot-install.md) or [upgrade an existing host](docs/2-boot-upgrade.md)
+2. [Install InitOS boot](docs/2-boot-install.md), [pull an OCI upgrade](docs/2-boot-upgrade-oci.md), or [push an upgrade over SSH](docs/2-boot-upgrade.md)
 3. [Install or upgrade native NixOS](docs/3-root-nixos.md) *(optional example)*
 4. [Install user profiles](docs/4-user-profiles.md) *(optional example)*
 

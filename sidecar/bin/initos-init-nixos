@@ -19,7 +19,7 @@ if [ "${INITOS_MESH:-0}" = 1 ]; then
     export MESH_SCHEMA_DIR=/mnt/initos/opt/dmesh/etc/schemas
     legacy_console=/home/system/etc/mesh-init/initos-console.toml
     if [ -e "$legacy_console" ] || [ -L "$legacy_console" ]; then
-        echo "initos: legacy initos-console.toml conflicts with signed init-console.toml" >&2
+        echo "initos: legacy initos-console.toml requires review before booting mesh-init" >&2
         exit 1
     fi
     exec /mnt/initos/opt/ssh-mesh/bin/mesh-init

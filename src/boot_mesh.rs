@@ -43,7 +43,7 @@ fn prepare_with(root: &Path, own_logs: impl FnOnce(&Path) -> io::Result<()>) -> 
         fs::create_dir_all(path)?;
     }
     own_logs(&under(root, LOGS))?;
-    for name in ["init-console.toml", "ssh-mesh.toml", "lmesh.toml", "init-host-hook.toml"] {
+    for name in ["ssh-mesh.toml", "lmesh.toml", "init-host-hook.toml"] {
         if !under(root, DEFAULTS).join(name).is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -56,11 +56,10 @@ fn prepare_with(root: &Path, own_logs: impl FnOnce(&Path) -> io::Result<()>) -> 
 }
 
 fn reject_console_collision(config: &Path) -> io::Result<()> {
-    // The signed layer always supplies init-console. A legacy second identity
-    // must be reviewed, even when there is no operator init-console override.
+    // Legacy unit names still require an explicit operator review.
     if fs::symlink_metadata(config.join("initos-console.toml")).is_ok() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput,
-            "signed init-console.toml conflicts with legacy initos-console.toml; review and retain the init-console identity (no files migrated)"));
+            "legacy initos-console.toml requires review before booting mesh-init (no files migrated)"));
     }
     Ok(())
 }
@@ -90,7 +89,7 @@ mod tests {
         // allowed to race for the tty. Count dangling operator links too.
         std::os::unix::fs::symlink("/missing", config.join("initos-console.toml")).unwrap();
         let error = reject_console_collision(&config).unwrap_err();
-        assert!(error.to_string().contains("conflicts with legacy"));
+        assert!(error.to_string().contains("requires review"));
         assert_eq!(fs::read_link(config.join("initos-console.toml")).unwrap(), Path::new("/missing"));
         fs::remove_file(config.join("init-console.toml")).unwrap();
         assert!(reject_console_collision(&config).is_err());
@@ -110,7 +109,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let defaults = under(dir.path(), DEFAULTS);
         fs::create_dir_all(&defaults).unwrap();
-        for name in ["init-console.toml", "ssh-mesh.toml", "lmesh.toml", "init-host-hook.toml"] {
+        for name in ["ssh-mesh.toml", "lmesh.toml", "init-host-hook.toml"] {
             fs::write(defaults.join(name), "signed").unwrap();
         }
         let config = under(dir.path(), "/home/system/etc/mesh-init");

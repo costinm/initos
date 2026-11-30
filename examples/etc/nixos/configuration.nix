@@ -122,12 +122,6 @@ in
     };
   };
 
-  # The signed console authenticates as root, then drops to UID 1000.
-  # Keep competing gettys masked; recovery is via mesh SSH or PID1 rescue.
-  systemd.units."getty@.service".enable = lib.mkForce false;
-  systemd.units."serial-getty@.service".enable = lib.mkForce false;
-  systemd.units."console-getty.service".enable = lib.mkForce false;
-
   services.logind.settings.Login = {
     HandleLidSwitch = "ignore";
   };

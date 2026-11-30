@@ -27,7 +27,7 @@ from pathlib import Path
 import sys, tomllib
 p = Path(sys.argv[1])
 assert sorted(f.name for f in p.glob("*.toml")) == [
-    "init-console.toml", "init-host-hook.toml", "lmesh.toml", "ssh-mesh.toml",
+    "init-host-hook.toml", "lmesh.toml", "ssh-mesh.toml",
 ]
 for f in p.glob("*.toml"):
     tomllib.loads(f.read_text())

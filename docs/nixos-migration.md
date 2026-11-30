@@ -122,8 +122,25 @@ mkdir -p "$ROOT/etc/NetworkManager"
 cp -a /etc/NetworkManager/system-connections "$ROOT/etc/NetworkManager/"
 ```
 
-Copy only files that exist and apply to the new root. Check authorized
+For password login, copy `/etc/shadow` with the matching `/etc/passwd`
+and `/etc/group`, or initialize the user’s password. Check authorized
 keys separately. Leave the legacy system profile unchanged.
+
+If you missed the password setup, press `r` for recovery and authenticate
+with the STATE password. After the target root has activated at least
+once, set a separate login password inside that root:
+
+```sh
+ROOT=/z/c/roots/ROOTA
+PROFILE=/nix/var/nix/profiles/system
+mount --bind /z/c/nix "$ROOT/nix"
+mount --bind /dev "$ROOT/dev"
+chroot "$ROOT" "$PROFILE/sw/bin/passwd" system
+umount "$ROOT/dev"
+umount "$ROOT/nix"
+```
+
+Use that root’s named profile if it has one.
 
 ## 5. Test boots
 

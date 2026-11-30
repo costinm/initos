@@ -37,7 +37,16 @@ stay available under `/mnt/initos/opt`. Each distro keeps its own `/var`.
 
 ## Console login
 
-Standalone mesh-init prompts for the STATE password. On systemd roots,
-the managed InitOS console exits by default; leave the distro's getty
-enabled. To use `initos-login` instead, put `initos-login` in
-`/z/c/initos/console.cfg` and mask the getty for that VT.
+NixOS uses `agetty`. It starts on `tty1` by default without a display
+manager; logind can start more on demand, typically `tty1`–`tty6`.
+Serial consoles are separate. See the actual assignments with:
+
+```sh
+systemctl list-units --all 'getty@*' 'autovt@*' 'serial-getty@*'
+```
+
+Choose a separate VT for an optional passwordless lock-screen service
+(for example, `tty8`). If using a VT within logind’s allocated range,
+reserve it by masking only that VT’s `getty@` and `autovt@` instances.
+Configure the service’s VT explicitly. Standalone mesh-init ships no
+local user login; `r` still opens authenticated root recovery.

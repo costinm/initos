@@ -1,67 +1,26 @@
-# Upgrade InitOS boot
+# Push an InitOS boot upgrade over SSH
 
 This guide assumes an existing installation with STATE mounted at `/z`,
 EFI partitions `101` and `102`, and `efibootmgr` on the host. For a new disk,
 see [fresh installation](2-boot-install.md). Use a release signed by a key
 enrolled on the target.
 
-Use [rsync to copy the packed release](#upgrade-from-a-copied-release) or
-[use an available OCI release](#upgrade-a-running-host-from-oci). See
-[OCI publication](oci-images.md#publish-the-exported-release) to publish one.
-Both paths end with the same [EFI partition write](#write-the-prepared-slot).
-
-## Get the installer tools
-
-If `/mnt/initos/opt/initos/bin/setup-initos-host` already supports
-`prepare_oci`, set `TOOLS=/mnt/initos/opt/initos` and skip the download.
-Fetch a bundle when you need newer tools than the booted slot provides.
-
-As root, set `SIGNER_IMAGE` to an independently trusted signer image
-**by digest** that includes `initos-installer.tar.gz`. Use the host’s
-existing `regctl` and registry configuration. Extract into a fresh
-directory. Set `TOOLS` to the absolute path you want to use, for example
-`/z/initos/installer/tools-<version>`.
-
-```sh
-mkdir -p "$(dirname "$TOOLS")"
-mkdir "$TOOLS"
-regctl image get-file "$SIGNER_IMAGE" /initos-installer.tar.gz "$TOOLS/installer.tar.gz"
-tar -xzf "$TOOLS/installer.tar.gz" -C "$TOOLS"
-```
-
-You can also copy an already-extracted, trusted bundle from another
-machine: `rsync -a "$SOURCE_TOOLS/" "root@$HOST:$TOOLS/"`. Use the
-destination path as `TOOLS` on the target.
-
-## Upgrade a running host from OCI
-
-On the target as root, set `REF` to the signed release tag. The installer
-verifies it using the enrolled UEFI `db` and follows `/z/initos/next`.
-If the firmware objects are already present, it skips the firmware download.
-Otherwise it fetches missing layers, reusing layers recorded by earlier
-successful OCI upgrades.
-
-```sh
-"$TOOLS/bin/setup-initos-host" prepare_oci "$REF"
-```
+Run the copy from the control plane or signer. To pull from a registry on
+the host instead, see [Upgrade from OCI](2-boot-upgrade-oci.md).
 
 ## Upgrade from a copied release
 
-After [building and packing locally](1-sign.md#build-and-sign-locally-for-development),
-sync only missing CAS objects directly into `/z/initos/boot-cfs/objects/` and
-transfer the slot manifest and tools over trusted SSH. Set `HOST` to the target
-and `TOOLS` to a fresh absolute staging path on that host (for example
-`/z/initos/tmp-tools`).
+Use the latest compatible [packed signed release](1-sign.md) and its matching
+tools. Set `HOST` to the target’s root SSH alias, `PACKED` and `SIGNER` to the
+local outputs, and `TOOLS` to a fresh path on the target:
 
 ```sh
-ssh "root@$HOST" "mkdir -p /z/initos/boot-cfs/objects '$TOOLS/bin'"
-rsync -aO --no-owner --no-group --ignore-existing \
-  target/packed/img/composefs/objects/ "root@$HOST:/z/initos/boot-cfs/objects/"
-rsync -aO --no-owner --no-group \
-  target/packed/img/slot.links "root@$HOST:$TOOLS/slot.links"
-rsync -aO --no-owner --no-group \
-  target/nix/signer/bin/initos-installer target/nix/signer/bin/initos \
-  "root@$HOST:$TOOLS/bin/"
+TOOLS=/z/initos/tmp-tools
+ssh "$HOST" "mkdir -p /z/initos/boot-cfs/objects '$TOOLS/bin'"
+rsync -aO --ignore-existing --partial-dir=.rsync-partial \
+  "$PACKED/img/composefs/objects/" "$HOST:/z/initos/boot-cfs/objects/"
+rsync -a "$PACKED/img/slot.links" "$HOST:$TOOLS/slot.links"
+rsync -a "$SIGNER/bin/initos-installer" "$SIGNER/bin/initos" "$HOST:$TOOLS/bin/"
 ```
 
 On the target as root, link the inactive slot from the manifest and enable
@@ -71,14 +30,6 @@ fs-verity on any newly transferred CAS objects:
 bash "$TOOLS/bin/initos-installer" prepare-slot /z/initos --manifest "$TOOLS/slot.links" --yes
 "$TOOLS/bin/initos" verity-enable /z/initos/boot-cfs/objects
 ```
-
-The same direct-CAS transfer (`rsync -aO --no-owner --no-group --ignore-existing`)
-followed by `initos verity-enable <STORE>/objects` works for immutable OS and
-profile composefs stores under `/z/composefs/objects`. `verity-enable` records a
-`v2` stat snapshot of the `256` bucket directories (`ino`, `ctime`, `mtime`,
-`size`) in `<STORE>/.verity-ready`, skipping unchanged buckets automatically while
-verifying newly added or modified buckets even if `mtime` is older; pass `--full`
-to re-audit all buckets.
 
 ## Write the prepared slot
 

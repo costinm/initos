@@ -77,7 +77,7 @@ regctl image copy "ocidir://$OCI_LAYOUT:release" "$REGISTRY:$TAG"
 ```
 
 Give the operator `REGISTRY:TAG` for [first install](2-boot-install.md#prepare-slot-101-from-oci)
-or [upgrade](2-boot-upgrade.md#upgrade-a-running-host-from-oci).
+or [upgrade](2-boot-upgrade-oci.md).
 
 ### Publish with incremental firmware
 

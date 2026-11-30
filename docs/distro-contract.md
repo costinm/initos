@@ -82,7 +82,7 @@ Stock container images (e.g., `debian:trixie-slim` or a NixOS `toplevel` closure
 Operators choose per image whether distro systemd or InitOS/`mesh-init` + BusyBox owns hardware and login policy:
 
 - **Modules & devices**: keep distro `systemd-udevd` + `systemd-modules-load`, **or** mask host/module units (`systemd-modules-load`, `kmod-static-nodes`, `systemd-remount-fs`, `systemd-fsck*`, `systemd-boot-update`, `systemd-cryptsetup*`) and handle coldplug/hotplug via BusyBox (`modalias`, `mdev`, `/dev/fd` links).
-- **Console login**: install `agetty` in the image, **or** enable `mesh-init` with `init-console.toml` (`initos-login --user 1000`).
+- **Console login**: use the distro’s `agetty` or configure a separate console service. Standalone mesh-init has no default user login; `r` opens InitOS root recovery.
 - **Networking**: use `mesh-init` + `lmesh` (including IPv6 / Wi-Fi mesh discovery) **or** distro-native networking (`NetworkManager`, `systemd-networkd`, `ifupdown`). Detailed networking remains a separate design topic.
 - **Wayland & Desktop UI**: primary UI targets are lightweight Wayland compositors (`labwc`, `sway`) requiring DRM/input modules, seat access (`seatd` or `systemd-logind`), and Mesa/PipeWire. Full GNOME works when the image retains `systemd`, `systemd-logind`, `systemd-udevd` (for `libudev` seat/input/`uaccess` tags), and `dbus`.
 

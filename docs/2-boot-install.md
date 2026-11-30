@@ -40,10 +40,29 @@ podman run --rm --network=none --entrypoint /bin/cat "$SIGNER_IMAGE" \
   /opt/initos/bin/initos-installer > "$INSTALLER"
 ```
 
-Without Podman, use the download and extraction commands from
-[Get the installer tools](2-boot-upgrade.md#get-the-installer-tools),
-with `TOOLS` set to a fresh path in the live environment, such as
-`/tmp/initos-tools`. Set `INSTALLER="$TOOLS/bin/initos-installer"`.
+Without Podman, [get the installer tools](#get-the-installer-tools).
+
+### Get the installer tools
+
+Set `SIGNER_IMAGE` to a trusted tools image by digest, `REF` to the signed
+release, and `TOOLS` to a fresh absolute path:
+
+```sh
+mkdir -p "$TOOLS"
+regctl image get-file "$SIGNER_IMAGE" /initos-installer.tar.gz "$TOOLS/installer.tar.gz"
+tar -xzf "$TOOLS/installer.tar.gz" -C "$TOOLS"
+INSTALLER="$TOOLS/bin/initos-installer"
+```
+
+For an existing disk with an incompatible updater, skip partition creation.
+Use the new tools to [prepare the inactive slot](2-boot-upgrade.md#write-the-prepared-slot):
+
+```sh
+"$TOOLS/bin/setup-initos-host" prepare_oci "$REF"
+```
+
+Write the printed image to the matching inactive ESP, then
+[boot it once](2-boot-upgrade.md#boot-the-new-slot-once).
 
 ## Create the three partitions
 

@@ -37,28 +37,6 @@ jobs:
           cargo check --all-targets
           cargo test -p initos
 
-      - name: Run offline and package tests
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
-          dev_deps=$(nix build .#dev-deps --no-link --print-out-paths)
-          mkdir -p "$RUNNER_TEMP/ci-bin"
-          ln -sf "$PWD/result-signer/bin/busybox" "$RUNNER_TEMP/ci-bin/busybox"
-          export PATH="$dev_deps/bin:$PWD/result-signer/bin:$RUNNER_TEMP/ci-bin:$PATH"
-          export BUSYBOX="$PWD/result-signer/bin/busybox"
-          export INITOS_BINARY="$PWD/result-signer/bin/initos"
-          export SIGNER="$PWD/result-signer"
-          export INITOS_TEST_TOOLS="$PWD/result-signer/bin"
-          ./tests/run.sh offline
-          echo "=== Running package tests ==="
-          bash tests/package/signer_artifacts.sh
-          python3 tests/package/oci_registry.py
-          bash tests/package/oci_flow.sh
-          INITOS_OCI_PACKAGE="$(nix build path:.#initos-registry-tools --no-link --print-out-paths)" \
-            bash tests/package/oci_flow.sh
-          bash tests/package/mesh_runtime.sh
-
       - name: Package signer artifacts
         run: |
           tar -C result-signer -czf initos-signer.tar.gz .

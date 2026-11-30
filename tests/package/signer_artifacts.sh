@@ -43,8 +43,7 @@ binary_package() {
     readelf -h "$login" >/dev/null
     cmp "$signer/bin/initos-login" "$login"
     [[ ! -e "$work/sidecar/opt/initos/share/mesh-init/defaults/initos-console.toml" ]]
-    cmp "$root/sidecar/share/mesh-init/defaults/init-console.toml" \
-        "$work/sidecar/opt/initos/share/mesh-init/defaults/init-console.toml"
+    [[ ! -e "$work/sidecar/opt/initos/share/mesh-init/defaults/init-console.toml" ]]
     if "$login" boot >"$work/output" 2>&1; then
         echo "FAIL: login accepted boot dispatch" >&2; exit 1
     fi

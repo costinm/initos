@@ -72,7 +72,9 @@ NixOS still owns it, use a [separate profile](multiple-roots.md).
 )
 ```
 
-Boot `ROOTA` and verify access. If you use
+For console password login, preserve `/etc/shadow` when migrating or
+[set a password from recovery](nixos-migration.md#4-stage-the-nixos-roots)
+after the first activation. Boot `ROOTA` and verify access. If you use
 `mesh-init.service`, enable it in your flake or during offline root setup;
 InitOS does not install systemd units at boot.
 

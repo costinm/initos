@@ -70,7 +70,7 @@ conf = (examples_root / "etc/nixos/configuration.nix").read_text()
 assert "systemd.services.initos-console" not in conf
 assert "systemd.services.initos-oneshot" not in conf
 for name in ("getty@.service", "serial-getty@.service", "console-getty.service"):
-    assert f'systemd.units."{name}".enable = lib.mkForce false' in conf
+    assert f'systemd.units."{name}".enable = lib.mkForce false' not in conf
 assert "/mnt/initos/opt/initos/lib/systemd/system/mesh-init.service" in conf
 
 with tempfile.TemporaryDirectory(prefix="initos-mesh-", dir=work_dir) as directory:

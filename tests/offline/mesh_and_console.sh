@@ -13,13 +13,8 @@ root = Path(sys.argv[1])
 defaults = root / "sidecar/share/mesh-init/defaults"
 def service(name):
     return tomllib.loads((defaults / name).read_text())["Service"]
-normal = service("init-console.toml")
+assert not (defaults / "init-console.toml").exists()
 assert not (defaults / "initos-console.toml").exists()
-assert normal["ExecStart"] == "initos-login --user 1000"
-assert normal["User"] == normal["Group"] == "0"
-for item in [normal]:
-    assert item["Type"] == "exec"
-    assert item["Restart"] == "always" and item["RestartSec"] == "2s"
 hook = service("init-host-hook.toml")
 assert hook["Type"] == "oneshot"
 assert hook["ExecStart"] == "initos-boot-hook"
