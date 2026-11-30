@@ -5,9 +5,9 @@ EFI partitions `101` and `102`, and `efibootmgr` on the host. For a new disk,
 see [fresh installation](2-boot-install.md). Use a release signed by a key
 enrolled on the target.
 
-For development, [copy the packed release with rsync](#upgrade-from-a-copied-release).
-For a release, test the [OCI path](#upgrade-a-running-host-from-oci) in QEMU
-and on a canary before rolling out the same release to the fleet.
+Use [rsync to copy the packed release](#upgrade-from-a-copied-release) or
+[use an available OCI release](#upgrade-a-running-host-from-oci). See
+[OCI publication](oci-images.md#publish-the-exported-release) to publish one.
 Both paths end with the same [EFI partition write](#write-the-prepared-slot).
 
 ## Get the installer tools
@@ -107,3 +107,21 @@ systemctl reboot
 After reconnecting, verify `BootCurrent`, host slots, and mesh supervisor health
 on the target with `setup-initos-host host_status` and
 `setup-initos-host mesh_status`.
+
+## Promote canary to stable
+
+On long-running hosts, keep **101 stable** and **102 canary**, with stable
+first in `BootOrder`. Test each new canary with `BootNext`, not a permanent
+order change. Once 102 is tested and running, clone it to the unmounted
+slot 101 ESP (`ESP101`); this copies both the STATE slot and EFI image:
+
+```sh
+efibootmgr -v
+bash "$TOOLS/bin/initos-installer" install-slot /z 101 "$ESP101" \
+  --clone-slot /z/initos/102 --yes
+efibootmgr -o 0101,0102
+```
+
+Use the actual firmware entry IDs if they differ. Before installing the
+next canary, reboot into 101 and confirm `BootCurrent` points there. Then
+102 is safe to overwrite. On development hosts, alternate slots instead.

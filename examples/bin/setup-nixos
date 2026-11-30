@@ -364,14 +364,19 @@ store = local"
 
 # Reuse is identity-only, never a partial-install resume or generation update.
 reapply_local_etc() {
-    local root="$1" system="$2" profile="$3" identity current pid1 mounts
+    local root="$1" system="$2" profile="$3" identity current pid1 mounts selector
+    selector="/z/c/initos/etc/nixos-profiles/${root##*/}"
+    if [ ! -e "$selector" ] && [ ! -L "$selector" ]; then
+        [ -d "$root/etc/initos" ] && [ ! -L "$root/etc/initos" ] || return 1
+        selector="$root/etc/initos/nixos-profile"
+    else
+        [ "$(realpath -e "$(dirname "$selector")")" = "$(dirname "$selector")" ] || return 1
+    fi
     [ "$(realpath -e -- "$root")" = "$root" ] &&
         [ -d "$root/etc" ] && [ ! -L "$root/etc" ] &&
-        [ -d "$root/etc/initos" ] && [ ! -L "$root/etc/initos" ] &&
-        [ -f "$root/etc/initos/nixos-profile" ] &&
-        [ ! -L "$root/etc/initos/nixos-profile" ] &&
+        [ -f "$selector" ] && [ ! -L "$selector" ] &&
         [ -f "$root/etc/NIXOS" ] && [ -x "$root/sbin/init" ] &&
-        [ "$(cat "$root/etc/initos/nixos-profile")" = "$profile" ] &&
+        [ "$(cat "$selector")" = "$profile" ] &&
         [ "$(readlink -e -- "$profile")" = "$system" ] || {
         echo "ERROR: existing root is unknown, incomplete, or at a different generation" >&2
         return 1
@@ -401,16 +406,19 @@ reapply_local_etc() {
 }
 
 install_root_private() {
-    local root="$1" system="$2" profile="$3"
+    local root="$1" system="$2" profile="$3" selectors=/z/c/initos/etc/nixos-profiles
+    mkdir -p "$selectors"
+    [ "$(realpath -e "$selectors")" = "$selectors" ] || return 1
+    [ ! -e "$selectors/${root##*/}" ] && [ ! -L "$selectors/${root##*/}" ] || return 1
     mkdir -m 755 -- "$root" || return 1
-    mkdir -p "$root"/{nix,run,proc,sys,dev,etc/initos,bin,var}
+    mkdir -p "$root"/{nix,run,proc,sys,dev,etc,bin,opt,var}
     ln -s /run "$root/var/run"
     ln -s "$system/sw/bin/sh" "$root/bin/sh"
     touch "$root/etc/NIXOS"
     # Register an ordinary GC-rooted profile before activation, retaining it
     # and the partial root on failure for inspection (never automatic deletion).
     nix-env --profile "$profile" --set "$system"
-    printf '%s\n' "$profile" > "$root/etc/initos/nixos-profile"
+    printf '%s\n' "$profile" > "$selectors/${root##*/}"
     system=$(readlink -e -- "$profile")
     mount --rbind /nix "$root/nix"
     mount -t tmpfs -o mode=755 tmpfs "$root/run"

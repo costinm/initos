@@ -523,7 +523,7 @@ sign-boot() (
 )
 
 # Produce signed boot files only; composefs packaging belongs to initos-oci pack.
-_artifacts_build() {
+_artifacts_build() (
     local output_dir="${1:?Usage: sign-boot <output_dir> [kernel_dir] [artifact_dir]}"
     mkdir -p "${output_dir}"
     [ -z "$(find "${output_dir}" -mindepth 1 -maxdepth 1 -print -quit)" ] || {
@@ -652,6 +652,7 @@ _artifacts_build() {
     # emitted artifact set.
     local boot_stage
     boot_stage=$(mktemp -d "${output_dir}/.boot.XXXXXXXX")
+    trap 'rm -rf -- "${boot_stage}"' EXIT
     mkdir -p "${boot_stage}/EFI/BOOT"
 
     cp "${artifact_dir}/img/initrd.img" "${boot_stage}/EFI/BOOT/initrd.img"
@@ -661,8 +662,7 @@ _artifacts_build() {
     build_boot_initos_signed "${boot_stage}" "${output_dir}" "${sec_dir}" || return 1
     image "${output_dir}/img" boot-initos-signed.vfat || return 1
 
-    rm -rf "${boot_stage}"
-}
+)
 
 _host_runtime_nix() {
     local nix_bin="/result/bin/nix"
@@ -941,14 +941,16 @@ LIMINECFG
     rm -rf "${boot_path}"
 }
 
-build_boot_initos_signed() {
+build_boot_initos_signed() (
     local artifact_dir="${1:?Usage: build_boot_initos_signed <artifact_dir> <output_dir> [secrets_dir]}"
     local output_dir="${2:?Usage: build_boot_initos_signed <artifact_dir> <output_dir> [secrets_dir]}"
     local sec_dir="${3:-${SECRETS:-/var/run/secrets/uefi-keys}}"
     
     local SECRETS="${sec_dir}"
 
-    local boot_path=$(mktemp -d "${output_dir}/.efi.XXXXXXXX")
+    local boot_path
+    boot_path=$(mktemp -d "${output_dir}/.efi.XXXXXXXX")
+    trap 'rm -rf -- "${boot_path}"' EXIT
     
     echo "=== Building initos-signed boot ==="
 
@@ -997,8 +999,7 @@ build_boot_initos_signed() {
 
     mkdir -p "${output_dir}/img"
     _build_fat_image "${boot_path}" "${output_dir}/img/boot-initos-signed.vfat" "INITOSB"
-    rm -rf "${boot_path}"
-}
+)
 
 show_help() {
     echo "sign.sh — Initos signing and image generation tool"

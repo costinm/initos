@@ -11,15 +11,41 @@ fn resolve_login_exe() -> std::path::PathBuf {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
     if std::process::id() == 1 {
+        if args == ["--recovery-shell"] {
+            if let Err(error) = initos::login::recovery_shell() {
+                eprintln!("initos-login: {error}");
+            }
+            unsafe {
+                libc::sync();
+                libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
+            }
+            recovery_pid1(&[]);
+        }
         // Keep PID 1 alive across EOF, authentication errors and shell exit.
         // Children re-enter the same authenticator, never a bare shell.
         recovery_pid1(&args);
     }
+    if args.first().is_some_and(|arg| arg == "--managed") {
+        let init = std::fs::read_to_string("/proc/1/comm").unwrap_or_default();
+        let config = std::fs::read_to_string("/z/c/initos/console.cfg").unwrap_or_default();
+        if !managed_console_enabled(&init, &config) {
+            return;
+        }
+        args.remove(0);
+    }
     if let Err(error) = initos::login::console_login_args(&args) {
         eprintln!("initos-login: {error}");
         std::process::exit(1);
+    }
+}
+
+fn managed_console_enabled(init: &str, config: &str) -> bool {
+    match init.trim() {
+        "mesh-init" => true,
+        "systemd" => config.trim() == "initos-login",
+        _ => false,
     }
 }
 
@@ -78,6 +104,15 @@ fn recovery_pid1(args: &[String]) -> ! {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn managed_console_defaults_to_the_distro_login() {
+        assert!(super::managed_console_enabled("mesh-init\n", ""));
+        assert!(super::managed_console_enabled("systemd\n", "initos-login\n"));
+        assert!(!super::managed_console_enabled("systemd", ""));
+        assert!(!super::managed_console_enabled("systemd", "agetty"));
+        assert!(!super::managed_console_enabled("other", "initos-login"));
+    }
+
     #[test]
     fn resolve_login_exe_prefers_current_exe() {
         assert_eq!(super::resolve_login_exe(), std::env::current_exe().unwrap());

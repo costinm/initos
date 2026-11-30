@@ -20,6 +20,7 @@
 
       packages.${system} = rec {
         nixos-root = self.nixosConfigurations.initos.config.system.build.toplevel;
+        root-tools = import ./profiles/root { pkgs = nixpkgs.legacyPackages.${system}; };
         default = nixos-root;
       };
     };

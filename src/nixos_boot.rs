@@ -10,12 +10,22 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+const DEFAULT_PROFILE: &str = "/nix/var/nix/profiles/system";
+const PROFILE_FILE: &str = "/etc/initos/nixos-profile";
+
+pub(crate) fn state_config(roots: &Path) -> Option<PathBuf> {
+    Some(roots.parent()?.join("initos/etc"))
+}
+
 fn profile_path(value: &str) -> io::Result<PathBuf> {
     let value = value.trim_end_matches('\n');
-    let prefix = "/nix/var/nix/profiles/initos/";
+    if value == DEFAULT_PROFILE {
+        return Ok(PathBuf::from(value));
+    }
     let name = value
-        .strip_prefix(prefix)
-        .ok_or_else(|| invalid("expected per-root initos profile"))?;
+        .strip_prefix("/nix/var/nix/profiles/system-profiles/")
+        .or_else(|| value.strip_prefix("/nix/var/nix/profiles/initos/"))
+        .ok_or_else(|| invalid("expected standard or named NixOS profile"))?;
     if name.is_empty()
         || !name
             .bytes()
@@ -26,6 +36,40 @@ fn profile_path(value: &str) -> io::Result<PathBuf> {
         return Err(invalid("invalid per-root profile name"));
     }
     Ok(PathBuf::from(value))
+}
+
+fn root_profile(root: &Path, config: Option<&Path>, name: Option<&str>) -> io::Result<PathBuf> {
+    use crate::boot::boot_handoff::resolve;
+
+    if let (Some(config), Some(name)) = (config, name) {
+        if name.is_empty() || name.starts_with('.') || name.contains('/')
+            || name.chars().any(char::is_control)
+        {
+            return Err(invalid("invalid NixOS root name"));
+        }
+        let selector = config.join("nixos-profiles").join(name);
+        match fs::symlink_metadata(&selector) {
+            Ok(metadata) if metadata.is_file() => return profile_path(&fs::read_to_string(selector)?),
+            Ok(_) => return Err(invalid("NixOS profile selector must be a regular file")),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    // Resolve the parent separately so a dangling explicit selector is an
+    // error, not a request to boot a different profile.
+    let policy = resolve(root, "/etc/initos")?.join("nixos-profile");
+    match fs::symlink_metadata(policy) {
+        Ok(_) => profile_path(&fs::read_to_string(resolve(root, PROFILE_FILE)?)?),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if resolve(root, "/etc/NIXOS")?.is_file() {
+                Ok(PathBuf::from(DEFAULT_PROFILE))
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn generation(name: &str, profile: &str) -> Option<u64> {
@@ -243,13 +287,23 @@ fn entries_at(profile: &Path, store: &Path, mounted_store: &Path) -> io::Result<
 
 pub(crate) const SELECTED_SYSTEM: &str = "INITOS_NIXOS_SYSTEM";
 
-/// Snapshot an opted-in root against the same shared store it receives at boot.
+fn root_entries(root: &Path, nix: &Path) -> io::Result<Vec<Entry>> {
+    let config = root.parent().and_then(state_config);
+    let profile = root_profile(root, config.as_deref(), root.file_name().and_then(|name| name.to_str()))?;
+    let profile = nix.join(profile.strip_prefix("/nix").map_err(|_| invalid("invalid profile"))?);
+    entries_at(&profile, Path::new("/nix/store"), &nix.join("store"))
+}
+
+pub(crate) fn generation_for_root(root: &Path, nix: &Path, number: u64) -> io::Result<PathBuf> {
+    root_entries(root, nix)?.into_iter().find(|entry| entry.number == number)
+        .map(|entry| entry.system)
+        .ok_or_else(|| invalid("generation is not available in the root menu"))
+}
+
+/// Snapshot a NixOS root against the same shared store it receives at boot.
 /// Return immutable store paths, never profile links that can drift during input.
 pub(crate) fn menu_entries(root: &Path, nix: &Path) -> io::Result<Vec<(String, PathBuf)>> {
-    let policy = crate::boot::boot_handoff::resolve(root, "/etc/initos/nixos-profile")?;
-    let profile = profile_path(&fs::read_to_string(policy)?)?;
-    let profile = nix.join(profile.strip_prefix("/nix").map_err(|_| invalid("invalid profile"))?);
-    Ok(entries_at(&profile, Path::new("/nix/store"), &nix.join("store"))?
+    Ok(root_entries(root, nix)?
         .into_iter()
         .enumerate()
         .map(|(index, entry)| {
@@ -308,7 +362,9 @@ fn activate(system: &Path, run: &Path) -> io::Result<PathBuf> {
 /// Nothing here changes the default profile or root selection.
 pub fn boot() -> Result<(), Box<dyn std::error::Error>> {
     check_boot_privileges(std::process::id(), unsafe { libc::geteuid() })?;
-    let profile = profile_path(&fs::read_to_string("/etc/initos/nixos-profile")?)?;
+    let root = std::env::var("INITOS_ROOT").ok();
+    std::env::remove_var("INITOS_ROOT");
+    let profile = root_profile(Path::new("/"), Some(Path::new("/z/c/initos/etc")), root.as_deref())?;
     // The root menu is the only interactive wait. Explicit roots, standalone
     // launchers and unavailable consoles all take the default immediately.
     let selected = std::env::var_os(SELECTED_SYSTEM).map(PathBuf::from);
@@ -350,12 +406,36 @@ mod tests {
     }
 
     #[test]
-    fn parses_only_root_local_profiles_and_own_generation_links() {
+    fn defaults_only_for_nixos_roots_without_an_explicit_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("etc/initos")).unwrap();
+        assert!(root_profile(root, None, None).is_err());
+        fs::write(root.join("etc/NIXOS"), "").unwrap();
+        assert_eq!(root_profile(root, None, None).unwrap(), Path::new(DEFAULT_PROFILE));
+
+        let policy = root.join("etc/initos/nixos-profile");
+        symlink("missing", &policy).unwrap();
+        assert!(root_profile(root, None, None).is_err());
+        fs::remove_file(&policy).unwrap();
+        fs::write(&policy, "/nix/var/nix/profiles/system-profiles/testing\n").unwrap();
+        assert_eq!(root_profile(root, None, None).unwrap(), Path::new("/nix/var/nix/profiles/system-profiles/testing"));
+        let config = dir.path().join("config");
+        fs::create_dir_all(config.join("nixos-profiles")).unwrap();
+        fs::write(config.join("nixos-profiles/ROOTA"), DEFAULT_PROFILE).unwrap();
+        assert_eq!(root_profile(root, Some(&config), Some("ROOTA")).unwrap(), Path::new(DEFAULT_PROFILE));
+        assert!(root_profile(root, Some(&config), Some("../ROOTA")).is_err());
+    }
+
+    #[test]
+    fn parses_standard_and_named_profiles_and_own_generation_links() {
+        assert_eq!(profile_path(DEFAULT_PROFILE).unwrap(), Path::new(DEFAULT_PROFILE));
+        assert!(profile_path("/nix/var/nix/profiles/system-profiles/testing").is_ok());
         for good in ["ROOTA", "ROOT101", "arbitrary-nixos"] {
             assert!(profile_path(&format!("/nix/var/nix/profiles/initos/{good}\n")).is_ok());
         }
         for bad in [
-            "/nix/var/nix/profiles/system",
+            "/nix/var/nix/profiles/system-profiles/../system",
             "/nix/var/nix/profiles/initos/../other",
             "/nix/var/nix/profiles/initos/.",
             "/nix/var/nix/profiles/initos/a\nb",

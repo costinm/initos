@@ -1,61 +1,35 @@
-# Build and publish unsigned InitOS images
+# Build unsigned InitOS inputs
 
-Skip this step and go directly to [signing](1-sign.md#pull-the-unsigned-images)
-if you’re using the prebuilt GitHub images.
+## Choose where to build and sign
 
-## Build from GitHub without a checkout
+| Build | Sign |
+| --- | --- |
+| [Your builder](#build-the-unsigned-inputs) | [In place or on a separate signer](1-sign.md#build-and-sign-locally-for-development) |
+| GitHub Actions | [Pull the unsigned images and sign on your own signer](1-sign.md#pull-the-unsigned-images) |
+| GitHub Actions | [Sign in your fork’s workflow](1-sign.md#sign-in-github-actions) |
 
-On an x86-64 Linux builder with Nix:
+With your own signer, the private key stays on your infrastructure. With
+workflow signing, you trust GitHub Actions with the key too. If you already
+have a signed release your host trusts, go straight to [install](2-boot-install.md)
+or [upgrade](2-boot-upgrade.md).
+
+## Build the unsigned inputs
+
+Build the signer tools and host kernel on an x86-64 Linux builder:
 
 ```sh
-SOURCE=github:costinm/initos
 mkdir -p target/nix
-nix build "$SOURCE#docker-signer-tools-image" -o target/nix/signer-image
-nix build "$SOURCE#docker-kernel-artifacts-image" -o target/nix/kernel-image
+nix build path:.#initos-signer -o target/nix/signer
+nix build path:./linux#kernel-host -o target/nix/kernel
 ```
 
-To pin both builds to the same commit, set `SOURCE` to
-`github:costinm/initos/COMMIT_SHA`. For NVIDIA, build
-`#docker-kernel-artifacts-gpu-image` for the kernel image.
+Without a checkout, use `github:costinm/initos#initos-signer` and
+`github:costinm/initos?dir=linux#kernel-host`. Pin both to the same commit
+for a repeatable build. For NVIDIA, use `kernel-host-nvidia`.
 
+You can [sign in place](1-sign.md#build-and-sign-locally-for-development),
+push or pull the Nix outputs to your signer with `nix copy`, or
+[publish the unsigned images to an OCI registry](oci-images.md#publish-the-unsigned-images).
 
-## Publish the unsigned images
-
-On the builder, use Podman with your registry access already configured. Set `SIGNER_IMAGE`
-and `KERNEL_IMAGE` to your destination references, for example
-`registry.example/team/initos-signer:BUILD_TAG` and
-`registry.example/team/initos-kernel-artifacts:BUILD_TAG`. Load the archives:
-
-```sh
-gzip -dc target/nix/signer-image | podman load
-gzip -dc target/nix/kernel-image | podman load
-```
-
-Tag and push the images. For NVIDIA, the loaded kernel tag is `latest-gpu`.
-
-```sh
-podman tag initos-signer-tools:latest "$SIGNER_IMAGE"
-podman tag initos-kernel-artifacts:latest "$KERNEL_IMAGE"
-podman push "$SIGNER_IMAGE"
-podman push "$KERNEL_IMAGE"
-```
-
-Give the signer those two image references.
-
-On GitHub, **InitOS Signer Build** publishes the signer image, **Host Kernel
-Build** publishes the CPU kernel and firmware when `linux/` changes, and
-**GPU Kernel Build** publishes the NVIDIA image on its schedule or on
-request. **InitOS Boot E2E** tests the latest published CPU and signer
-images on request, without rebuilding either.
-
-See [OCI image names](oci-images.md) for the stable tags. GitHub also
-publishes commit tags for pinning a particular build.
-
-## Build from local sources
-
-If you checked out the sources or want to include local changes, run the
-same commands from the repository root with `SOURCE=path:.` in the first
-line. If building and signing on the same machine, see
-[Build and sign locally](1-sign.md#build-and-sign-locally-for-development).
-`target/nix/signer-image` is a container archive; `target/nix/signer` is
-the unpacked Nix signer output used for local signing.
+If unsigned images are already available, skip the build and
+[pull them on the signer](1-sign.md#pull-the-unsigned-images).

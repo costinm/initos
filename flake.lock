@@ -240,11 +240,11 @@
         "rust-overlay": "rust-overlay_3"
       },
       "locked": {
-        "lastModified": 1795739562,
-        "narHash": "sha256-07/1GfpPNzuUSsb4WpJwtT2xtLIr6D2uNbKT4U3IGlk=",
+        "lastModified": 1795984629,
+        "narHash": "sha256-LPwJASBs1dMt/sdssfO/BHngCBQpzEZXWr5LLbHXxtg=",
         "owner": "costinm",
         "repo": "ssh-mesh",
-        "rev": "45613d632c0a1769280ddc0d8b0b7b9f5953e62a",
+        "rev": "68746336b663169ce988e0a0d5b0889cfd567737",
         "type": "github"
       },
       "original": {

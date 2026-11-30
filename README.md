@@ -3,12 +3,12 @@
 `initos` is focused on the owner-signed host initialization and early boot.
 
 0. [Build unsigned inputs from source](docs/0-build.md)
-1. [Sign and publish a boot release](docs/1-sign.md)
+1. [Sign a boot release](docs/1-sign.md)
 2. [Install InitOS boot](docs/2-boot-install.md) or [upgrade an existing host](docs/2-boot-upgrade.md)
 3. [Install or upgrade native NixOS](docs/3-root-nixos.md) *(optional example)*
 4. [Install user profiles](docs/4-user-profiles.md) *(optional example)*
 
-Reference: [Distro boot contract](docs/distro-contract.md) · [OCI image names](docs/oci-images.md) · [Key rotation](docs/key-rotation.md)
+Reference: [Distro boot contract](docs/distro-contract.md) · [OCI images and publication](docs/oci-images.md) · [Key rotation](docs/key-rotation.md)
 
 "Owner Verified" boot means the kernel, modules and initial rootfs are signed by keys owned or trusted
 by the machine or mesh owner - and the EFI is locked to only allow those keys, instead of keys

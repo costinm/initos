@@ -1,9 +1,9 @@
 # Install InitOS boot on a new disk
 
-Use a [published signed release](1-sign.md#publish-the-exported-release) or
-[copy one directly from the signer](#install-from-a-copied-release). Enroll
-its signer’s public `db` certificate using the target firmware’s Secure
-Boot setup.
+[Copy a signed release from the signer](#install-from-a-copied-release),
+or [use an available OCI release](#prepare-slot-101-from-oci). Enroll the
+signer’s public `db` certificate in firmware. To publish a release, see
+[OCI publication](oci-images.md#publish-the-exported-release).
 
 ## Create the USB installer
 
@@ -20,26 +20,30 @@ sudo dd if="$ISO" of="$USB" bs=4M conv=fsync status=progress
 
 ## Boot from USB
 
-Select the USB’s UEFI entry in the firmware boot menu. In the live
-environment, work as root with network access. For OCI with Podman, set
-`REF` to the signed release tag and `SIGNER_IMAGE` to an independently
-trusted InitOS tools image with `prepare_oci`.
+Select the USB’s UEFI entry in the firmware boot menu and work as root.
+Identify the **internal disk**, not the USB, and set `DISK`:
+
+```sh
+lsblk -o PATH,SIZE,MODEL,PARTN,PARTLABEL,MOUNTPOINTS
+```
+
+For a direct copy, [transfer the boot objects and installer tools](2-boot-upgrade.md#upgrade-from-a-copied-release)
+into the live environment and set `INSTALLER="$TOOLS/bin/initos-installer"`.
+
+For OCI with Podman, set `REF` to the signed release tag and
+`SIGNER_IMAGE` to an independently trusted tools image:
 
 ```sh
 INSTALLER=/tmp/initos-installer
 podman pull "$SIGNER_IMAGE"
 podman run --rm --network=none --entrypoint /bin/cat "$SIGNER_IMAGE" \
   /opt/initos/bin/initos-installer > "$INSTALLER"
-lsblk -o PATH,SIZE,MODEL,PARTN,PARTLABEL,MOUNTPOINTS
 ```
 
-Identify the **internal disk**, not the USB, and set `DISK` to its whole-device path.
 Without Podman, use the download and extraction commands from
 [Get the installer tools](2-boot-upgrade.md#get-the-installer-tools),
 with `TOOLS` set to a fresh path in the live environment, such as
 `/tmp/initos-tools`. Set `INSTALLER="$TOOLS/bin/initos-installer"`.
-For a direct copy, [transfer the boot CAS objects and installer](2-boot-upgrade.md#upgrade-from-a-copied-release)
-into the live environment, then set `INSTALLER="$TOOLS/bin/initos-installer"`.
 
 ## Create the three partitions
 
@@ -60,19 +64,6 @@ lsblk -o PATH,PARTN,PARTLABEL,LABEL "$DISK"
 bash "$INSTALLER" mount "$STATE_PART" /z --yes
 ```
 
-## Prepare slot 101 from OCI
-
-```sh
-mkdir -p /z/initos
-podman run --rm --entrypoint /opt/initos/bin/setup-initos-host \
-  -v /z/initos:/z/initos \
-  -v /sys/firmware/efi/efivars:/efi:ro -e INITOS_EFI_PATH=/efi \
-  "$SIGNER_IMAGE" prepare_oci "$REF" --first-install
-```
-
-Without Podman, use `"$TOOLS/bin/setup-initos-host" prepare_oci "$REF" --first-install`
-instead of the `podman run` command.
-
 ## Install from a copied release
 
 With STATE mounted and the boot CAS objects and installer tools copied into the
@@ -85,6 +76,18 @@ mkdir -p /z/initos/boot-cfs/objects
 bash "$INSTALLER" prepare-slot /z/initos 101 --manifest "$TOOLS/slot.links" --yes
 "$TOOLS/bin/initos" verity-enable /z/initos/boot-cfs/objects
 ```
+
+## Prepare slot 101 from OCI
+
+```sh
+mkdir -p /z/initos
+podman run --rm --entrypoint /opt/initos/bin/setup-initos-host \
+  -v /z/initos:/z/initos \
+  -v /sys/firmware/efi/efivars:/efi:ro -e INITOS_EFI_PATH=/efi \
+  "$SIGNER_IMAGE" prepare_oci "$REF" --first-install
+```
+
+Without Podman, run `"$TOOLS/bin/setup-initos-host" prepare_oci "$REF" --first-install`.
 
 ## Write the EFI partition
 
@@ -119,12 +122,9 @@ distro root under `/z/c/roots` with a standard `/sbin/init` or systemd
 (an empty `/z/c/roots` fails closed with `no executable distro init`). Stage any
 Linux rootfs there—or follow the optional [NixOS root example](3-root-nixos.md)
 or `examples/bin/setup-deb`—or boot explicitly with
-`INITOS_ROOT=Recovery` (for local `initos-login`) or `INITOS_ROOT=mesh-init`
-(once at least one root exists under `/z/c/roots`, **mesh-init** and **Recovery**
-also appear in the boot menu). For SSH, provision
-`/home/ssh-mesh/.ssh/authorized_keys` before relying on remote access; see
-[`install-config`](../sidecar/README.md#mesh-boot-and-recovery) for optional
-local mesh configuration.
+`INITOS_ROOT=Recovery` or `INITOS_ROOT=mesh-init`. Press `r` during early
+boot for direct root recovery. For mesh SSH, provision
+`/home/ssh-mesh/.ssh/authorized_keys`.
 
 ## Manual disk setup
 

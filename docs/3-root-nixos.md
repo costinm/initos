@@ -2,10 +2,12 @@
 
 The **writable root** lives in `/z/c/roots/NAME` on the target. The
 **read-only system** is a Nix closure in the shared `/nix/store`.
-Update the kernel, initrd, and firmware via [InitOS boot upgrades](2-boot-upgrade.md).
+Update the kernel, initrd, and firmware via [InitOS boot upgrades](2-boot-upgrade.md),
+using a copied release or an available OCI image. Those images do not contain
+the NixOS closure.
 
-Normally, build on a separate machine and copy the closure to the target.
-The target needs Nix and a writable store, but no Git or InitOS checkout.
+Build on a separate machine and copy the closure to the target; no
+checkout is needed on the target.
 
 ## Build from your NixOS flake
 
@@ -29,77 +31,75 @@ checkout. The [InitOS example flake](../examples/flake.nix) is optional.
 
 ## Copy the closure if you built elsewhere
 
-Set `HOST` to the target and run this in Bash on the builder. The target
-needs admin SSH and a working Nix daemon with a writable store.
+Set `HOST` to the target’s root SSH alias.
 
 ```sh
-(
-  set -e -o pipefail
-  closure=$(nix-store --query --requisites "$SYSTEM")
-  missing=$(printf '%s\n' "$closure" | ssh "root@$HOST" \
-    'xargs -r -n 200 nix-store --store daemon --check-validity --print-invalid')
-  if [[ -n "$missing" ]]; then
-    mapfile -t paths <<< "$missing"
-    nix-store --export "${paths[@]}" | ssh "root@$HOST" 'nix-store --store daemon --import'
-  fi
-  printf '%s\n' "$SYSTEM"
-)
+nix copy --to "ssh://$HOST" "$SYSTEM"
 ```
 
-The target’s daemon reports which paths are missing. Only those paths
-are sent over ordinary SSH. Neither machine needs the InitOS checkout.
 
 If you prefer to build on the target, run either build recipe there and
 skip the copy.
 
 ## Create a writable root once
 
-Use one writable root, or keep a stable root and a canary. Root names are
-independent of EFI slots. Use `ROOTA` if you want a single default root,
-or `nixos-next` for a canary you select from the boot menu.
+Use `ROOTA` for the default writable root. Root names are independent
+of EFI slots. See [Multiple roots](multiple-roots.md) for other layouts.
 
 On the target as root, with unlocked STATE and the verified sidecar mounted
 at `/mnt/initos`, set `SYSTEM` to the store path you built or copied.
 Use an unused root name and matching unused Nix profile. The launcher
 activates the closure on the first boot.
 
+The example below assumes the standard `system` profile is free. If legacy
+NixOS still owns it, use a [separate profile](multiple-roots.md).
+
 ```sh
 (
   set -e
-  ROOT=/z/c/roots/nixos-next
-  PROFILE=/nix/var/nix/profiles/initos/nixos-next
+  ROOT=/z/c/roots/ROOTA
+  PROFILE=/nix/var/nix/profiles/system
   test ! -e "$PROFILE" && test ! -L "$PROFILE" || exit 1
+  mkdir -p "$(dirname "$ROOT")"
   mkdir "$ROOT"
-  mkdir -p "$ROOT"/{bin,dev,etc/initos,home,nix,proc,root,run,sbin,sys,tmp,usr/lib/{firmware,modules},var} \
+  mkdir -p "$ROOT"/{bin,dev,etc,home,lib/{firmware,modules},nix,opt,proc,root,run,sbin,sys,tmp,usr/lib/{firmware,modules},var} \
     "$(dirname "$PROFILE")"
   ln -s /run "$ROOT/var/run"
   ln -s "$SYSTEM/sw/bin/sh" "$ROOT/bin/sh"
   touch "$ROOT/etc/NIXOS"
   install -m 755 /mnt/initos/opt/initos/bin/initos-init-nixos "$ROOT/sbin/init"
-  nix-env --store daemon --profile "$PROFILE" --set "$SYSTEM"
-  printf '%s\n' "$PROFILE" > "$ROOT/etc/initos/nixos-profile"
+  nix-env --profile "$PROFILE" --set "$SYSTEM"
 )
 ```
 
-Select `nixos-next` from the boot menu and verify access. If you use
+Boot `ROOTA` and verify access. If you use
 `mesh-init.service`, enable it in your flake or during offline root setup;
 InitOS does not install systemd units at boot.
 
-## Update the read-only system on an existing root
-
-Build and copy the new closure, or build it on the target. You can stage
-the generation while running a different root (including Debian), as long
-as STATE is unlocked and both roots use the shared Nix store.
-
-As root, set `ROOT` to the writable root you want to update and `SYSTEM`
-to the new store path. Check the printed profile before running `nix-env`;
-for `nixos-next` it should be `/nix/var/nix/profiles/initos/nixos-next`.
+Copy the exact configuration used for the build into the new root. Keep
+the lock file and imported modules together, with relative imports:
 
 ```sh
-ROOT=/z/c/roots/nixos-next
-PROFILE=$(cat "$ROOT/etc/initos/nixos-profile")
-printf '%s\n' "$PROFILE"
-nix-env --store daemon --profile "$PROFILE" --set "$SYSTEM"
+ssh "$HOST" "mkdir -p '$ROOT/etc/nixos'"
+rsync -a "$CONFIG_SOURCE/" "$HOST:$ROOT/etc/nixos/"
+```
+
+Here `CONFIG_SOURCE` is the directory you built from. For a flake, it
+contains `flake.nix`, `flake.lock`, and the local modules.
+
+Press a key during early boot to open the menu; without a key, InitOS
+boots the default immediately. `r` authenticates a root shell as PID 1:
+`exec` can continue boot and `exit` reboots. `t` boots normally
+and leaves a terminal request for userspace. The first captured byte is
+saved in `/run/initos/boot_key`. Password input is not captured.
+
+## Update the read-only system on an existing root
+
+On the primary NixOS root, use `nixos-rebuild switch`. To stage a closure
+built elsewhere without activating it, set `SYSTEM` to its store path:
+
+```sh
+nix-env --profile /nix/var/nix/profiles/system --set "$SYSTEM"
 ```
 
 This stages the next generation without activating it or changing the
@@ -110,3 +110,8 @@ generation for one boot.
 Use this path for base configuration changes you want to activate at the
 next reboot. For day-to-day changes to command-line tools and desktop apps,
 [update user profiles in place](4-user-profiles.md).
+
+## Push optional tool profiles
+
+See [Build and push tool profiles](4-user-profiles.md) to deploy bundles
+under `/opt` without changing the NixOS generation.

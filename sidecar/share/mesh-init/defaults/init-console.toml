@@ -5,10 +5,10 @@
 [Service]
 Type = "exec"
 # Prefer the verified sidecar mount on distro roots; standalone roots use /opt.
-ExecStart = "initos-login --user 1000"
+ExecStart = "initos-login --managed --user 1000"
 User = "0"
 Group = "0"
-Restart = "always"
+Restart = "on-failure"
 RestartSec = "2s"
 
 [Environment]

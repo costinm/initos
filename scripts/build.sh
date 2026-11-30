@@ -79,7 +79,7 @@ _stage_mesh_stack() {
             return 1
         }
         mkdir -p "${staging_dir}"/opt/dmesh/bin
-        for f in lmesh mesh-tun; do
+        for f in lmesh mesh-tun wpa_supplicant wpa_cli; do
             [ -x "${DMESH_PKG}/bin/${f}" ] || {
                 echo "ERROR: dmesh package missing $f" >&2
                 return 1

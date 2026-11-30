@@ -21,7 +21,7 @@ fi
 install -d -m 0700 "${output_dir}"
 output_dir=$(cd "${output_dir}" && pwd)
 work_dir=$(mktemp -d "${repo_root}/target/.release-build.XXXXXX")
-trap 'rm -rf -- "${work_dir}"' EXIT
+trap 'find "${work_dir}" -type d ! -perm -u+w -exec chmod u+w {} +; rm -rf -- "${work_dir}"' EXIT
 install -d -m 0700 "${work_dir}/tmp"
 export TMPDIR="${work_dir}/tmp"
 

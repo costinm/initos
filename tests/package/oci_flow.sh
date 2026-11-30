@@ -189,6 +189,18 @@ for component in objects firmware; do
     diff "$work/$component.expected" "$work/$component.actual"
 done
 [[ -f "$work/release/img/composefs/objects/$stale" ]]
+umoci init --layout "$work/legacy"
+umoci new --image "$work/legacy:base"
+regctl image copy "ocidir://$work/legacy:base" "$registry/legacy-firmware:latest"
+OCI_INSECURE=1 bash "$script" publish "$work/release" "$registry/legacy" \
+    fixture-rebase "$work/legacy.refs" 2> "$work/legacy.log"
+grep -q 'firmware inventory missing or empty.*building a new baseline' "$work/legacy.log"
+legacy_ref=$(sed -n 's/^firmware=//p' "$work/legacy.refs")
+diff <(manifest "$legacy_ref") <(manifest "$registry/legacy-firmware:latest")
+manifest "$legacy_ref" | jq -e '(.layers | length)==1'
+import_transport "$legacy_ref" "$work/legacy-import"
+umoci unpack --rootless --image "$work/legacy-import:import" "$work/legacy-import/bundle"
+diff -r "$work/firmware-import/bundle/rootfs/objects" "$work/legacy-import/bundle/rootfs/objects"
 (
     mkdir -p "$work/signed/img"
     cp "$work/boot/initos.erofs" "$work/signed/img/"

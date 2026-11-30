@@ -154,7 +154,7 @@
         '';
         nativeBuildInputs = (old.nativeBuildInputs or []) ++ [ pkgs.binutils ];
         postFixup = (old.postFixup or "") + ''
-          for tool in lmesh mesh-tun; do
+          for tool in lmesh mesh-tun wpa_supplicant wpa_cli; do
             test -x "$out/bin/$tool"
             headers=$(readelf -lW -dW "$out/bin/$tool") || exit 1
             if grep -Eq 'INTERP|[(]NEEDED[)]' <<< "$headers"; then

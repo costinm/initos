@@ -43,29 +43,10 @@ wrapper must invoke this aggregate's `bin/labwc` (directly or through the
 installed profile's PATH) to inherit its rules; invoking an old immutable
 labwc path bypasses them. No session start behavior is changed here.
 
-With this checkout available at `/ws/initos`, log in as the intended desktop
-user (`ui`, `system`, or your own account) and install locally in user space:
-
-```sh
-nix profile install 'path:/ws/initos/examples/profiles/ui#hostui'
-```
-
-Alternatively, an administrator can explicitly run the same install as `system`:
-
-```sh
-sudo -iu system nix profile install 'path:/ws/initos/examples/profiles/ui#hostui'
-```
-
-Local installation is the intended model; nothing installs this profile during
-host setup or boot. For hosts that should not build, optionally build on a build host first:
-
-```sh
-nix build 'path:/ws/initos/examples/profiles/ui#hostui' --no-link --print-out-paths
-```
-
-Transfer that output's closure using the existing host tooling, then run
-`sudo -iu system nix profile install /nix/store/<printed-output>` on the
-target. Do not install both the aggregate and its individual `chrome`,
+Build on the build host and
+[push the profile](../../../docs/4-user-profiles.md).
+Use `/opt/ui/bin`, or select the received store path in a user profile.
+Do not install both the aggregate and its individual `chrome`,
 `browser`, `firefox`, `way-secure`, or `lock-wayland` output into the same profile: their
 files overlap.
 

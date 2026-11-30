@@ -483,6 +483,17 @@ fn acquire_console_terminal(console: &File) -> std::io::Result<()> {
 }
 
 pub fn console_login_args(args: &[String]) -> Result<()> {
+    console_login(args, false)
+}
+
+pub fn recovery_shell() -> Result<()> {
+    if std::process::id() != 1 {
+        return Err("recovery shell requires PID 1".into());
+    }
+    console_login(&[], true)
+}
+
+fn console_login(args: &[String], recovery_shell: bool) -> Result<()> {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
     let parsed = parse_console_login_args(args)?;
@@ -527,11 +538,14 @@ pub fn console_login_args(args: &[String]) -> Result<()> {
             let spawn = |message: &str| -> ClosureResult {
                 eprintln!("{message}");
                 let mut command = console_shell_command();
+                if recovery_shell {
+                    command.env("ENV", "/opt/initos/share/recovery-shell.sh");
+                }
                 // exec(2) only returns on failure: success replaces the image.
                 let error = command.exec();
                 Err(error.into())
             };
-            match &parsed.user {
+            match parsed.user.as_deref() {
                 None => spawn("Authenticated rescue console"),
                 Some(name) => {
                     let mut record = resolve_user(name)?;
@@ -732,6 +746,7 @@ mod tests {
             configure_user_shell_with_cwd(&mut command, &bad_record, None, Ok(()), false).is_err()
         );
     }
+
 
     #[test]
     fn console_login_parses_numeric_uid_as_user_value() {

@@ -41,6 +41,8 @@
         "mods2.fragment"
         "efi.fragment"
         "host-lenovo.fragment"
+        "host-laptop.fragment"
+        "host-surface.fragment"
         "cros/hatch.fragment"
         "host-chromeos.fragment"
         "tpm2.fragment"

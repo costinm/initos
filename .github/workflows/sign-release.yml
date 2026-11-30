@@ -70,6 +70,10 @@ jobs:
         env:
           INITOS_SIGNING_KEYS_B64: ${{ secrets.INITOS_SIGNING_KEYS_B64 }}
         run: |
+          mkdir -p "$GITHUB_WORKSPACE/target"
+          work=$(mktemp -d "$GITHUB_WORKSPACE/target/.sign-release.XXXXXX")
+          chmod 0755 "$work"
+          echo "RELEASE_WORK=$work" >> "$GITHUB_ENV"
           keys=$(mktemp -d "$RUNNER_TEMP/uefi-keys.XXXXXX")
           trap 'rm -rf -- "$keys"' EXIT
           umask 077
@@ -77,11 +81,11 @@ jobs:
             base64 --decode | tar -xz -C "$keys" --no-same-owner --no-same-permissions
           unset INITOS_SIGNING_KEYS_B64
           podman run --rm --network=none -e SECRETS=/keys \
-            -v "$keys:/keys:ro" -v "$GITHUB_WORKSPACE:/work" \
+            -v "$keys:/keys:ro" -v "$work:/work" \
             --mount "type=image,source=$KERNEL_IMAGE,target=/kernel,rw=false" \
             "$SIGNER_IMAGE" sign-boot /work/signed /kernel/opt/kernel-image /
           podman run --rm --network=none --entrypoint /opt/initos/bin/initos-oci \
-            -e SECRETS=/keys -v "$keys:/keys:ro" -v "$GITHUB_WORKSPACE:/work" \
+            -e SECRETS=/keys -v "$keys:/keys:ro" -v "$work:/work" \
             --mount "type=image,source=$KERNEL_IMAGE,target=/kernel,rw=false" \
             "$SIGNER_IMAGE" pack /work/signed /kernel/opt/kernel-image/composefs-objects /work/packed
 
@@ -89,7 +93,7 @@ jobs:
         run: |
           podman run --rm --entrypoint /opt/initos/bin/initos-oci \
             -e DOCKER_CONFIG=/registry -v "${DOCKER_CONFIG:-$HOME/.docker}:/registry:ro" \
-            -v "$GITHUB_WORKSPACE:/work" "$SIGNER_IMAGE" \
+            -v "$RELEASE_WORK:/work" "$SIGNER_IMAGE" \
             publish /work/packed "$REGISTRY" "$RELEASE_TAG"
           printf 'Release: `%s:%s` (also `%s:%s`)\n' "$REGISTRY" "$RELEASE_TAG" "$REGISTRY" "$CHANNEL" >> "$GITHUB_STEP_SUMMARY"
 
@@ -97,7 +101,7 @@ jobs:
         run: |
           archive=initos-signed-slot.tar.gz
           if [[ "$CHANNEL" == latest-gpu ]]; then archive=initos-signed-slot-gpu.tar.gz; fi
-          tar -C packed/img -czf "$archive" .
+          tar -C "$RELEASE_WORK/packed/img" -czf "$archive" .
           sha256sum "$archive" > "SHA256SUMS-${{ inputs.variant }}"
           echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
 
@@ -110,3 +114,9 @@ jobs:
             ${{ env.ARCHIVE }}
             SHA256SUMS-${{ inputs.variant }}
           body: "Signed InitOS boot release: `${{ env.REGISTRY }}:${{ env.RELEASE_TAG }}`. Rolling tag: `${{ env.REGISTRY }}:${{ env.CHANNEL }}`."
+
+      - name: Clean release scratch
+        if: always() && env.RELEASE_WORK != ''
+        run: |
+          find "$RELEASE_WORK" -type d ! -perm -u+w -exec chmod u+w {} +
+          rm -rf -- "$RELEASE_WORK"

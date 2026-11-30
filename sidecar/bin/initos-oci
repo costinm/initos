@@ -272,16 +272,21 @@ publish() (
     # Its inventory is embedded in its OCI config, never an extraction path.
     if regctl "${opts[@]}" image copy "$firmware:$channel" "ocidir://$stage/firmware:base"; then
         regctl image config "ocidir://$stage/firmware:base" \
-            --format '{{index .Config.Labels "info.webinf.initos.inventory"}}' > "$stage/base.inventory"
-        LC_ALL=C sort -u "$stage/base.inventory" -o "$stage/base.inventory"
-        [ -s "$stage/base.inventory" ] || { echo "ERROR: firmware inventory missing" >&2; exit 1; }
-        ( delta "$stage/firmware-objects" "$stage/base.inventory" "$stage/firmware" base release "$stage/firmware.inventory" )
-        if ( ratio "$stage/firmware" release "${INITOS_FIRMWARE_DELTA_PERCENT:-20}" ); then
-            :
-        else
-            status=$?
-            [ "$status" = 10 ] || exit "$status"
+            --format '{{with index .Config.Labels "info.webinf.initos.inventory"}}{{.}}{{end}}' \
+            > "$stage/base.inventory" || exit "$?"
+        if [ ! -s "$stage/base.inventory" ]; then
+            echo "WARN: firmware inventory missing or empty for $firmware:$channel; building a new baseline" >&2
             rebased=1
+        else
+            LC_ALL=C sort -u "$stage/base.inventory" -o "$stage/base.inventory"
+            ( delta "$stage/firmware-objects" "$stage/base.inventory" "$stage/firmware" base release "$stage/firmware.inventory" )
+            if ( ratio "$stage/firmware" release "${INITOS_FIRMWARE_DELTA_PERCENT:-20}" ); then
+                :
+            else
+                status=$?
+                [ "$status" = 10 ] || exit "$status"
+                rebased=1
+            fi
         fi
     else
         rebased=1

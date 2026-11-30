@@ -27,7 +27,7 @@
   users.users.system = {
     isNormalUser = true;
     uid = 1000;
-    extraGroups = [ "wheel" "networkmanager" "video" "audio" ];
+    extraGroups = [ "wheel" "networkmanager" "seat" "video" "audio" "input" "render" ];
     packages = [ pkgs.tree ];
   };
 

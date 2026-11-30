@@ -7,7 +7,14 @@ anything, grant capabilities, or replace the verified sidecar. `initos-login`
 and `initos-initrd` are not exposed. Privileged CLI operations still require
 privileges; installing the bundle does not confer them.
 
-## Build centrally, transfer the closure, select as the user
+## Build centrally and push
+
+For a shared `/opt/system` link, use
+[Build and push tool profiles](../../../docs/4-user-profiles.md).
+For a user-only installation, follow the same build and push process and
+select the received bundle from that user's profile instead.
+
+### User-only example
 
 From a local build checkout (override `initos` with `path:.` to include local changes, or build remotely with `github:costinm/initos?dir=examples/profiles/system#initos-system-user`):
 
@@ -15,15 +22,11 @@ From a local build checkout (override `initos` with `path:.` to include local ch
 nix build 'path:./examples/profiles/system#initos-system-user' \
   --no-write-lock-file --override-input initos path:. \
   -o target/nix/system-user
-bundle=$(readlink -f target/nix/system-user)
-nix copy --to ssh://system@HOST "$bundle"
 ```
 
-The destination must already support Nix closure import and authorize this
-transport. Do not relax store signature/trust policy to make a copy succeed.
-Transfer the **closure**, not just the symlink or `bin` directory. Alternatively
-use `nix copy --to file:///TRANSFER/cache "$bundle"` and import that cache on
-the destination under the existing trust policy.
+Use the [same SSH push](../../../docs/4-user-profiles.md#push-to-one-or-more-hosts)
+with `BUNDLE=$(readlink -f target/nix/system-user)`. Skip the `/opt` link
+for a user-only install.
 
 Then, as `system`, select the received store path without building on the host:
 

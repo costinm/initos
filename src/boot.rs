@@ -381,6 +381,7 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
             };
         }
         boot_log::open_kmsg();
+        let early_keys = root_menu::EarlyKeys::start();
 
         // INITOS_IMG / INITOS_DATA arrive as plain env vars: the kernel
         // exports unrecognized `NAME=value` boot args into init's
@@ -507,6 +508,8 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
                 env::var("INITOS_TEST_PROVISION").as_deref() == Ok("1"),
             ),
         )?;
+        // Restore the console before it reads any recovery password.
+        let boot_key = early_keys.take();
         if let Err(error) = crate::state::unlock_state_c(state_mount, verified_boot) {
             if !verified_boot {
                 return Err(error);
@@ -523,7 +526,7 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 // Only this failure admits rescue. Never turn a later signature
                 // failure into execution of the image that failed verification.
-                return boot_locked_state_rescue(state_mount, boot_partition_id, &pub_key);
+                return boot_locked_state_rescue(state_mount, boot_partition_id, &pub_key, boot_key);
             }
             return Err(format!(
                 "STATE unlock failed ({}) with no /z/initos/c.age: fresh provisioning did not complete; the rescue console only authenticates with the published recovery key, so rebooting is the only path and the verified initrd retries provisioning",
@@ -553,23 +556,16 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
             &Path::new(state_mount).join("c/roots"),
             boot_partition_id,
             explicit_root,
+            boot_key,
         );
-        if selected_root == Some(root_menu::Selection::Mesh) {
+        if let Some(root_menu::Selection::Mesh | root_menu::Selection::Recovery) = selected_root {
             return boot_signed_sidecar(
                 state_mount,
                 boot_partition_id,
-                false,
+                selected_root == Some(root_menu::Selection::Recovery),
                 verified_boot,
                 &pub_key,
-            );
-        }
-        if selected_root == Some(root_menu::Selection::Recovery) {
-            return boot_signed_sidecar(
-                state_mount,
-                boot_partition_id,
-                true,
-                verified_boot,
-                &pub_key,
+                boot_key,
             );
         }
         let selected_root = match selected_root {
@@ -580,6 +576,10 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
             }
             _ => None,
         };
+        env::remove_var("INITOS_ROOT");
+        if let Some(root) = &selected_root {
+            env::set_var("INITOS_ROOT", root);
+        }
         let root_image = mount_rootfs(
             state_mount,
             root_mount,
@@ -612,6 +612,13 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
         // (encrypted NixOS/Debian root or a composefs OS image), the signed
         // boot sidecar is mounted at /mnt/initos so its tools remain
         // reachable without initrd patching distro unit files.
+        let shared_opt = match bind_shared_opt(Path::new(state_mount), Path::new(root_mount)) {
+            Ok(bound) => bound,
+            Err(err) => {
+                eprintln!("initos: could not bind shared /opt: {err}");
+                false
+            }
+        };
         if let Err(e) = mount_sidecar(
             state_mount,
             root_mount,
@@ -619,6 +626,7 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
             verified_boot,
             boot_partition_id,
             &pub_key,
+            shared_opt,
         ) {
             eprintln!("initos: boot sidecar not available (continuing): {}", e);
         }
@@ -635,6 +643,7 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
         mount_os_store_images(state_mount, root_mount, verified_boot, &pub_key);
         bind_encrypted_state_paths(state_mount, root_mount);
         mount_system_filesystems(root_mount).map_err(|e| format!("system filesystems: {}", e))?;
+        save_boot_key(root_mount, boot_key);
         if let Err(e) = boot_handoff::shared_nix_links(Path::new(root_mount)) {
             eprintln!("initos: shared Nix runtime links incomplete (continuing): {e}");
         }
@@ -724,12 +733,21 @@ fn make_boot_mounts_private() -> std::io::Result<()> {
 
 /// With locked STATE, ignore mutable init overrides and OS roots altogether.
 /// The independently verified active-slot sidecar is the only rescue root.
+fn save_boot_key(root: &str, key: Option<u8>) {
+    let Some(key) = key else { return };
+    let dir = Path::new(root).join("run/initos");
+    if let Err(err) = fs::create_dir_all(&dir).and_then(|()| fs::write(dir.join("boot_key"), [key])) {
+        eprintln!("initos: could not save boot key: {err}");
+    }
+}
+
 fn boot_locked_state_rescue(
     state_mount: &str,
     boot_partition_id: Option<u32>,
     pub_key: &str,
+    boot_key: Option<u8>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    boot_signed_sidecar(state_mount, boot_partition_id, true, true, pub_key)
+    boot_signed_sidecar(state_mount, boot_partition_id, true, true, pub_key, boot_key)
 }
 
 fn boot_signed_sidecar(
@@ -738,6 +756,7 @@ fn boot_signed_sidecar(
     recovery: bool,
     verified_boot: bool,
     pub_key: &str,
+    boot_key: Option<u8>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     boot_signed_sidecar_at(
         state_mount,
@@ -746,6 +765,7 @@ fn boot_signed_sidecar(
         verified_boot,
         "/sysroot",
         pub_key,
+        boot_key,
     )
 }
 
@@ -756,6 +776,7 @@ fn boot_signed_sidecar_at(
     verified_boot: bool,
     root: &str,
     pub_key: &str,
+    boot_key: Option<u8>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let image = find_host_image(state_mount, "initos.erofs", boot_partition_id, verified_boot)?
         .ok_or("no signed sidecar available for recovery or mesh boot")?;
@@ -764,6 +785,7 @@ fn boot_signed_sidecar_at(
     crate::mount::mount_loop_file(&image_file, root)?;
     crate::mount::bind_mount(state_mount, &format!("{root}/z"))?;
     mount_system_filesystems(root)?;
+    save_boot_key(root, boot_key);
     // Recovery never depends on persistent home, even when STATE unlocked.
     if recovery || !crate::state::c_is_unlocked(&Path::new(state_mount).join("c")) {
         mount_fs_in_root(root, "tmpfs", "home", "tmpfs")?;
@@ -795,8 +817,13 @@ fn boot_signed_sidecar_at(
         eprintln!("initos: verified mesh boot; persistent manifests are operator-owned");
         boot_mesh::INIT
     };
-    eprintln!("initos: switching root to {root} init={init} args=[]");
-    crate::mount::switch_root_with_args(root, init, &[])?;
+    let args: &[&str] = if recovery && boot_key == Some(b'r') {
+        &["--recovery-shell"]
+    } else {
+        &[]
+    };
+    eprintln!("initos: switching root to {root} init={init} args={args:?}");
+    crate::mount::switch_root_with_args(root, init, args)?;
     Ok(())
 }
 
@@ -1237,8 +1264,8 @@ fn mount_composefs_root(
 ///
 /// Then each `/mnt/initos/opt/<pkg>` is bound into `<root>/opt/<pkg>` for
 /// roots that do not carry it themselves (missing or empty dir). A distro
-/// copy wins untouched; a NixOS root skips `/opt` binds entirely because its
-/// activation owns `/opt` and uses `/mnt/initos` directly.
+/// copy wins untouched. Shared STATE `/opt` and NixOS roots use `/mnt/initos`
+/// directly instead of adding sidecar mounts under `/opt`.
 fn mount_sidecar(
     state_mount: &str,
     root_mount: &str,
@@ -1246,6 +1273,7 @@ fn mount_sidecar(
     verified_boot: bool,
     boot_partition_id: Option<u32>,
     pub_key: &str,
+    shared_opt: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let sidecar = match find_host_image(
         state_mount,
@@ -1284,8 +1312,10 @@ fn mount_sidecar(
         sidecar.display(),
         target_str
     );
-    if let Err(e) = bind_sidecar_opt(root_mount, &target) {
-        eprintln!("initos: sidecar /opt binds incomplete (continuing): {e}");
+    if !shared_opt {
+        if let Err(e) = bind_sidecar_opt(root_mount, &target) {
+            eprintln!("initos: sidecar /opt binds incomplete (continuing): {e}");
+        }
     }
     Ok(())
 }
@@ -1615,6 +1645,31 @@ fn mount_slot_composefs_firmware(
     Ok(())
 }
 
+fn shared_opt_paths(state: &Path, root: &Path) -> io::Result<Option<(PathBuf, PathBuf)>> {
+    let source = state.join("c/opt");
+    let target = root.join("opt");
+    for path in [state.join("c"), source.clone(), target.clone()] {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        }
+    }
+    if fs::read_dir(&target)?.next().transpose()?.is_some() {
+        return Ok(None);
+    }
+    Ok(Some((source, target)))
+}
+
+fn bind_shared_opt(state: &Path, root: &Path) -> Result<bool, Box<dyn std::error::Error>> {
+    let Some((source, target)) = shared_opt_paths(state, root)? else {
+        return Ok(false);
+    };
+    bind_if_both_dirs_exist(&source, &target)?;
+    Ok(true)
+}
+
 fn bind_encrypted_state_paths(state_mount: &str, root_mount: &str) {
     for (source, target) in [
         (Path::new(state_mount).join("c/home"), Path::new(root_mount).join("home")),
@@ -1649,6 +1704,25 @@ fn optional_bind(
 #[cfg(test)]
 mod optional_bind_tests {
     use super::*;
+
+    #[test]
+    fn shared_opt_requires_real_empty_mountpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let root = dir.path().join("root");
+        let source = state.join("c/opt");
+        let target = root.join("opt");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        assert!(shared_opt_paths(&state, &root).unwrap().is_none());
+        std::os::unix::fs::symlink(&source, &target).unwrap();
+        assert!(shared_opt_paths(&state, &root).unwrap().is_none());
+        fs::remove_file(&target).unwrap();
+        fs::create_dir(&target).unwrap();
+        assert_eq!(shared_opt_paths(&state, &root).unwrap(), Some((source, target.clone())));
+        fs::write(target.join("distro-tool"), "").unwrap();
+        assert!(shared_opt_paths(&state, &root).unwrap().is_none());
+    }
 
     #[test]
     fn selected_mesh_root_missing_optional_mountpoint_is_nonfatal() {
@@ -2443,6 +2517,21 @@ mod tests {
         .unwrap();
 
         assert_eq!(found, Some(slot_image));
+    }
+
+    #[test]
+    fn distro_without_sidecar_keeps_its_own_init() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let state = dir.path().join("state");
+        let root = dir.path().join("root");
+        fs::create_dir_all(state.join("initos/101")).unwrap();
+        fs::create_dir_all(root.join("sbin")).unwrap();
+        fs::write(root.join("sbin/init"), b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(root.join("sbin/init"), fs::Permissions::from_mode(0o755)).unwrap();
+        mount_sidecar(state.to_str().unwrap(), root.to_str().unwrap(), None, true, Some(101), "", false)
+            .unwrap();
+        assert_eq!(select_init(state.to_str().unwrap(), root.to_str().unwrap(), Some(101)).unwrap().path, "/sbin/init");
     }
 
     #[test]

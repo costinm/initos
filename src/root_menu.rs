@@ -275,6 +275,56 @@ fn console_inputs() -> Vec<fs::File> {
     opened
 }
 
+struct EarlyConsole {
+    file: fs::File,
+    original: libc::termios,
+}
+
+pub(super) struct EarlyKeys(Vec<EarlyConsole>);
+
+impl EarlyKeys {
+    pub(super) fn start() -> Self {
+        let consoles = console_inputs().into_iter().filter_map(|file| {
+            let fd = file.as_raw_fd();
+            let mut original = std::mem::MaybeUninit::<libc::termios>::uninit();
+            if unsafe { libc::tcgetattr(fd, original.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            let original = unsafe { original.assume_init() };
+            let mut mode = original;
+            mode.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN);
+            mode.c_cc[libc::VMIN] = 1;
+            mode.c_cc[libc::VTIME] = 0;
+            if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &mode) } != 0 {
+                return None;
+            }
+            Some(EarlyConsole { file, original })
+        }).collect();
+        Self(consoles)
+    }
+
+    /// The tty queues input as boot runs. A nonblocking read adds no delay.
+    pub(super) fn take(mut self) -> Option<u8> {
+        let mut key = [0];
+        self.0.iter_mut().find_map(|console| {
+            (console.file.read(&mut key).ok() == Some(1)).then_some(key[0])
+        })
+    }
+}
+
+impl Drop for EarlyKeys {
+    fn drop(&mut self) {
+        // Reverse order matters when two console paths alias the same tty.
+        for console in self.0.iter().rev() {
+            unsafe {
+                let fd = console.file.as_raw_fd();
+                libc::tcflush(fd, libc::TCIFLUSH);
+                libc::tcsetattr(fd, libc::TCSANOW, &console.original);
+            }
+        }
+    }
+}
+
 fn valid_explicit_root(name: &str) -> bool {
     !name.is_empty()
         && name != "."
@@ -284,12 +334,40 @@ fn valid_explicit_root(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
+fn next_boot(path: &Path, roots: &Path, nix: &Path, names: &[String]) -> io::Result<Option<Selection>> {
+    let value = match fs::read_to_string(path) {
+        Ok(value) => value,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut fields = value.split_whitespace();
+    let root = fields.next().filter(|root| names.iter().any(|n| n == root))
+        .ok_or_else(|| io::Error::other("next-boot must name an installed root"))?;
+    let choice = match (fields.next(), fields.next()) {
+        (None, None) => Selection::Root(root.into()),
+        (Some(number), None) => Selection::Generation {
+            root: root.into(),
+            system: crate::nixos_boot::generation_for_root(
+                &roots.join(root),
+                nix,
+                number.parse().map_err(|_| io::Error::other("invalid next-boot generation"))?,
+            )?,
+        },
+        _ => return Err(io::Error::other("expected ROOT [GENERATION] in next-boot")),
+    };
+    fs::remove_file(path)?;
+    Ok(Some(choice))
+}
+
 pub(super) fn select(
     roots: &Path,
     partition: Option<u32>,
     explicit: Option<String>,
+    key: Option<u8>,
 ) -> Option<Selection> {
-    select_with(roots, partition, explicit, console_inputs, TIMEOUT)
+    let show_menu = key.is_some() && !matches!(key, Some(b'r' | b't'));
+    let explicit = explicit.or_else(|| (key == Some(b'r')).then(|| RECOVERY.into()));
+    select_with(roots, partition, explicit, console_inputs, TIMEOUT, show_menu)
 }
 
 fn select_with(
@@ -298,6 +376,7 @@ fn select_with(
     explicit: Option<String>,
     open_consoles: impl FnOnce() -> Vec<fs::File>,
     timeout: Duration,
+    show_menu: bool,
 ) -> Option<Selection> {
     // Preserve signed/test selectors after rejecting path/control escapes.
     if let Some(name) = explicit {
@@ -314,16 +393,23 @@ fn select_with(
             return None;
         }
     };
-    let root_default = default_index(&roots_names, partition)?;
     let nix = roots.parent()?.join("nix");
+    let config = crate::nixos_boot::state_config(roots)?;
+    match next_boot(&config.join("next-boot"), roots, &nix, &roots_names) {
+        Ok(Some(choice)) => return Some(choice),
+        Ok(None) => {}
+        Err(err) => crate::boot_eprintln!("initos: ignoring next-boot: {err}"),
+    }
+    let root_default = fs::read_to_string(config.join("default-root")).ok()
+        .and_then(|name| roots_names.iter().position(|root| root == name.trim()))
+        .or_else(|| default_index(&roots_names, partition))?;
     let (mut rows, default) = menu_rows(roots, &nix, &roots_names, root_default);
     // No distro roots: preserve immediate default-image boot, without a pause.
     // The reserved built-in choice can never resolve to a STATE directory.
     rows.push((MESH.to_string(), Selection::Mesh));
-    rows.push((RECOVERY.to_string(), Selection::Recovery));
     let names: Vec<String> = rows.iter().map(|(name, _)| name.clone()).collect();
     let mut selected = default;
-    if rows.len() > 1 {
+    if show_menu && rows.len() > 1 {
         let mut consoles = open_consoles();
         let result = if consoles.is_empty() {
             Err(io::Error::other("no interactive console available"))
@@ -428,12 +514,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let panic_console = || -> Vec<fs::File> { panic!("must not open host consoles") };
         assert_eq!(
-            select_with(temp.path(), None, None, panic_console, TIMEOUT),
+            select_with(temp.path(), None, None, panic_console, TIMEOUT, false),
             None
         );
         fs::create_dir(temp.path().join("ROOT101")).unwrap();
+        assert_eq!(select(temp.path(), None, None, Some(b'r')), Some(Selection::Recovery));
+        assert_eq!(select(temp.path(), None, None, Some(b't')), Some(Selection::Root("ROOT101".into())));
         assert_eq!(
-            select_with(temp.path(), None, None, Vec::new, Duration::from_millis(10)),
+            select_with(temp.path(), None, None, panic_console, TIMEOUT, false),
             Some(Selection::Root("ROOT101".into()))
         );
         assert_eq!(
@@ -442,7 +530,8 @@ mod tests {
                 Some(101),
                 Some("legacy".into()),
                 panic_console,
-                TIMEOUT
+                TIMEOUT,
+                true
             ),
             Some(Selection::Root("legacy".into()))
         );
@@ -464,10 +553,10 @@ mod tests {
         fs::create_dir(temp.path().join(MESH)).unwrap();
         fs::create_dir(temp.path().join(RECOVERY)).unwrap();
         assert!(candidates(temp.path()).unwrap().is_empty());
-        assert_eq!(select(temp.path(), None, Some(MESH.into())), Some(Selection::Mesh));
+        assert_eq!(select(temp.path(), None, Some(MESH.into()), None), Some(Selection::Mesh));
         assert_eq!(selection(MESH.into()), Selection::Mesh);
-        assert_eq!(select(temp.path(), None, Some(RECOVERY.into())), Some(Selection::Recovery));
-        // Recovery is appended after the existing distro default is chosen.
+        assert_eq!(select(temp.path(), None, Some(RECOVERY.into()), None), Some(Selection::Recovery));
+        // Neither the mesh entry nor the legacy alias is a writable root.
         let all = names(&["ROOTA", MESH]);
         assert_eq!(default_index(&all, None), Some(0));
         assert_eq!(parse_choice(b"mesh-init", &all), Some(1));
@@ -535,6 +624,8 @@ mod tests {
         let roots = temp.path().join("roots");
         let nix = temp.path().join("nix");
         let profiles = nix.join("var/nix/profiles/initos");
+        let settings = temp.path().join("initos/etc");
+        fs::create_dir_all(&settings).unwrap();
         fs::create_dir_all(&profiles).unwrap();
         for root in ["Debian", "ROOT101", "ROOTA"] {
             fs::create_dir_all(roots.join(root).join("etc/initos")).unwrap();
@@ -564,6 +655,16 @@ mod tests {
             root: "ROOT101".into(), system: "/nix/store/system-3".into(),
         });
         assert!(labels[2].contains("generation 2"));
+        fs::write(settings.join("default-root"), "ROOTA\n").unwrap();
+        let choose = || select_with(&roots, Some(101), None, Vec::new, TIMEOUT, false);
+        assert_eq!(choose(), Some(Selection::Root("ROOTA".into())));
+        let next = settings.join("next-boot");
+        fs::write(&next, "ROOT101 2\n").unwrap();
+        assert_eq!(choose(), Some(Selection::Generation {
+            root: "ROOT101".into(), system: "/nix/store/system-2".into(),
+        }));
+        assert!(!next.exists());
+        assert_eq!(choose(), Some(Selection::Root("ROOTA".into())));
         // A later profile change cannot redirect any already listed row.
         fs::remove_file(profiles.join("ROOT101-2-link")).unwrap();
         symlink("/nix/store/system-1", profiles.join("ROOT101-2-link")).unwrap();
@@ -697,7 +798,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         for bad in ["", ".", "..", "/etc", "../ROOTA", "a/b", "foo\0", "foo\nbar"] {
             assert_eq!(
-                select(temp.path(), None, Some(bad.to_string())),
+                select(temp.path(), None, Some(bad.to_string()), None),
                 None,
                 "bad={bad:?}"
             );
