@@ -1,0 +1,288 @@
+#!/opt/busybox/bin/sh
+
+export PATH=/opt/initos/bin:/opt/busybox/bin:/z/a/initos/bin:/bin:/sbin:/usr/bin:/usr/sbin
+ver=$(uname -r)
+
+initos_dbg=${initos_dbg:-0}
+initos_data=${initos_data:-}
+initos_cache=${initos_cache:-}
+initos_root=${initos_root:-}
+initos_modules=${initos_modules:-}
+initos_host=${initos_host:-initos-vm}
+# Empty prefix when the export itself is the bootstrap root.
+bootstrap_share=/run/initos-share
+[ "${initos_direct_root:-0}" != 1 ] || bootstrap_share=
+initos_ip=${initos_ip:-}
+initos_gw=${initos_gw:-}
+ipv6_addr=${ipv6_addr:-}
+ipv6_gw=${ipv6_gw:-}
+ipv4_addr=${ipv4_addr:-}
+br_addr=${br_addr:-}
+
+if [ "${initos_dbg}" = 1 ]; then
+  set -x
+  sh
+fi
+
+mount_disks() {
+  local share="$bootstrap_share"
+  if [ -n "${initos_modules}" ]; then
+    mkdir -p /lib/modules 2>/dev/null || true
+    if ! mountpoint -q /lib/modules 2>/dev/null; then
+      mount -t tmpfs -o mode=0755 tmpfs /lib/modules 2>/dev/null || true
+    fi
+    mkdir -p /lib/modules/${ver}
+    if mount -t erofs -o ro ${initos_modules} /lib/modules/${ver}; then
+      echo "INITOS-VM: mounted modules ${initos_modules} on /lib/modules/${ver}"
+    else
+      echo "INITOS-VM: failed to mount modules ${initos_modules} on /lib/modules/${ver}"
+    fi
+  fi
+
+  if [ -n "${initos_data}" ]; then 
+    mount ${initos_data} /x || true
+  fi
+
+  if [ -n "${initos_cache}" ]; then 
+    mount ${initos_cache} /x/@cache || true
+  fi
+
+  # TODO: For a VM, can use a separate swap disk (if we find a way to identify it...)
+  if [ -f /x/@cache/swap ]; then
+    swapon /x/@cache/swap
+  fi
+
+  # Optional distro block device, separate from the bootstrap root.
+  if [ -n "${initos_root}" ]; then
+      # We may use custom label for EXT4
+      mount ${initos_root} /sysroot
+  fi
+
+  # The src export is already / in direct mode; don't mount it again.
+  [ "${initos_direct_root:-0}" != 1 ] || return 0
+  [ "${initos_prepared_9p:-0}" != 1 ] || return 0
+
+  if ! mountpoint -q "$share"; then
+    mkdir -p "$share"
+    if mount -t virtiofs src "$share" 2>/dev/null; then
+      echo "INITOS-VM: mounted virtiofs tag src on $share"
+    elif mount -t 9p -o trans=virtio,version=9p2000.L src "$share" 2>/dev/null; then
+      echo "INITOS-VM: mounted 9p tag src on $share"
+    fi
+  fi
+}
+
+# Mount the prepared root directly. Both roots already have their mountpoints.
+boot_prepared_9p() {
+  local path
+  mount --make-rprivate / || return 1
+  mount -t 9p -o trans=virtio,version=9p2000.L src /sysroot || return 1
+  for path in dev proc sys run tmp mnt mnt/initos; do
+    [ -d "/sysroot/$path" ] && [ ! -L "/sysroot/$path" ] || return 1
+  done
+  chmod 0666 /dev/null || return 1
+  [ -e /dev/fd ] || ln -s /proc/self/fd /dev/fd || return 1
+  for path in dev proc sys run tmp; do
+    mount --move "/$path" "/sysroot/$path" || return 1
+  done
+  if mountpoint -q /x; then
+    [ -d /sysroot/x ] && [ ! -L /sysroot/x ] &&
+      mount --move /x /sysroot/x || return 1
+  fi
+  if mountpoint -q /lib/modules; then
+    [ -d /sysroot/lib/modules ] &&
+      mount --move /lib/modules /sysroot/lib/modules || return 1
+  fi
+  cd /sysroot && pivot_root . mnt/initos && cd / || return 1
+  /mnt/initos/opt/busybox/bin/busybox umount -l /mnt/initos || return 1
+  export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+  exec "${initos_guest_init:-/sbin/init}"
+}
+
+# Dispatch the guest workload from either a direct virtiofs or EROFS boot.
+boot_guest() {
+  net_cfg
+  mount_disks
+  if [ "${initos_prepared_9p:-0}" = 1 ]; then
+    boot_prepared_9p
+    echo "INITOS-VM: prepared 9p root mount or pivot failed; powering off" >&2
+    poweroff -f
+    return 1
+  fi
+  # Bootstrap hooks take precedence over hooks in the side share.
+  local hook_dirs=/initos dir
+  [ -z "$bootstrap_share" ] || hook_dirs="$hook_dirs $bootstrap_share/initos"
+  for dir in $hook_dirs; do
+    [ -f "$dir/initos.env" ] || continue
+    echo "INITOS-VM: sourcing $dir/initos.env"
+    . "$dir/initos.env"
+    break
+  done
+  for dir in $hook_dirs; do
+    if [ -x "$dir/init" ]; then
+      echo "INITOS-VM: executing $dir/init"
+      exec "$dir/init"
+    fi
+  done
+  for dir in $hook_dirs; do
+    if [ -f "$dir/initos-pod" ]; then
+      echo "INITOS-VM: executing $dir/initos-pod"
+      "$dir/initos-pod" start
+      pod_exit=$?
+      echo "INITOS-VM: $dir/initos-pod exited with status ${pod_exit}; powering off"
+      sync
+      poweroff -f || reboot -f
+      while true; do sleep 60; done
+    fi
+  done
+  echo "INITOS-VM: no initos-pod found"
+
+  if [ -f /sysroot/sbin/init-pod ]; then
+      move_mounted_to_sysroot
+      pivot_root /sysroot /z
+      exec /sbin/init-pod start
+  elif [ -f /sysroot/usr/lib/systemd/systemd ]; then
+    move_mounted_to_sysroot
+    cd /sysroot
+    mkdir -p mnt/initos
+    pivot_root . mnt/initos || sh
+    exec /usr/lib/systemd/systemd --system 
+    #--log-level=err  --system \
+    #    --default-standard-output=tty --default-standard-error=tty
+    # --unit=rescule.target
+  else
+    exec sh
+  fi 
+}
+
+# Prepare the kernel and scratch filesystems for both bootstrap root types.
+mount_boot_filesystems() {
+  if [ "${initos_direct_root:-0}" != 1 ] && [ "${initos_prepared_9p:-0}" != 1 ]; then
+    mkdir -p \
+    /sbin /usr/bin \
+    /usr/sbin \
+    /dev \
+    /media/cdrom \
+    /media/usb \
+    /tmp \
+    /etc \
+    /dev/shm \
+    /run /proc /sys \
+    /sysroot /x /z /boot/efi /lib/modules \
+    /lib/firmware /var/cache /var/log /home /initos
+  fi
+
+  [ -c /dev/null ] || mknod -m 666 /dev/null c 1 3
+
+  if [ -e /proc/cmdline ]; then
+    return
+  fi
+
+  mount -t sysfs -o noexec,nosuid,nodev sysfs /sys
+
+  mount -t devtmpfs -o exec,nosuid,mode=0755,size=2M devtmpfs /dev 2>/dev/null \
+    || mount -t tmpfs -o exec,nosuid,mode=0755,size=2M tmpfs /dev && mdev -f -s
+
+  [ -c /dev/kmsg ] || mknod -m 660 /dev/kmsg c 1 11
+
+  mount -t proc -o noexec,nosuid,nodev proc /proc
+  [ -c /dev/ptmx ] || mknod -m 666 /dev/ptmx c 5 2
+  [ -d /dev/pts ] || mkdir -m 755 /dev/pts
+
+  mount -t devpts -o gid=5,mode=0620,noexec,nosuid devpts /dev/pts  
+  mount -t tmpfs tmpfs /run
+  mount -t tmpfs tmpfs /tmp
+  mount -t tmpfs tmpfs /home
+  if [ -d /out ] || mkdir /out 2>/dev/null; then
+    mount -t tmpfs tmpfs /out
+  fi
+}
+
+
+move_mounted_to_sysroot() {
+  cat /proc/mounts 2>/dev/null | while read DEV DIR TYPE OPTS ; do
+    if [ "$DIR" != "/" -a "$DIR" != "/sysroot" -a -d "$DIR" ]; then
+      mkdir -p /sysroot$DIR
+      mount -o move $DIR /sysroot$DIR
+    fi
+  done
+
+  sync
+}
+
+log_net_state() {
+  ip link show 2>&1 | sed 's/^/INITOS-VM: ip-link: /' >/dev/kmsg || true
+  ip addr show 2>&1 | sed 's/^/INITOS-VM: ip-addr: /' >/dev/kmsg || true
+  ip route show 2>&1 | sed 's/^/INITOS-VM: ip-route: /' >/dev/kmsg || true
+}
+
+wait_netdev() {
+  dev="$1"
+  n=0
+  while [ "$n" -lt 50 ]; do
+    [ -e "/sys/class/net/${dev}" ] && return 0
+    sleep 0.1
+    n=$((n + 1))
+  done
+  echo "INITOS-VM: network device ${dev} not found" >/dev/kmsg
+  log_net_state
+  return 1
+}
+
+net_cfg() {
+  ip link set dev lo up
+
+  # Use IPAM or static config - no DHCP in VMs please!
+
+  if [ -n "$ipv6_addr" ] ; then
+    wait_netdev eth0 || return
+
+    ip link add name br-lan type bridge
+    ip link set dev br-lan up
+
+    ip link set dev eth0 master br-lan
+    ip link set dev eth0 up
+
+    ip addr add ${ipv4_addr}/22 dev br-lan
+
+    ip -6 addr add ${ipv6_addr}/64 dev br-lan
+    ip -6 route add default via ${ipv6_gw} dev br-lan
+
+  elif [ -n "$br_addr" ] ; then
+    wait_netdev eth0 || return
+  
+    ip link add name br-lan type bridge
+    ip link set dev br-lan up
+
+    ip link set dev eth0 master br-lan
+    ip link set dev eth0 up
+
+    ip addr add ${br_addr}/17 dev br-lan
+
+  elif [ -n "$initos_ip" ] ; then
+    wait_netdev eth0 || return
+  
+    ip link set dev eth0 up
+
+    case "$initos_ip" in
+      */*) ip addr add ${initos_ip} dev eth0 ;;
+      *) ip addr add ${initos_ip}/22 dev eth0 ;;
+    esac
+  fi
+
+  if [ -n "$initos_gw" ]; then
+    ip route replace default via ${initos_gw} dev eth0 || route add default gw ${initos_gw}
+  fi
+  log_net_state
+  hostname $initos_host
+}
+
+
+if [ "$$" = "1" ]; then
+  mount_boot_filesystems
+  echo "INITOS-VM: $@" > /dev/kmsg
+
+  boot_guest
+else
+  "$@"
+fi
