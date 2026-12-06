@@ -358,6 +358,8 @@
           firmwareImages = firmwareImagesForConfig;
         };
 
+      nvidiaUserspace = pkgs.linuxPackages.nvidiaPackages.stable;
+
       # Host-transfer helper: NVIDIA compute userspace shipped with the
       # initos-host-with-nvidia root. Deliberately built from the stock
       # linuxPackages userspace (no kernel build needed here). The version
@@ -366,9 +368,6 @@
       # file into the slot payload, which the runtime sign/upgrade flow
       # compares when it needs a machine-checked pairing.
       nvidia-compute =
-        let
-          nvidiaUserspace = pkgs.linuxPackages.nvidiaPackages.stable;
-        in
         pkgs.runCommand "initos-nvidia-compute" { } ''
           imageOut="$out/opt/kernel-image"
           nvidiaCompute="$imageOut/nvidia-compute"
@@ -404,6 +403,88 @@
           test -e "$nvidiaCompute/bin/nvidia-smi"
           test -e "$nvidiaCompute/lib/libcuda.so"
         '';
+
+      # Default /run/opengl-driver tree (linked from /z/c/initos/opengl-driver):
+      # Mesa (ANV/HasVK Vulkan, GLX/EGL/DRI/GBM), VA-API (intel-media-driver +
+      # intel-vaapi-driver), Intel OpenCL + Level Zero compute runtime, and the
+      # Level Zero loader. Set legacyCompute = true for Gen8/Gen9/Gen11 hosts.
+      mkOpenglDriverIntel = { legacyCompute ? false }:
+        let
+          computePackages =
+            if legacyCompute then [
+              pkgs.intel-compute-runtime-legacy1
+              pkgs.intel-compute-runtime-legacy1.drivers
+            ] else [
+              pkgs.intel-compute-runtime
+            ];
+        in
+        pkgs.symlinkJoin {
+          name = "initos-opengl-driver-intel${lib.optionalString legacyCompute "-legacy"}";
+          paths = [
+            pkgs.mesa
+            pkgs.intel-media-driver
+            pkgs.intel-vaapi-driver
+            pkgs.level-zero
+          ] ++ computePackages;
+          postBuild = ''
+            test -d "$out/lib/dri"
+            test -e "$out/lib/dri/iris_dri.so"
+            test -e "$out/lib/dri/iHD_drv_video.so"
+            test -e "$out/lib/dri/i965_drv_video.so"
+            test -e "$out/lib/libEGL_mesa.so.0"
+            test -e "$out/lib/libGLX_mesa.so.0"
+            test -e "$out/lib/libvulkan_intel.so"
+            test -e "$out/lib/libze_loader.so.1"
+            test -e "$out/lib/libze_intel_gpu.so.1"
+            test -f "$out/share/vulkan/icd.d/intel_icd.x86_64.json"
+            test -f "$out/share/glvnd/egl_vendor.d/50_mesa.json"
+            test -f "$out/etc/OpenCL/vendors/intel-neo.icd"
+          '';
+        };
+
+      opengl-driver = mkOpenglDriverIntel { };
+      opengl-driver-intel-legacy = mkOpenglDriverIntel { legacyCompute = true; };
+
+      # NVIDIA /run/opengl-driver tree (linked from /z/c/initos/opengl-driver on
+      # GPU hosts): full merged nvidia-x11 (.out + .bin) userspace + EGL external
+      # platforms matching the kernel-host-nvidia open module version.
+      # Provides libcuda*, libGLX_nvidia*, libEGL_nvidia*, libnvidia-*,
+      # Vulkan ICD, GLVND EGL vendor JSON, OpenCL ICD, and nvidia-smi/MPS tools.
+      opengl-driver-nvidia = pkgs.symlinkJoin {
+        name = "initos-opengl-driver-nvidia-${nvidiaUserspace.version}";
+        paths = [
+          nvidiaUserspace.out
+          nvidiaUserspace.bin
+          pkgs.egl-wayland
+          pkgs.egl-gbm
+          pkgs.egl-wayland2
+          pkgs.egl-x11
+        ];
+        postBuild = ''
+          printf '%s\n' '${nvidiaUserspace.version}' > "$out/nvidia-version"
+          for bin in nvidia-smi nvidia-cuda-mps-control nvidia-cuda-mps-server; do
+            test -x "$out/bin/$bin"
+          done
+          for lib in \
+            libcuda.so \
+            libcuda.so.1 \
+            libGLX_nvidia.so.0 \
+            libEGL_nvidia.so.0 \
+            libnvidia-ml.so.1 \
+            libnvidia-opencl.so.1 \
+            libnvidia-ptxjitcompiler.so.1
+          do
+            test -e "$out/lib/$lib"
+          done
+          test -f "$out/share/vulkan/icd.d/nvidia_icd.json"
+          test -f "$out/share/glvnd/egl_vendor.d/10_nvidia.json"
+          test -f "$out/etc/OpenCL/vendors/nvidia.icd"
+        '';
+        passthru = {
+          version = nvidiaUserspace.version;
+          nvidiaPackage = nvidiaUserspace;
+        };
+      };
 
       kernel-host = (mkKernelHostPackage {
         packageName = "initos-kernel-host";
@@ -445,7 +526,10 @@
     {
       packages.${system} = {
         inherit kernel kernel-host kernel-host-nvidia docker-image nvidia-compute
+          opengl-driver opengl-driver-intel-legacy opengl-driver-nvidia
           firmwareTree firmwareImages firmwareTreeNvidia firmwareImagesNvidia;
+        opengl-driver-intel = opengl-driver;
+        opengl-driver-gpu = opengl-driver-nvidia;
         firmwareImagesLight = firmwareImages;
         default = kernel-host;
       };

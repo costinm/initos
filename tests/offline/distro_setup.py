@@ -46,7 +46,7 @@ class HostSetupTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="host-setup.", dir=TMP_ROOT) as directory:
             root = Path(directory)
             hook_path = REPO / "sidecar/bin/initos-boot-hook"
-            self.assertEqual((REPO / "sidecar/bin/initos-host-setup").resolve(), hook_path)
+            self.assertTrue(hook_path.is_file())
             source = hook_path.read_text()
             source = re.sub(
                 r"(?<![\w/.-])/(?:mnt|lib|run|z)(?=/|[\s\";])",
@@ -109,6 +109,12 @@ class HostSetupTest(unittest.TestCase):
             self.assertEqual(gpu.readlink(), root / "z/c/initos/opengl-driver")
             gpu.unlink(missing_ok=True)
             (root / "slot/nvidia-compute.erofs").touch()
+            # When /z/c/initos/opengl-driver is provisioned, link_opengl_driver
+            # links it and mount_gpu must not downgrade it to nvidia-compute.erofs.
+            lines = run()
+            self.assertEqual(gpu.readlink(), root / "z/c/initos/opengl-driver")
+            self.assertEqual(lines, ["hook"])
+            gpu.unlink(missing_ok=True)
             gpu.symlink_to("/operator/previous")
             lines = run(1, VERIFY_STATUS="1")
             self.assertTrue(any(line.startswith("verify mount_slot ") for line in lines), lines)
@@ -119,6 +125,101 @@ class HostSetupTest(unittest.TestCase):
             self.assertTrue(any(line.startswith("verify mount_slot ") for line in lines), lines)
             self.assertEqual(lines[-1], "hook")
             self.assertNotIn("initos-init", source)
+
+
+class OpenglDriverInstallTest(unittest.TestCase):
+    def test_install_opengl_driver_validation_and_switch(self):
+        host = REPO / "sidecar/bin/setup-initos-host"
+        with tempfile.TemporaryDirectory(prefix="opengl-driver-install.", dir=TMP_ROOT) as directory:
+            work = Path(directory)
+            initos_dir = work / "z/c/initos"
+            nv_ver_file = work / "nvidia-kernel-version"
+            nv_ver_file.write_text("595.112.07\n")
+            env = dict(os.environ, INITOS_NVIDIA_MODULE_VERSION_FILE=str(nv_ver_file))
+
+            def run_install(driver_path):
+                return subprocess.run(
+                    ["sh", str(host), "install_opengl_driver", str(driver_path), str(initos_dir)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+
+            # 1. Valid default (Intel/Mesa) driver tree.
+            intel = work / "intel-driver"
+            for rel in (
+                "lib/dri/iris_dri.so",
+                "lib/dri/iHD_drv_video.so",
+                "lib/libEGL_mesa.so.0",
+                "lib/libvulkan_intel.so",
+                "lib/libze_intel_gpu.so.1",
+                "share/vulkan/icd.d/intel_icd.x86_64.json",
+                "share/glvnd/egl_vendor.d/50_mesa.json",
+                "etc/OpenCL/vendors/intel-neo.icd",
+            ):
+                p = intel / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("{}\n")
+
+            res = run_install(intel)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            link = initos_dir / "opengl-driver"
+            self.assertEqual(link.readlink(), intel.resolve())
+
+            # 2. Compute-only nvidia-compute tree must be rejected without changing link.
+            compute_only = work / "nvidia-compute"
+            for rel in ("bin/nvidia-smi", "lib/libcuda.so.1"):
+                p = compute_only / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("stub\n")
+            res = run_install(compute_only)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("share/vulkan/icd.d", res.stderr)
+            self.assertEqual(link.readlink(), intel.resolve())
+
+            # 3. Full NVIDIA driver tree matching kernel version succeeds.
+            nvidia = work / "nvidia-driver"
+            for rel in (
+                "bin/nvidia-smi",
+                "bin/nvidia-cuda-mps-control",
+                "bin/nvidia-cuda-mps-server",
+                "lib/libcuda.so.1",
+                "lib/libGLX_nvidia.so.0",
+                "lib/libEGL_nvidia.so.0",
+                "share/vulkan/icd.d/nvidia_icd.json",
+                "share/glvnd/egl_vendor.d/10_nvidia.json",
+                "etc/OpenCL/vendors/nvidia.icd",
+            ):
+                p = nvidia / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("stub\n")
+            (nvidia / "nvidia-version").write_text("595.112.07\n")
+
+            res = run_install(nvidia)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertEqual(link.readlink(), nvidia.resolve())
+
+            # 4. Mismatched NVIDIA kernel/userspace version must fail closed.
+            (nvidia / "nvidia-version").write_text("595.84\n")
+            res = run_install(nvidia)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("version mismatch", res.stderr)
+            self.assertEqual(link.readlink(), nvidia.resolve())
+
+            # 5. Missing EGL vendor metadata must fail closed.
+            no_egl = work / "no-egl"
+            for rel in (
+                "lib/libGLX_nvidia.so.0",
+                "share/vulkan/icd.d/nvidia_icd.json",
+                "etc/OpenCL/vendors/nvidia.icd",
+            ):
+                p = no_egl / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("stub\n")
+            res = run_install(no_egl)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("egl_vendor.d", res.stderr)
+            self.assertEqual(link.readlink(), nvidia.resolve())
 
 
 class ThinLauncherTest(unittest.TestCase):
@@ -191,6 +292,6 @@ class ThinLauncherTest(unittest.TestCase):
 
 if __name__ == "__main__":
     if "--list" in sys.argv[1:]:
-        print("distro_setup: HostAccountPolicyTest HostSetupTest ThinLauncherTest")
+        print("distro_setup: HostAccountPolicyTest HostSetupTest OpenglDriverInstallTest ThinLauncherTest")
     else:
         unittest.main()

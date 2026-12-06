@@ -17,9 +17,12 @@
           allowUnfreePredicate = pkg: true;
         };
       };
+      gpuProfile = import ./profile.nix { inherit pkgs; llama-cpp = pkgs.llama-cpp; };
     in
     {
-      packages.${system}.default =
-        (import ./profile.nix { inherit pkgs; llama-cpp = pkgs.llama-cpp; }).profile;
+      packages.${system} = {
+        default = gpuProfile.profile;
+        opengl-driver = gpuProfile.opengl-driver;
+      };
     };
 }

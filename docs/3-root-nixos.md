@@ -16,6 +16,10 @@ InitOS: disable the NixOS bootloader and initrd, and put host networking,
 login authorization and any service enablement in the NixOS configuration.
 InitOS supplies the kernel and mounts STATE and the shared Nix store.
 
+The standard setup binds `/z/c/nix` at `/nix` before running the launcher.
+If `/nix` lives on another filesystem, arrange that mount before NixOS
+activation, or [seed a separate OS store](nixos-split-stores.md).
+
 Set `SOURCE` to your flake and `NAME` to its configuration name. On the
 x86-64 Linux builder:
 
@@ -38,8 +42,7 @@ nix copy --to "ssh://$HOST" "$SYSTEM"
 ```
 
 
-If you prefer to build on the target, run either build recipe there and
-skip the copy.
+If the builder is also the target, skip `nix copy`.
 
 ## Create a writable root once
 
@@ -74,7 +77,8 @@ NixOS still owns it, use a [separate profile](multiple-roots.md).
 
 For console password login, preserve `/etc/shadow` when migrating or
 [set a password from recovery](nixos-migration.md#4-stage-the-nixos-roots)
-after the first activation. Boot `ROOTA` and verify access. If you use
+after the first activation. [Migrate networking and SSH access](nixos-migration.md#before-the-first-boot)
+before switching roots. Boot `ROOTA` and verify access. If you use
 `mesh-init.service`, enable it in your flake or during offline root setup;
 InitOS does not install systemd units at boot.
 

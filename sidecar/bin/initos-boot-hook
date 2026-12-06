@@ -1,12 +1,22 @@
 #!/usr/bin/env bash
+# Post init hook - run after systemd or mesh-init have taken control.
+# 
 # Rust mounts firmware and kernel modules. This hook adds optional GPU
 # userspace after handoff and runs the machine-local rc.local.
+
 set -uo pipefail
 
 export PATH=/mnt/initos/opt/initos/bin:/mnt/initos/opt/busybox/bin:/opt/initos/bin:/run/current-system/sw/bin:/opt/busybox/bin:/usr/local/bin:/usr/bin:/bin:$PATH
 INITOS="${INITOS:-$(command -v initos || echo /opt/initos/bin/initos)}"
 mount_gpu() {
     local device backing image previous=
+    # Preserve an explicitly provisioned machine-local /z/c/initos/opengl-driver
+    # (e.g. merged NVIDIA x11 + compute tree) rather than replacing it with the
+    # compute-only slot bundle.
+    if [ -d /z/c/initos/opengl-driver ] &&
+       [ "$(readlink /run/opengl-driver 2>/dev/null || true)" = /z/c/initos/opengl-driver ]; then
+        return 0
+    fi
     device=$(findmnt -no SOURCE "/mnt/modules/$(uname -r)" 2>/dev/null) || return 0
     [ -n "$device" ] || return 0
     backing=$(losetup -nl --output BACK-FILE "$device" 2>/dev/null | tail -n1) || return 0

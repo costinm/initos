@@ -1,14 +1,17 @@
-# InitOS signed-slot default, reviewed against the pinned ssh-mesh manifest.
-# Same-name operator units replace this whole unit; never seed it into HOME.
-# Supervise the existing server eagerly, retaining its identity/auth/listeners.
+# This is the main mesh service provided by mesh-init: SSH and HTTPS with forwarding and policies.
+# ssh-mesh can also act as an internet gateway.
+
 [Service]
 Type = "exec"
+
+# TODO: should be activated, unlike lmesh it doesn't participate in discovery
 Restart = "always"
 RestartSec = "2s"
-# Prefer the verified slot on distro roots; standalone roots use /opt.
 ExecStart = "ssh-mesh"
+
 User = "150"
 Group = "150"
+
 OOMScoreAdjust = -900
 
 [Resources]
@@ -29,7 +32,6 @@ Type = "stream"
 Address = "0.0.0.0:8080"
 Name = "http"
 
-# Public web listeners are bound by mesh-init and passed to the non-root child.
 [[Socket.Listen]]
 Type = "stream"
 Address = "0.0.0.0:80"
@@ -46,12 +48,16 @@ Address = "/run/mesh/ssh-mesh/mesh.sock"
 Name = "jsonl"
 
 [Environment]
+# TODO: need more defaults, too much ceremony
 PATH = "/mnt/initos/opt/ssh-mesh/bin:/opt/ssh-mesh/bin:/mnt/initos/opt/busybox/bin:/opt/busybox/bin"
+
 RUST_LOG = "info"
 SSH_PORT = "15022"
 HTTP_PORT = "8080"
+
 SSH_BASEDIR = "/home/ssh-mesh/.ssh"
 SSH_MUX = "/home/ssh-mesh/run/ssh-mesh/mux"
+
 MESH_HOME_BASE = "/home"
 MESH_OPT_BASE = "/opt"
 MESH_RUN_BASE = "/run/mesh"

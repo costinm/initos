@@ -140,7 +140,47 @@ umount "$ROOT/dev"
 umount "$ROOT/nix"
 ```
 
-Use that root’s named profile if it has one.
+Use that root’s named profile if it has one, and bind `/z/nix` instead
+if it uses a [separate OS store](nixos-split-stores.md).
+
+### Before the first boot
+
+Carry over login and SSH access. On a cross-distro migration, preserve
+the needed shadow entries and declare matching users and IDs in NixOS;
+don’t import the old distro’s service accounts. For example, on a fresh
+target root, merge matching entries into its existing shadow instead of
+replacing the file (its system accounts must stay):
+
+```sh
+(umask 077
+ grep -E '^(root|system|build):' /etc/shadow | while IFS= read -r e; do
+   u=${e%%:*}
+   if grep -q "^$u:" "$ROOT/etc/shadow"; then
+     sed -i "s|^$u:.*|$e|" "$ROOT/etc/shadow"
+   else
+     echo "$e" >> "$ROOT/etc/shadow"
+   fi
+ done)
+```
+
+To set a password without carrying one over, mint a SHA-512-crypt hash
+(`openssl passwd -6`) and place it in the account’s shadow entry.
+
+Keep SSH host keys and confirm authorized keys are installed or in the
+shared home. Locked accounts still need a separate login password if
+they’ll use the console.
+
+```sh
+ip -br addr
+ip route
+ip -6 route
+bridge link
+```
+
+Translate interfaces, bridges, addresses, gateways and DNS into the new
+NixOS config. Copy saved Wi-Fi profiles if used. Add `bridge-utils` and
+`ifupdown-ng` if you need `brctl`, `ifup`, or `ifdown`; don’t run ifupdown
+and NixOS networking on the same interfaces.
 
 ## 5. Test boots
 

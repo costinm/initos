@@ -12,7 +12,7 @@ set -e
 # TOP or SRC - the top level directory of the pod, default /home/$POD or `pwd`.
 # WORK - TOP/target/work
 # SHARE - WORK/share
-# NIX_PROFILE (TOP/target/nix/profiles) - a nix profile with the VMs, img/kernel, etc.
+# NIX_PROFILE - optional profile exposed to mesh app/host guests.
 # 
 #
 # Directory layout on host:
@@ -22,7 +22,7 @@ set -e
 #      (default: user ${HOME/.cache/c/${POD}} )
 #    SRC - $HOME/apps/${POD} - source directory, configs
 #
-#    VIRT - kernel,  modules - read only (/opt/initos)
+#    VIRT - VM runtime directory (default: /opt/vm)
 #    IMGDIR - RW disks for the pod, rootfs and data dirs.
 # 
 # Layout inside container/VM:
@@ -65,36 +65,15 @@ if [ -z "${POD:-}" ]; then
 fi
 
 
-# Directory with hypervisor binaries, kernel, recovery
-if [ -z "${NIX_PROFILE:-}" ]; then
-    if [ -e "${PWD}/target/nix/profiles" ]; then
-        NIX_PROFILE="${PWD}/target/nix/profiles"
-    else
-      # vrun script in the nix profile (relative paths to bin/vrun)    
-      SCRIPT_DIR=$(dirname "$0")
-      if [ "$SCRIPT_DIR" = "." ] && command -v "$0" >/dev/null 2>&1; then
-          SCRIPT_DIR=$(dirname "$(command -v "$0")")
-      fi
-      NIX_PROFILE=$(dirname "$SCRIPT_DIR")
-    fi
-fi
-
-# Make sure the NIX_PROFILE is in the path
-if [ -d "${NIX_PROFILE}/bin" ]; then
-  case ":${PATH:-}:" in
-    *":${NIX_PROFILE}/bin:"*) ;;
-    *) export PATH="${NIX_PROFILE}/bin:${PATH:-}" ;;
-  esac
-fi
-
-# Base dir for the virt binaries.
-VIRT=${VIRT:-${NIX_PROFILE}}
+# Base dir for VM artifacts; independent of the guest's Nix profile.
+VIRT=${VIRT:-/opt/vm}
 
 # Images - including RW disks
 IMGDIR=${IMGDIR:-/z/vol/images}
 
 # sockets, temp files
 WORK=${WORK:-/run/virt/${POD}}
+default_vm_share="${WORK}/share"
 if [ -z "${VM_SHARE:-}" ]; then
   SSH_MESH_VRUN_DEFAULT_VM_SHARE=1
   VM_SHARE="${WORK}/share"
@@ -179,7 +158,6 @@ mesh_prepare_app_vm() {
   VM_SHARE="${share_dir}"
 
   VIRT_KERNEL="${VIRT_KERNEL:-${SSH_MESH_APP_VM_KERNEL:-}}"
-  VIRT_ROOTFS="${VIRT_ROOTFS:-${SSH_MESH_APP_VM_ROOTFS:-}}"
   VIRT_MODULES="${VIRT_MODULES:-${SSH_MESH_APP_VM_MODULES:-${SSH_MESH_VM_MODULES:-}}}"
   VIRT_BUSYBOX="${VIRT_BUSYBOX:-/opt/busybox/bin/busybox}"
   VIRT_INITOS_INIT_VM="${VIRT_INITOS_INIT_VM:-/opt/initos/bin/initos-init-vm}"
@@ -258,7 +236,6 @@ mesh_prepare_app_vm() {
   fi
 
   echo "${node} kernel: ${VIRT_KERNEL}"
-  echo "${node} rootfs: ${VIRT_ROOTFS}"
   echo "${node} src share: ${share_dir}"
   echo "${node} HOME inside guest: /home/${app_home}"
   echo "${node} persistent HOME source: ${state_home_dir}"
@@ -270,15 +247,12 @@ mesh_prepare_host_vm() {
   local node="${SSH_MESH_VM_NODE:-${POD}}"
   local root_dir
   local template_dir
-  local artifact_dir
   local state_dir
   local share_dir
   local initos_pod_src
-  local vm_artifact_dir
 
   root_dir="${SSH_MESH_STATE_ROOT:-${VRUN_STATE_ROOT:-${PWD}/target/vrun}}"
   template_dir="${SSH_MESH_HOST_TEMPLATE_DIR:-${VRUN_TEMPLATE_DIR:-${SRC:-}}}"
-  artifact_dir="${SSH_MESH_DIST_DIR:-${VRUN_DIST_DIR:-${PWD}/target/dist}}"
   state_dir="${SSH_MESH_HOST_STATE_DIR:-${VRUN_STATE_DIR:-${root_dir}/${node}}}"
   share_dir="${SSH_MESH_VM_SHARE_DIR:-${VRUN_SHARED_DIR:-${root_dir}}}"
 
@@ -294,9 +268,7 @@ mesh_prepare_host_vm() {
     SRC="${SRC:-${template_dir}}"
   fi
 
-  VIRT="${VIRT:-${NIX_PROFILE:-${artifact_dir}}}"
   VIRT_KERNEL="${VIRT_KERNEL:-${SSH_MESH_HOST_VM_KERNEL:-}}"
-  VIRT_ROOTFS="${VIRT_ROOTFS:-${SSH_MESH_HOST_VM_ROOTFS:-${artifact_dir}/img/ssh-mesh.erofs}}"
   VIRT_MODULES="${VIRT_MODULES:-${SSH_MESH_HOST_VM_MODULES:-}}"
   virt="${virt:-${SSH_MESH_VM_HYPERVISOR:-}}"
   NO_NET="${NO_NET:-}"
@@ -326,8 +298,7 @@ mesh_prepare_host_vm() {
     "${state_dir}/vm" \
     "${root_dir}/shared" \
     "${root_dir}/${node}/home" \
-    "${root_dir}/initos" \
-    "${root_dir}/vm-artifacts"
+    "${root_dir}/initos"
 
   if [ -d "${template_dir}/home" ]; then
     for app_home in "${template_dir}/home/"*; do
@@ -347,17 +318,11 @@ mesh_prepare_host_vm() {
     cp "${initos_pod_src}" "${root_dir}/initos/initos-pod"
   fi
 
-  vm_artifact_dir="${root_dir}/vm-artifacts"
-  if [ -f "${artifact_dir}/img/ssh-mesh.erofs" ]; then
-    cp -f "${artifact_dir}/img/ssh-mesh.erofs" "${vm_artifact_dir}/ssh-mesh.erofs"
-  fi
-
   echo "${node} kernel: ${VIRT_KERNEL}"
-  echo "${node} rootfs: ${VIRT_ROOTFS}"
   echo "${node} modules: ${VIRT_MODULES}"
   echo "${node} src share: ${VM_SHARE}"
   echo "${node} HOME inside guest: /home/system"
-  echo "${node} persistent HOME source: /src/${node}/home/system"
+  echo "${node} persistent HOME source: ${root_dir}/${node}/home/system"
   echo "${node} host forwards: 127.0.0.1:${SSH_MESH_VM_HOST_SSH_PORT}->${SSH_MESH_VM_GUEST_SSH_PORT}, 127.0.0.1:${SSH_MESH_VM_HOST_HTTP_PORT}->${SSH_MESH_VM_GUEST_HTTP_PORT}"
   echo "${node} guest network: ${vm_ip} via ${vm_gw}"
 }
@@ -426,11 +391,6 @@ virt_resolve_layout() {
     "${VIRT_ROOT}/vmlinuz" \
     "${VIRT}/vmlinux" \
     "${VIRT}/vmlinuz" 2>/dev/null || true)}
-  VIRT_ROOTFS=${VIRT_ROOTFS:-$(virt_first_file \
-    "${VIRT_IMG}/ssh-mesh.erofs" \
-    "${VIRT_IMG}/initos.erofs" \
-    "${VIRT_ROOT}/initos.erofs" \
-    "${VIRT}/initos.erofs" 2>/dev/null || true)}
   VIRT_MODULES=${VIRT_MODULES:-$(virt_first_file \
     "${VIRT_IMG}/modules-cloud.erofs" \
     "${VIRT_IMG}/modules-cloudfs.erofs" \
@@ -461,18 +421,13 @@ virt_resolve_layout() {
     "${VIRT}/crosvm" 2>/dev/null || command -v crosvm || true)}
 
   [ -n "${VIRT_KERNEL}" ] || {
-    echo "Missing VM kernel. Set VIRT to a Nix VM profile or set VIRT_KERNEL." >&2
+    echo "Missing VM kernel. Set VIRT to the VM runtime directory or set VIRT_KERNEL." >&2
     exit 1
   }
-  case "${CMD:-}" in
-    start_mounted|start_composefs) ;;
-    *)
-      [ -n "${VIRT_BUSYBOX}" ] || {
-        echo "Missing busybox. Set VIRT to a Nix VM profile or set VIRT_BUSYBOX." >&2
-        exit 1
-      }
-      ;;
-  esac
+  [ -n "${prepared_root:-}${VIRT_MESH_INIT:-}${VIRT_BUSYBOX}" ] || {
+    echo "Missing busybox. Set VIRT to the VM runtime directory or set VIRT_BUSYBOX." >&2
+    exit 1
+  }
 }
 
 virt_binary_available() {
@@ -565,9 +520,70 @@ cleanup_pid_file() {
   rm -f "${pid_file}"
 }
 
+paths_disjoint() {
+  case "${1%/}/" in "${2%/}/"*) return 1 ;; esac
+  case "${2%/}/" in "${1%/}/"*) return 1 ;; esac
+}
+
+vm_init_mesh() {
+  local share_dir="$1"
+  [ -f "$VIRT_MESH_INIT" ] && [ -x "$VIRT_MESH_INIT" ] || {
+    echo "VIRT_MESH_INIT must point to an executable static mesh-init." >&2
+    return 1
+  }
+  if [ -L "$share_dir" ]; then
+    echo "VIRT_MESH_INIT requires a fresh bootstrap directory, not a symlink." >&2
+    return 1
+  fi
+  mkdir -p "$WORK" "$share_dir"
+  # Idempotent: reuse an already staged share (e.g. after stop/start) instead
+  # of requiring an empty directory. Anything else pre-existing is refused so
+  # a non-mesh guest tree is never booted as a mesh-init root by accident.
+  if [ -x "$share_dir/bin/mesh-init" ]; then
+    return 0
+  fi
+  if [ -n "$(ls -A "$share_dir")" ]; then
+    echo "VIRT_MESH_INIT requires an empty or already staged VM_SHARE: $share_dir" >&2
+    return 1
+  fi
+  mkdir -p "$share_dir"/bin "$share_dir"/dev "$share_dir"/proc \
+    "$share_dir"/sys "$share_dir"/run "$share_dir"/tmp \
+    "$share_dir"/x "$share_dir"/etc/mesh-init
+  install -m 0755 "$VIRT_MESH_INIT" "$share_dir/bin/mesh-init"
+  if [ -d "$SRC/etc/mesh-init" ]; then
+    cp -R "$SRC/etc/mesh-init/." "$share_dir/etc/mesh-init/"
+  fi
+}
+
 vm_init() {
   virt_resolve_layout
+  if [ -n "${prepared_root:-}" ]; then
+    local work
+    work=$(realpath -m -- "$WORK") || return 1
+    paths_disjoint "$work" "$prepared_root" || {
+      echo "WORK must not overlap the prepared root: $prepared_root" >&2
+      return 1
+    }
+    mkdir -p "$WORK"
+    VM_SHARE="$prepared_root"
+    return
+  fi
   local share_dir="${VM_SHARE:-${WORK}/share}"
+  if [ "${VM_PRIVATE_SHARE:-0}" = 1 ]; then
+    mkdir -p "$share_dir"
+    [ "$(readlink /proc/self/ns/mnt)" != "$(readlink /proc/1/ns/mnt)" ] &&
+      [ "$(findmnt -n -o PROPAGATION -T "$share_dir")" = private ] ||
+      { echo "Start vrun in a private mount namespace" >&2; return 1; }
+    mount -t tmpfs -o mode=0755,size=16m tmpfs "$share_dir"
+    virtiofsd_sandbox=${virtiofsd_sandbox:-namespace}
+  fi
+  if [ -n "${VIRT_MESH_INIT:-}" ]; then
+    vm_init_mesh "$share_dir" || return 1
+    if [ "${VM_PRIVATE_SHARE:-0}" = 1 ]; then
+      mount -o remount,ro "$share_dir"
+    fi
+    return
+  fi
 
   # if [ ! -d ${WORK}/share/lib/modules ]; then
   #   # Loading Nvidia drivers from share modules doesn't work - using separate volumes.
@@ -579,19 +595,20 @@ vm_init() {
 
   # Config and binaries for startup - this sets up the tmpfs work dir
   # On restart it will not re-create it.
-  if [ ! -d ${share_dir}/initos ]; then
+  if [ ! -d "${share_dir}/initos" ]; then
     echo "Creating ${share_dir}/initos and setting bind mounts"
-    mkdir -p ${share_dir}/initos
-    if [ -f ${SRC}/vm-init ]; then
-      ${SRC}/vm-init share
+    mkdir -p "$share_dir/initos"
+    if [ -x "$SRC/vm-share" ]; then
+      WORK="$WORK" VM_SHARE="$share_dir" VM_PRIVATE_SHARE="${VM_PRIVATE_SHARE:-0}" \
+        "$SRC/vm-share" || return 1
     fi
   fi
 
   if [ -f ${SRC}/initos.env ]; then 
     cp ${SRC}/initos.env ${share_dir}/initos/initos.env
   fi
-  if [ -f ${SRC}/vm-init ]; then 
-    cp ${SRC}/vm-init ${share_dir}/initos/init
+  if [ -f "$SRC/vm-init" ]; then
+    cp "$SRC/vm-init" "$share_dir/initos/init"
   fi
 
   if [ -f ${SRC}/initos-pod ]; then 
@@ -602,18 +619,59 @@ vm_init() {
     ${share_dir}/opt/initos/bin ${share_dir}/opt/busybox/bin
 
   if [ ! -e ${share_dir}/bin/sh ]; then
-    cp ${VIRT_BUSYBOX} ${share_dir}/bin
+    cp "${VIRT_BUSYBOX}" "${share_dir}/bin/busybox"
     (cd ${share_dir}/bin && ln -s busybox sh)
   fi
   if [ ! -e ${share_dir}/opt/busybox/bin/sh ]; then
     cp ${VIRT_BUSYBOX} ${share_dir}/opt/busybox/bin/busybox
     (cd ${share_dir}/opt/busybox/bin && ln -s busybox sh)
   fi
+  local init_vm="${VIRT_INITOS_INIT_VM:-}" applets applet
+  if [ -z "$init_vm" ]; then
+    init_vm="$(dirname "$0")/../../sidecar/bin/initos-init-vm"
+  fi
+  [ -f "$init_vm" ] || {
+    echo "Missing VM init. Set VIRT_INITOS_INIT_VM or use a VM runtime with initos-init-vm." >&2
+    return 1
+  }
+  mkdir -p "$share_dir"/dev "$share_dir"/proc "$share_dir"/sys \
+    "$share_dir"/run "$share_dir"/tmp "$share_dir"/home "$share_dir"/out \
+    "$share_dir"/sysroot "$share_dir"/x "$share_dir"/z "$share_dir"/lib/modules
+  install -m 0755 "$init_vm" "$share_dir/opt/initos/bin/initos-init-vm" || return 1
+  applets=$("$share_dir/opt/busybox/bin/busybox" --list) || return 1
+  for applet in $applets; do
+    [ -e "$share_dir/opt/busybox/bin/$applet" ] ||
+      ln -s busybox "$share_dir/opt/busybox/bin/$applet"
+  done
+  if [ "${VM_PRIVATE_SHARE:-0}" = 1 ]; then
+    mount -o remount,ro "$share_dir"
+  fi
+}
+
+vm_boot_options() {
+  # Keep the guest superblock writable so writable host subdirectories work
+  # even when virtiofsd does not announce separate submounts.
+  vm_root_cmd="root=src rootfstype=virtiofs rw"
+  vm_disk_index=0
+  if [ -n "${prepared_root:-}" ]; then
+    vm_root_cmd="$vm_root_cmd init=$prepared_init"
+    if [ "$prepared_init" = /opt/initos/bin/initos-init-vm ]; then
+      vm_root_cmd="$vm_root_cmd initos_direct_root=1"
+    fi
+  elif [ -n "${VIRT_MESH_INIT:-}" ]; then
+    vm_root_cmd="$vm_root_cmd init=/bin/mesh-init MESH_INIT_VM=1"
+  else
+    vm_root_cmd="$vm_root_cmd init=/opt/initos/bin/initos-init-vm initos_direct_root=1"
+  fi
+}
+
+vm_next_disk() {
+  vm_disk="/dev/vd$(printf '%s' abcdefghijklmnopqrstuvwxyz | cut -c "$((vm_disk_index + 1))")"
+  vm_disk_index=$((vm_disk_index + 1))
 }
 
 
-# Start a single Virtiofsd - should be mounted as /z - the init script will
-# take care of this and also detect if a rootfs is present.
+# Start a single virtiofsd for the guest root.
 # Use bind mounts to manage the content.
 run_virtiofsd() {
   local base=${1:-${WORK}}
@@ -621,7 +679,7 @@ run_virtiofsd() {
   dir=${VM_SHARE:-${base}/share}
 
   [ -n "${VIRT_VIRTIOFSD:-}" ] || {
-    echo "Missing virtiofsd. Set VIRT to a Nix VM profile or set VIRT_VIRTIOFSD." >&2
+    echo "Missing virtiofsd. Set VIRT to the VM runtime directory or set VIRT_VIRTIOFSD." >&2
     exit 1
   }
 
@@ -632,27 +690,28 @@ run_virtiofsd() {
 
   rm -f ${WORK}/virtiofs.sock || true
 
-  # Faster than virtio-9p or regular 9p/nfs
   # FUSE messages over vhost-user socket
   # DAX (using host buffers) not enabled.
   # Keep startup lean for the default VM smoke path. The namespace sandbox and
   # inode file-handle probes are configurable, but both are slow/noisy on the
   # bind-mounted development filesystems used by these tests.
-  virtiofsd_opts="--socket-path=${WORK}/virtiofs.sock"
-  virtiofsd_opts="${virtiofsd_opts} --shared-dir=${dir}"
-  virtiofsd_opts="${virtiofsd_opts} --tag=${virtiofs_tag:-src}"
+  virtiofsd_opts="--tag=src"
   virtiofsd_opts="${virtiofsd_opts} --cache=${virtiofsd_cache:-auto}"
   virtiofsd_opts="${virtiofsd_opts} --thread-pool-size=${virtiofsd_thread_pool_size:-0}"
   virtiofsd_opts="${virtiofsd_opts} --sandbox ${virtiofsd_sandbox:-none}"
   virtiofsd_opts="${virtiofsd_opts} --inode-file-handles=${virtiofsd_inode_file_handles:-never}"
   virtiofsd_opts="${virtiofsd_opts} --log-level=${virtiofsd_log_level:-error}"
+  if [ "${virtiofsd_announce_submounts:-1}" = 0 ]; then
+    virtiofsd_opts="${virtiofsd_opts} --no-announce-submounts"
+  fi
   if [ "${virtiofsd_xattr:-0}" != "0" ]; then
     virtiofsd_opts="${virtiofsd_opts} --xattr"
   fi
   if [ "${virtiofsd_allow_direct_io:-1}" != "0" ]; then
     virtiofsd_opts="${virtiofsd_opts} --allow-direct-io"
   fi
-  ${VIRT_VIRTIOFSD} ${virtiofsd_opts} > ${WORK}/virtiofs.log  2>&1 &
+  "${VIRT_VIRTIOFSD}" "--socket-path=${WORK}/virtiofs.sock" "--shared-dir=${dir}" \
+    ${virtiofsd_opts} > "${WORK}/virtiofs.log" 2>&1 &
       
     # Default sandbox is namespace, doesn't work in chroot  
     # --allow-mmap should only be used with exclusive access
@@ -698,17 +757,12 @@ chvirt() {
   local p="$@"
 
   validate_pod_name
-  vm_init
+  vm_init || return 1
 
   # OPTS - cloud-hypervisor/qemu options
   # CMD_OPTS - kernel command line options
   
-  [ -n "${VIRT_ROOTFS}" ] || {
-    echo "Missing rootfs image. Set VIRT to a Nix VM profile or set VIRT_ROOTFS." >&2
-    exit 1
-  }
-
-  # Use the immutable initos EROFS as root and virtiofs only as the host share.
+  vm_boot_options
   run_virtiofsd ${WORK}  
 
   OPTS="$OPTS --pvpanic"
@@ -721,12 +775,12 @@ chvirt() {
     OPTS="$OPTS --balloon size=${vm_balloon},deflate_on_oom=on "
   fi
 
-  local ch_disks="direct=off,image_type=raw,path=${VIRT_ROOTFS},readonly=on"
-  if [ -n "${VIRT_MODULES}" ]; then
+  local ch_disks=""
+  if [ -n "${VIRT_MODULES}" ] && [ -z "${VIRT_MESH_INIT:-}" ]; then
+    vm_next_disk
     ch_disks="${ch_disks} direct=off,image_type=raw,path=${VIRT_MODULES},readonly=on"
-    CMD_OPTS="$CMD_OPTS initos_modules=/dev/vdb"
+    CMD_OPTS="$CMD_OPTS initos_modules=$vm_disk"
   fi
-  OPTS="$OPTS --disk ${ch_disks}"
   OPTS="$OPTS --fs tag=src,socket=${WORK}/virtiofs.sock,num_queues=1,queue_size=1024"
   OPTS="$OPTS --kernel ${VIRT_KERNEL}"
   
@@ -750,14 +804,15 @@ chvirt() {
     CMD_OPTS="$CMD_OPTS initos_ip=${vm_ip:-192.168.5.2/24} initos_gw=${vm_gw:-192.168.5.1}"
   fi
   
-  CMD_OPTS="$CMD_OPTS root=/dev/vda rootfstype=erofs rootwait init=/opt/initos/bin/initos-init-vm ro"
+  CMD_OPTS="$CMD_OPTS $vm_root_cmd"
   CMD_OPTS="$CMD_OPTS trace_clock=global panic=1  panic_on_oops=1 reboot=acpi "
   
-  DISKS=""
-
   if [ -f ${IMGDIR}/${POD}-rootfs.img ] ; then
-      DISKS="${DISKS} --disk path=${IMGDIR}/${POD}-rootfs.img"
-      CMD_OPTS="${CMD_OPTS} initos_root=/dev/vda "
+      vm_next_disk
+      ch_disks="${ch_disks} image_type=raw,path=${IMGDIR}/${POD}-rootfs.img"
+       if [ -z "${prepared_root:-}" ]; then
+         CMD_OPTS="${CMD_OPTS} initos_root=$vm_disk"
+       fi
   fi
 
   # All disks under ${IMGDIR} with file name starting with ${POD} are added as additional disks.
@@ -765,7 +820,7 @@ chvirt() {
 
   for disk in $EXTRA_DISKS; do
     if [ -f ${disk} ]; then
-      DISKS="${DISKS} --disk path=${disk}"
+      ch_disks="${ch_disks} image_type=raw,path=${disk}"
     fi
   done
   
@@ -774,14 +829,14 @@ chvirt() {
   fi
 
   if [ -f ${IMGDIR}/${POD}-cache.img ]; then
-    DISKS="${DISKS} --disk path=${IMGDIR}/${POD}-cache.img"
+    ch_disks="${ch_disks} image_type=raw,path=${IMGDIR}/${POD}-cache.img"
     CMD_OPTS="${CMD_OPTS} initos_data=LABEL=CACHE"
   fi
 
   if [ -f ${IMGDIR}/sidecar.img ]; then
-    DISKS="${DISKS} --disk path=${IMGDIR}/sidecar.img,readonly=on"
+    ch_disks="${ch_disks} image_type=raw,path=${IMGDIR}/sidecar.img,readonly=on"
   fi
-  OPTS="$OPTS $DISKS"
+  [ -z "$ch_disks" ] || OPTS="$OPTS --disk $ch_disks"
     
   rm -f ${WORK}/ch.sock
   rm -f ${WORK}/serial.socket
@@ -789,7 +844,10 @@ chvirt() {
   
   CMD_OPTS="$CMD_OPTS initos_cmd=\"${p}\""
   
-  if [ -n "${STDIO_ACTIVATION}" ]; then
+  if [ -n "${VIRT_MESH_INIT:-}" ] && [ -n "${STDIO_ACTIVATION}" ]; then
+    OPTS="$OPTS --serial off --console file=${WORK}/console.log "
+    CMD_OPTS="$CMD_OPTS console=hvc0 "
+  elif [ -n "${STDIO_ACTIVATION}" ]; then
     OPTS="$OPTS --serial file=${WORK}/console.log --console off "
     CMD_OPTS="$CMD_OPTS console=ttyS0 initos_mode=stdio "
   elif [ -n "${VSOCK_CID}" ]; then
@@ -805,202 +863,83 @@ chvirt() {
   exec ${VIRT_CLOUD_HYPERVISOR} $OPTS --cmdline "${CMD_OPTS}"
 }
 
-# Shared VM launch helper for start_mounted and start_composefs.
-vm_launch_shares() {
-  tree=$1
-  share_mode=$2
-  cfs_opts=$3
-  meta_disk=${4:-}
-
-  : "${VM_STATE_DIR:?set VM_STATE_DIR to a dedicated per-VM directory}"
-  virt_resolve_layout
-  : "${VIRT_ROOTFS:?set VIRT_ROOTFS to the InitOS sidecar}"
-  case "${virt:-ch}" in
-    ch|cloud-hypervisor)
-      : "${VIRT_CLOUD_HYPERVISOR:?cloud-hypervisor is required}"
-      : "${VIRT_VIRTIOFSD:?virtiofsd is required}"
+select_prepared_root() {
+  prepared_root=
+  local candidate="${POD_BASE:-/x/vol}/${POD}/rootfs"
+  local compat=
+  [ "${VM_PRIVATE_SHARE:-0}" = 0 ] || compat=1
+  [ "${SSH_MESH_VRUN_APP:-0}" = 0 ] || compat=1
+  [ "${SSH_MESH_VRUN_HOST:-0}" = 0 ] || compat=1
+  [ "$VM_SHARE" = "$default_vm_share" ] || compat=1
+  case "${VIRT_ROOT_MODE:-auto}" in
+    auto)
+      [ -z "$compat" ] || return 0
+      [ -e "$candidate" ] || [ -L "$candidate" ] || return 0
       ;;
-    crosvm)
-      : "${VIRT_CROSVM:?crosvm is required}"
-      : "${VIRT_VIRTIOFSD:?virtiofsd is required}"
+    prepared)
+      [ -z "$compat" ] || {
+        echo "VIRT_ROOT_MODE=prepared conflicts with legacy share or mesh setup." >&2
+        return 1
+      }
       ;;
-    qemu|qemu9p)
-      : "${VIRT_QEMU:?qemu-system-x86_64 is required}"
-      ;;
-    *)
-      echo "Unsupported hypervisor '${virt:-}' (expected ch, crosvm, or qemu9p)" >&2
-      exit 2
-      ;;
+    *) return 0 ;;
   esac
-
-  umask 077
-  mkdir -p "$WORK" "$VM_STATE_DIR"
-  tree=$(realpath "$tree")
-  state=$(realpath "$VM_STATE_DIR")
-  work=$(realpath "$WORK")
-  if [ -n "$meta_disk" ]; then
-    meta_disk=$(realpath "$meta_disk")
-  fi
-  # Never make the workload or launcher sockets reachable via the RW share.
-  for pair in "$tree/" "$work/"; do
-    case "$pair" in "$state/"*) echo "State overlaps workload or launcher directory" >&2; exit 1;; esac
-    case "$state/" in "$pair"*) echo "State overlaps workload or launcher directory" >&2; exit 1;; esac
-  done
-  exec 8>"$work/mounted.lock" 9<"$state"
-  flock -n 8 && flock -n 9 || exit 1
-  tree_pid= state_pid= vm_pid=
-  cleanup_mounted() {
-    for pid in "$vm_pid" "$tree_pid" "$state_pid"; do
-      [ -n "$pid" ] || continue
-      kill "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
-    done
-    rm -f "$work/tree.sock" "$work/state.sock" "$work/vsock.sock"
+  [ -d "$candidate" ] || {
+    echo "Missing prepared root directory: $candidate" >&2
+    return 1
   }
-  trap cleanup_mounted EXIT
-  trap 'exit 143' TERM
-  trap 'exit 130' INT
-  rm -f "$work/tree.sock" "$work/state.sock" "$work/vsock.sock"
-
-  cmd="root=/dev/vda rootfstype=erofs rootwait ro console=ttyS0 quiet init=/opt/initos/bin/initos-init-vm"
-  cmd="$cmd initos_cfs_tag=cfs $cfs_opts initos_vm_state=1 initos_vm_hooks=${VM_HOOKS:-0} initos_mesh=${VM_MESH:-1}"
-
-  case "${virt:-ch}" in
-    ch|cloud-hypervisor|crosvm)
-      set --
-      [ "$share_mode" != ro ] || set -- --readonly
-      "$VIRT_VIRTIOFSD" --socket-path="$work/tree.sock" --shared-dir="$tree" --tag=cfs \
-        --sandbox "${VM_FS_SANDBOX:-namespace}" "$@" 8>&- 9>&- >"$work/tree.log" 2>&1 &
-      tree_pid=$!
-      "$VIRT_VIRTIOFSD" --socket-path="$work/state.sock" --shared-dir="$state" --tag=state \
-        --sandbox "${VM_FS_SANDBOX:-namespace}" 8>&- 9>&- >"$work/state.log" 2>&1 &
-      state_pid=$!
-      for pair in "tree:$tree_pid" "state:$state_pid"; do
-        tag=${pair%:*}
-        pid=${pair#*:}
-        n=0
-        until [ -S "$work/$tag.sock" ]; do
-          n=$((n + 1))
-          if [ "$n" -ge 100 ] || ! kill -0 "$pid" 2>/dev/null; then
-            cat "$work/$tag.log" >&2 || true
-            exit 1
-          fi
-          sleep 0.05
-        done
-      done
-      ;;
+  prepared_root=$(realpath -e -- "$candidate") || return 1
+  prepared_init=${VIRT_GUEST_INIT:-/sbin/init}
+  case "$prepared_init" in
+    /) echo "VIRT_GUEST_INIT must name an executable inside the guest root." >&2; return 1 ;;
+    /*) ;;
+    *) echo "VIRT_GUEST_INIT must be an absolute guest path." >&2; return 1 ;;
   esac
-
-  case "${virt:-ch}" in
-    ch|cloud-hypervisor)
-      set -- --kernel "$VIRT_KERNEL" --cmdline "$cmd" \
-        --memory "size=${vm_mem:-512M},shared=on" --cpus "boot=${vm_cpu:-1}" \
-        --disk "path=$VIRT_ROOTFS,image_type=raw,readonly=on"
-      if [ -n "$meta_disk" ]; then
-        set -- "$@" "path=$meta_disk,image_type=raw,readonly=on"
-      fi
-      set -- "$@" --fs "tag=cfs,socket=$work/tree.sock" "tag=state,socket=$work/state.sock" \
-        --serial tty --console off
-      if [ -n "${VSOCK_CID:-}" ]; then
-        set -- "$@" --vsock "cid=$VSOCK_CID,socket=$work/vsock.sock"
-      fi
-      "$VIRT_CLOUD_HYPERVISOR" "$@" 8>&- 9>&- &
-      ;;
-    crosvm)
-      serial="type=stdout,hardware=serial,console=true"
-      if [ "${VM_MESH:-1}" = 1 ]; then
-        serial="${serial},stdin=true"
-      fi
-      set -- run --mem "${vm_mem_mb:-512}" --cpus "${vm_cpu:-1}"
-      if [ "${VM_CROSVM_SANDBOX:-1}" = 0 ]; then
-        set -- "$@" --disable-sandbox
-      fi
-      set -- "$@" --block "$VIRT_ROOTFS,ro=true"
-      if [ -n "$meta_disk" ]; then
-        set -- "$@" --block "$meta_disk,ro=true"
-      fi
-      set -- "$@" --vhost-user "type=fs,socket=$work/tree.sock" \
-        --vhost-user "type=fs,socket=$work/state.sock" \
-        --serial "$serial" -p "$cmd"
-      if [ -n "${VSOCK_CID:-}" ]; then
-        set -- "$@" --vsock "cid=$VSOCK_CID"
-      fi
-      "$VIRT_CROSVM" "$@" "$VIRT_KERNEL" 8>&- 9>&- &
-      ;;
-    qemu|qemu9p)
-      ro_opt=""
-      [ "$share_mode" != ro ] || ro_opt=",readonly=on"
-      if virt_kvm_available; then
-        set -- -enable-kvm -cpu host
-      else
-        set -- -machine accel=tcg -cpu max
-      fi
-      set -- "$@" -m "${vm_mem:-512M}" -smp "${vm_cpu:-1}" \
-        -nographic -nic none -no-reboot -kernel "$VIRT_KERNEL" \
-        -append "$cmd initos_cfs_proto=9p" \
-        -drive "file=$VIRT_ROOTFS,if=virtio,readonly=on,format=raw"
-      if [ -n "$meta_disk" ]; then
-        set -- "$@" -drive "file=$meta_disk,if=virtio,readonly=on,format=raw"
-      fi
-      set -- "$@" -fsdev "local,id=cfs,path=$tree,security_model=none${ro_opt}" \
-        -device virtio-9p-pci,fsdev=cfs,mount_tag=cfs \
-        -fsdev "local,id=state,path=$state,security_model=none" \
-        -device virtio-9p-pci,fsdev=state,mount_tag=state
-      if [ -n "${VSOCK_CID:-}" ]; then
-        set -- "$@" -device "vhost-vsock-pci,guest-cid=$VSOCK_CID"
-      fi
-      "$VIRT_QEMU" "$@" 8>&- 9>&- &
-      ;;
+  case "$prepared_init" in
+    *[!a-zA-Z0-9_/.-]*|*/../*|*/..|*/) echo "Invalid VIRT_GUEST_INIT path: $prepared_init" >&2; return 1 ;;
   esac
-  vm_pid=$!
-  wait "$vm_pid"
-}
-
-# Boot an already mounted workload and a dedicated persistent state share.
-# The host must verify the workload before launch; this never exports its CAS.
-start_mounted() {
-  set -eu
-  : "${VM_TREE:?set VM_TREE to the host mountpoint}"
-  tree=$(realpath "$VM_TREE")
-  mountpoint -q "$tree" || { echo "Not a host mountpoint: $tree" >&2; exit 1; }
-  mode=ro
-  case "${VM_TREE_WRITABLE:-0}" in
-    0) ;;
-    1)
-      [ "$(findmnt -n -o FSTYPE --mountpoint "$tree")" = overlay ] ||
-        { echo "Writable workload requires a dedicated host overlay" >&2; exit 1; }
-      mode=rw ;;
-    *) exit 2 ;;
-  esac
-  vm_launch_shares "$tree" "$mode" "initos_cfs_mounted=1 initos_cfs_writable=${VM_TREE_WRITABLE:-0}"
-}
-
-# Boot with raw composefs metadata + CAS store composed inside the VM alongside a state share.
-start_composefs() {
-  set -eu
-  : "${VM_CFS_DIR:?set VM_CFS_DIR to the composefs store directory}"
-  : "${VM_CFS_REF:?set VM_CFS_REF to the composefs image ref}"
-  [ -d "$VM_CFS_DIR" ] || { echo "Missing composefs store dir: $VM_CFS_DIR" >&2; exit 1; }
-  case "$VM_CFS_REF" in
-    ''|*[!A-Za-z0-9._-]*) echo "Invalid VM_CFS_REF: $VM_CFS_REF" >&2; exit 2 ;;
-  esac
-  if [ "${VM_CFS_META_FILE:-0}" = 1 ]; then
-    vm_launch_shares "$VM_CFS_DIR" ro "initos_cfs_meta=/run/cfs/store/images/refs/$VM_CFS_REF"
-    return
-  fi
-  meta_disk=$(realpath "$VM_CFS_DIR/images/refs/$VM_CFS_REF")
-  [ -f "$meta_disk" ] || { echo "Missing composefs metadata image: $meta_disk" >&2; exit 1; }
-  vm_launch_shares "$VM_CFS_DIR" ro "initos_cfs_meta=/dev/vdb" "$meta_disk"
 }
 
 start() {
-  mesh_prepare_host_vm
-  mesh_prepare_app_vm
+  case "${VIRT_ROOT_MODE:-auto}" in
+    auto|prepared|legacy) ;;
+    *) echo "Unsupported VIRT_ROOT_MODE: $VIRT_ROOT_MODE (expected auto, prepared or legacy; all use virtiofs)." >&2; return 1 ;;
+  esac
+  case "${virt:-}" in
+    qemu9p) echo "virt=qemu9p is no longer supported; use virt=qemu with a virtiofs root." >&2; return 1 ;;
+  esac
+  if [ -n "${VIRT_ROOTFS:-}${ROOTFS:-}" ] ||
+    { [ "${SSH_MESH_VRUN_APP:-0}" != 0 ] && [ -n "${SSH_MESH_APP_VM_ROOTFS:-}" ]; } ||
+    { [ "${SSH_MESH_VRUN_HOST:-0}" != 0 ] && [ -n "${SSH_MESH_HOST_VM_ROOTFS:-}" ]; }; then
+    echo "vrun no longer accepts root images. Unset the root image override and use a prepared or staged virtiofs root." >&2
+    return 1
+  fi
+  if [ -n "${VIRT_MESH_INIT:-}" ]; then
+    case "${virt:-ch}" in
+      ch|cloud-hypervisor) ;;
+      *) echo "VIRT_MESH_INIT currently requires virt=ch." >&2; return 1 ;;
+    esac
+    if [ "${VIRT_ROOT_MODE:-auto}" != auto ] ||
+      [ "${SSH_MESH_VRUN_APP:-0}" != 0 ] || [ "${SSH_MESH_VRUN_HOST:-0}" != 0 ] ||
+      [ -f "${IMGDIR}/${POD}-rootfs.img" ]; then
+      echo "VIRT_MESH_INIT requires a managed direct virtiofs bootstrap with no separate root image." >&2
+      return 1
+    fi
+    chvirt "$@"
+    return
+  fi
+  select_prepared_root || return 1
+  if [ -z "$prepared_root" ]; then
+    if [ "${SSH_MESH_VRUN_APP:-0}" != 0 ] || [ "${SSH_MESH_VRUN_HOST:-0}" != 0 ]; then
+      echo "SSH mesh boots directly from VM_SHARE; provide any guest hooks and binaries previously supplied by the root image." >&2
+    fi
+    mesh_prepare_host_vm
+    mesh_prepare_app_vm
+  fi
   validate_pod_name
   virt_resolve_layout
 
   local selected_virt="${virt:-}"
-
   if [ -z "${selected_virt}" ]; then
     selected_virt="$(virt_pick_default || true)"
     if [ -z "${selected_virt}" ]; then
@@ -1035,33 +974,30 @@ else
   ACCEL="-machine accel=tcg -cpu max"
 fi
 
-# Sanity check using QEMU with the VM kernel and an InitOS root image.
+# Direct QEMU boot with the VM kernel and a virtiofs root.
 # Unlike tests/run_qemu.sh, this does not use EFI or the host kernel.
 qemuvirt() {
   local p="$@"
   virt_resolve_layout
-  vm_init
+  vm_init || return 1
 
   KERNEL="${KERNEL:-${VIRT_KERNEL}}"
-  ROOTFS="${ROOTFS:-${VIRT_ROOTFS}}"
- 
-  [ -n "${ROOTFS}" ] || {
-    echo "Missing rootfs image. Set VIRT to a Nix VM profile or set ROOTFS." >&2
-    exit 1
-  }
-
-  run_virtiofsd ${WORK}
+  run_virtiofsd "${WORK}"
   
-  cmd="root=/dev/vda rootfstype=erofs rootwait loglevel=7"
+  vm_boot_options
+  cmd="$vm_root_cmd loglevel=7"
   cmd="${cmd} console=hvc0"
-  cmd="${cmd} init=/opt/initos/bin/initos-init-vm"
   cmd="${cmd} net.ifnames=0 panic=1"
   if [ "${DEBUG:-}" = "init" ]; then
     cmd="${cmd} debug_init initos_dbg=1"
   fi
   cmd="${cmd} initos_host=${POD}"
   if [ -z "${NO_NET}" ]; then
-    cmd="${cmd} initos_ip=${vm_ip:-192.168.5.2/24} initos_gw=${vm_gw:-192.168.5.1}"
+    if [ -n "${prepared_root:-}" ]; then
+      cmd="${cmd} initos_ip=${vm_ip:-10.0.2.15/24} initos_gw=${vm_gw:-10.0.2.2}"
+    else
+      cmd="${cmd} initos_ip=${vm_ip:-192.168.5.2/24} initos_gw=${vm_gw:-192.168.5.1}"
+    fi
   fi
   cmd="${cmd} trace_clock=global panic_on_oops=1 reboot=acpi"
   cmd="${cmd} initos_cmd=\"${p}\""
@@ -1124,14 +1060,34 @@ qemuvirt() {
 
   local qemu_modules=""
   if [ -n "${VIRT_MODULES}" ]; then
-    qemu_modules="-drive id=vdb,format=raw,file=${VIRT_MODULES},if=none,aio=io_uring,discard=unmap,cache=none,read-only=on -device virtio-blk-pci,drive=vdb"
-    cmd="${cmd} initos_modules=/dev/vdb"
+    vm_next_disk
+    qemu_modules="-drive id=modules,format=raw,file=${VIRT_MODULES},if=none,aio=io_uring,discard=unmap,cache=none,read-only=on -device virtio-blk-pci,drive=modules"
+    cmd="${cmd} initos_modules=$vm_disk"
   fi
-
-  local qemu_nix=""
-  if [ -d /nix ]; then
-    qemu_nix="-fsdev local,id=nix,path=/nix,security_model=none,readonly=on -device virtio-9p-pci,fsdev=nix,mount_tag=nix"
+  set --
+  if [ -n "${prepared_root:-}" ]; then
+    local disk disk_id disk_count=0 data_label=
+    # Attach modules before workspace devices so initos_modules keeps its index.
+    if [ -n "$qemu_modules" ]; then
+      set -- "$@" -drive "id=modules,format=raw,file=${VIRT_MODULES},if=none,read-only=on" \
+        -device virtio-blk-pci,drive=modules
+      qemu_modules=
+    fi
+    for disk in "${IMGDIR}/${POD}-rootfs.img" "${IMGDIR}/${POD}"-data*.img "${IMGDIR}/${POD}-cache.img"; do
+      [ -f "$disk" ] || continue
+      disk_count=$((disk_count + 1))
+      disk_id="workspace${disk_count}"
+      set -- "$@" -drive "id=${disk_id},format=raw,file=${disk},if=none" \
+        -device "virtio-blk-pci,drive=${disk_id}"
+      case "$disk" in
+        "${IMGDIR}/${POD}"-data*.img) data_label=X ;;
+        "${IMGDIR}/${POD}-cache.img") data_label=CACHE ;;
+      esac
+    done
+    [ -z "$data_label" ] || cmd="${cmd} initos_data=LABEL=$data_label"
   fi
+  set -- "$@" -chardev "socket,id=virtfs0,path=${WORK}/virtiofs.sock" \
+    -device "vhost-user-fs-pci,chardev=virtfs0,tag=src"
 
   mesh_record_vm_pid
   exec ${VIRT_QEMU} \
@@ -1147,15 +1103,11 @@ qemuvirt() {
   -nographic \
   -sandbox on \
   -kernel "${KERNEL}" \
-  -drive "id=vda,format=raw,file=${ROOTFS},if=none,aio=io_uring,discard=unmap,cache=none,read-only=on" \
-  -device virtio-blk-pci,drive=vda \
+  "$@" \
   ${qemu_modules} \
   -device virtio-rng-pci \
   -device i8042 \
   -numa node,memdev=mem \
-  -chardev "socket,id=virtfs0,path=${WORK}/virtiofs.sock" \
-  -device "vhost-user-fs-pci,chardev=virtfs0,tag=src" \
-  ${qemu_nix} \
   -device virtio-serial-pci \
   -chardev "socket,id=mesh,path=${WORK}/mesh.sock,server=on,wait=off" \
   -device "virtserialport,chardev=mesh,name=org.ssh-mesh.control" \
@@ -1170,25 +1122,19 @@ qemuvirt() {
 crosvmvirt() {
   local p="$@"
   virt_resolve_layout
-  vm_init
+  vm_init || return 1
 
   KERNEL="${KERNEL:-${VIRT_KERNEL}}"
-  ROOTFS="${ROOTFS:-${VIRT_ROOTFS}}"
 
   [ -n "${VIRT_CROSVM}" ] || {
-    echo "Missing crosvm. Set VIRT to a Nix VM profile or set VIRT_CROSVM." >&2
-    exit 1
-  }
-  [ -n "${ROOTFS}" ] || {
-    echo "Missing rootfs image. Set VIRT to a Nix VM profile or set ROOTFS." >&2
+    echo "Missing crosvm. Set VIRT to the VM runtime directory or set VIRT_CROSVM." >&2
     exit 1
   }
 
   run_virtiofsd ${WORK}
 
-  cmd="console=hvc0 reboot=k panic=1"
-  cmd="${cmd} root=/dev/vda rootfstype=erofs rootwait"
-  cmd="${cmd} init=/opt/initos/bin/initos-init-vm"
+  vm_boot_options
+  cmd="console=hvc0 reboot=k panic=1 $vm_root_cmd"
   cmd="${cmd} net.ifnames=0 initos_host=${POD}"
   if [ "${DEBUG:-}" = "init" ]; then
     cmd="${cmd} debug_init initos_dbg=1 loglevel=8 ignore_loglevel"
@@ -1215,8 +1161,9 @@ crosvmvirt() {
 
   local crosvm_modules=""
   if [ -n "${VIRT_MODULES}" ]; then
+    vm_next_disk
     crosvm_modules="--block ${VIRT_MODULES},o_direct=false,ro=true"
-    cmd="${cmd} initos_modules=/dev/vdb"
+    cmd="${cmd} initos_modules=$vm_disk"
   fi
 
   local crosvm_serial="hardware=virtio-console,type=stdout,console=true,stdin=true"
@@ -1232,7 +1179,6 @@ crosvmvirt() {
     -p "${cmd}" \
     --no-balloon \
     -s "${WORK}/crosvm.sock" \
-    --block "${ROOTFS},o_direct=false,ro=true" \
     ${crosvm_modules} \
     --vhost-user "type=fs,socket=${WORK}/virtiofs.sock" \
     ${crosvm_net} \
@@ -1250,7 +1196,6 @@ layout() {
   echo "VIRT_BOOT=${VIRT_BOOT}"
   echo "VIRT_OPT=${VIRT_OPT}"
   echo "VIRT_KERNEL=${VIRT_KERNEL}"
-  echo "VIRT_ROOTFS=${VIRT_ROOTFS}"
   echo "VIRT_MODULES=${VIRT_MODULES}"
   echo "VIRT_BUSYBOX=${VIRT_BUSYBOX}"
   echo "VIRT_INITOS_INIT_VM=${VIRT_INITOS_INIT_VM}"
@@ -1264,8 +1209,7 @@ available() {
   virt_resolve_layout >/dev/null
 
   [ -n "${VIRT_KERNEL}" ] || return 1
-  [ -n "${VIRT_ROOTFS}" ] || return 1
-  [ -n "${VIRT_BUSYBOX}" ] || return 1
+  [ -n "${VIRT_VIRTIOFSD}" ] || return 1
 
   case "${1:-}" in
     qemu|qemuvirt)
@@ -1273,15 +1217,14 @@ available() {
       ;;
     ch|cloud-hypervisor)
       [ -n "${VIRT_CLOUD_HYPERVISOR}" ] || return 1
-      [ -n "${VIRT_VIRTIOFSD}" ] || return 1
       ;;
     crosvm|crosvmvirt)
       [ -n "${VIRT_CROSVM}" ] || return 1
-      [ -n "${VIRT_VIRTIOFSD}" ] || return 1
       ;;
-    *)
+    "")
       [ -n "${VIRT_QEMU}${VIRT_CLOUD_HYPERVISOR}${VIRT_CROSVM}" ] || return 1
       ;;
+    *) return 1 ;;
   esac
 }
 
@@ -1322,16 +1265,16 @@ screen() {
 # add-disk path=...
 # remove-device _diskN
 ctrl() {
-  if command -v ch-remote >/dev/null 2>&1; then
-    ch_remote=ch-remote
-  elif [ -x "${VIRT}/bin/ch-remote" ]; then
+  if [ -x "${VIRT}/bin/ch-remote" ]; then
     ch_remote="${VIRT}/bin/ch-remote"
   elif [ -x "${VIRT}/ch-remote" ]; then
     ch_remote="${VIRT}/ch-remote"
   elif [ -n "${VIRT_BIN:-}" ] && [ -x "${VIRT_BIN}/ch-remote" ]; then
     ch_remote="${VIRT_BIN}/ch-remote"
+  elif command -v ch-remote >/dev/null 2>&1; then
+    ch_remote=ch-remote
   else
-    echo "Missing ch-remote. Set VIRT to a Nix VM profile or add ch-remote to PATH." >&2
+    echo "Missing ch-remote. Set VIRT to the VM runtime directory or add ch-remote to PATH." >&2
     return 1
   fi
   "${ch_remote}" --api-socket ${WORK}/ch.sock "$@"

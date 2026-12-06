@@ -60,12 +60,29 @@
         # Optional tool for the user running the UI, not a system package.
         way-secure = waySecure;
         lock-wayland = lockWayland;
-        # NixOS hardware.graphics' default aggregation, without activation.
-        # Mesa's out includes DRI, the GBM backend, EGL vendors and Vulkan ICDs;
-        # libgbm is a separate library already used by this pin's hostui.
-        graphics-drivers = pkgs.buildEnv {
+        # Default /run/opengl-driver aggregation for Intel/Mesa hosts without
+        # NixOS activation: Mesa (DRI, GBM, GLVND EGL, Vulkan ANV/HasVK),
+        # VA-API (intel-media-driver + intel-vaapi-driver), Intel OpenCL /
+        # Level Zero compute runtime, and the Level Zero loader.
+        graphics-drivers = pkgs.symlinkJoin {
           name = "graphics-drivers";
-          paths = [ pkgs.mesa ];
+          paths = with pkgs; [
+            mesa
+            intel-media-driver
+            intel-vaapi-driver
+            intel-compute-runtime
+            level-zero
+          ];
+        };
+        opengl-driver = pkgs.symlinkJoin {
+          name = "initos-opengl-driver-intel";
+          paths = with pkgs; [
+            mesa
+            intel-media-driver
+            intel-vaapi-driver
+            intel-compute-runtime
+            level-zero
+          ];
         };
         # Opt-in user profile only: no services, PAM or setuid wrappers.
         hostui = pkgs.buildEnv {

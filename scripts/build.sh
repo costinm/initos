@@ -233,7 +233,7 @@ _stage_boot_units() {
 _stage_sidecar() {
     local root=$1 bin="$1/opt/initos/bin"
     _stage_base "$root"
-    cp "$src"/sidecar/bin/* "$src/vm/bin/initos-init-vm" "$bin/"
+    cp "$src"/sidecar/bin/* "$bin/"
     install -m755 "${INITOS_LOGIN_BIN:-$src/target/$MUSL_TARGET/$PROFILE/initos-login}" "$bin/initos-login"
     chmod 755 "$bin/"*
 

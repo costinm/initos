@@ -137,7 +137,7 @@ For local development and test runs:
 ./scripts/setup-dev.sh   # one-time toolchain & dev-inputs setup
 source ./env.sh          # load Rust, Nix tools, and test helpers into PATH
 ./tests/run.sh           # run unit, offline, and package tests (use `all` for QEMU)
-vm/tests/vmrun_composefs.sh all   # run single-boot VM smoke checks via vm/bin/vrun
+vm/tests/vmrun_distro.sh /opt/vm  # smoke-test the single-export distro boot
 ```
 
 ## Background

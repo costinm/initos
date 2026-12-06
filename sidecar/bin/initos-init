@@ -33,6 +33,8 @@ secure_boot_enabled() {
   return 1
 }
 
+# TODO: for consistency, mount point should be /mnt/$n, and RW data in /z/c/???/$n ( check what initios rust is using). This also should move to initos binary, and support composefs refs as well.
+
 # ovl mounts an image named $1 from /z/initos/$n.erofs to /z/a/$n
 # as overlayfs. RW data will be in /z/initos/rw/$n
 # 
@@ -65,6 +67,9 @@ ovl() {
         overlayfs ${dst}
 }
 
+
+# TODO: move to initos, this is the read-only mount equivalent to ovl - should support composefs refs (for both: with signature checks if secure boot)
+
 # Mount an erofs file - no overlay
 mnt() {
     local n=$1
@@ -87,7 +92,7 @@ mnt() {
 
 
 #### Steps of the boot
-
+# TODO: move to initos. The initrd portion also has similar steps - make sure they are consistent. The initos binary would cover post-init mounts in VMs for example. No need for the shell script, but maybe preserve this in a doc (matching what initrd and initos are doing)
 
 mount_sys() {
     local b=${1:-}
@@ -131,6 +136,8 @@ mount_sys() {
 
 }
 
+# TODO: remove, covered by initos initrd. Make sure it is documented.
+
 # Mounts the main ext4 drive as /z
 # This requires the sys files to be mounted - modules not used.
 init_ext4_data_dir() {
@@ -138,6 +145,7 @@ init_ext4_data_dir() {
     mount -o rw,noatime -O encrypt,verity LABEL=${INITOS_DATA:-STATE} /z
 }
 
+# TODO: remove, initrd takes care of it.
 
 # Mount modules and firmware (readonly) - after STATE is mounted
 # Should use verity and signatures for verified boot (WIP).
@@ -154,6 +162,8 @@ mount_modules() {
     mount --bind /z/a/modules /lib/modules
     mount --bind /z/a/modules/${ver} /lib/modules/${ver}
 }
+
+# TODO: remove if already covered by initos, no need for wrapper script.
 
 ## Ask for a password, load the password to the kernel ring.
 # The password may be used by multiple directories - it is not per dir.
@@ -218,6 +228,8 @@ unlock_home_pass() {
     unset FSCRYPT_KEY
 }
 
+# TODO: move to initos and rust, compare to what systemd is doing to match.
+
 # Scan /sys for 'modalias', sort and load the modules.
 # This should load TPM if it is available.
 # Very heavy, only needed for finding the TPM driver.
@@ -236,6 +248,8 @@ load_drivers() {
   hwdrivers > /tmp/hwdrivers2.log 2>&1 # TPM seems to need some time to init
   sysctl -w kernel.printk="2 4 1 7" > /dev/null 2>&1
 }
+
+# TODO: remove if initos rust code has same functionality/UX, add code to rust and remove otherwise.
 
 # Unlock the host-encrypted directory using TPM.
 # Requires loading the modules first (still working on getting all
@@ -276,6 +290,8 @@ unlock_c_tpm() {
         fi
     done
 }
+
+# TODO: check if qemu or other scripts need this or any of the functions before targeted for removal. Move there if they are still needed, or use initos binary.
 
 # Pivot to a different rootfs image, based on an overlay with
 # a (verified) image and a writable layer under the encrypted disk.
@@ -372,6 +388,8 @@ move_mounted_to_sysroot() {
   sync
 }
 
+# TODO: remove if already covered in initos initrd. Make sure the steps used in initos are documented, docs may include a snippet of shell for the equivalent steps ( this function simplified )
+
 # Finish init by giving control (exec) to a real init.
 end_init() {
   [ "$$" = 1 ] || { logi "end_init requires PID 1"; return 1; }
@@ -425,6 +443,8 @@ end_init() {
 }
 
 ### Additional host functions
+
+# TODO Move this and next to setup-initos-host before we remove initos-init.
 
 
 ## If a 'vfio' file is configured, use it to move devices to 

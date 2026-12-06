@@ -60,7 +60,6 @@ mount_disks() {
 
   # The src export is already / in direct mode; don't mount it again.
   [ "${initos_direct_root:-0}" != 1 ] || return 0
-  [ "${initos_prepared_9p:-0}" != 1 ] || return 0
 
   if ! mountpoint -q "$share"; then
     mkdir -p "$share"
@@ -72,43 +71,10 @@ mount_disks() {
   fi
 }
 
-# Mount the prepared root directly. Both roots already have their mountpoints.
-boot_prepared_9p() {
-  local path
-  mount --make-rprivate / || return 1
-  mount -t 9p -o trans=virtio,version=9p2000.L src /sysroot || return 1
-  for path in dev proc sys run tmp mnt mnt/initos; do
-    [ -d "/sysroot/$path" ] && [ ! -L "/sysroot/$path" ] || return 1
-  done
-  chmod 0666 /dev/null || return 1
-  [ -e /dev/fd ] || ln -s /proc/self/fd /dev/fd || return 1
-  for path in dev proc sys run tmp; do
-    mount --move "/$path" "/sysroot/$path" || return 1
-  done
-  if mountpoint -q /x; then
-    [ -d /sysroot/x ] && [ ! -L /sysroot/x ] &&
-      mount --move /x /sysroot/x || return 1
-  fi
-  if mountpoint -q /lib/modules; then
-    [ -d /sysroot/lib/modules ] &&
-      mount --move /lib/modules /sysroot/lib/modules || return 1
-  fi
-  cd /sysroot && pivot_root . mnt/initos && cd / || return 1
-  /mnt/initos/opt/busybox/bin/busybox umount -l /mnt/initos || return 1
-  export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-  exec "${initos_guest_init:-/sbin/init}"
-}
-
-# Dispatch the guest workload from either a direct virtiofs or EROFS boot.
+# Dispatch the guest workload.
 boot_guest() {
   net_cfg
   mount_disks
-  if [ "${initos_prepared_9p:-0}" = 1 ]; then
-    boot_prepared_9p
-    echo "INITOS-VM: prepared 9p root mount or pivot failed; powering off" >&2
-    poweroff -f
-    return 1
-  fi
   # Bootstrap hooks take precedence over hooks in the side share.
   local hook_dirs=/initos dir
   [ -z "$bootstrap_share" ] || hook_dirs="$hook_dirs $bootstrap_share/initos"
@@ -157,7 +123,7 @@ boot_guest() {
 
 # Prepare the kernel and scratch filesystems for both bootstrap root types.
 mount_boot_filesystems() {
-  if [ "${initos_direct_root:-0}" != 1 ] && [ "${initos_prepared_9p:-0}" != 1 ]; then
+  if [ "${initos_direct_root:-0}" != 1 ]; then
     mkdir -p \
     /sbin /usr/bin \
     /usr/sbin \

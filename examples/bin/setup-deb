@@ -85,18 +85,28 @@ check_user() {
 
 add_base_users() {
   if ! check_group users 100 ||
+     ! check_group ssh-mesh 150 || ! check_user ssh-mesh 150 ||
      ! check_group system 1000 || ! check_user system 1000 ||
+     ! check_group ui 1001 || ! check_user ui 1001 ||
      ! check_group build 1005 || ! check_user build 1005 ||
+     ! check_group net 1006 || ! check_user net 1006 ||
+     ! check_group llama 1007 || ! check_user llama 1007 ||
      ! check_group restic 2000 || ! check_user restic 2000; then
     echo "Account ID collision: refusing to renumber existing accounts." >&2
     return 1
   fi
 
   getent group users >/dev/null || groupadd -g 100 users
+  getent group ssh-mesh >/dev/null || groupadd -g 150 ssh-mesh
   getent group system >/dev/null || groupadd -g 1000 system
+  getent group ui >/dev/null || groupadd -g 1001 ui
   getent group build >/dev/null || groupadd -g 1005 build
+  getent group net >/dev/null || groupadd -g 1006 net
+  getent group llama >/dev/null || groupadd -g 1007 llama
   getent group restic >/dev/null || groupadd -g 2000 restic
 
+  getent passwd ssh-mesh >/dev/null ||
+    useradd -r -m -u 150 -g ssh-mesh -s /usr/sbin/nologin ssh-mesh
   getent passwd system >/dev/null ||
     useradd -m -u 1000 -g system -G users,restic -s /bin/bash \
       -d /home/system system
@@ -104,6 +114,9 @@ add_base_users() {
     useradd -m -u 2000 -g restic -s /bin/bash -d /home/backup restic
   getent passwd build >/dev/null ||
     useradd -m -u 1005 -g build -s /bin/bash -d /home/build build
+  getent passwd ui >/dev/null || useradd -m -u 1001 -g ui -s /bin/bash ui
+  getent passwd net >/dev/null || useradd -m -u 1006 -g net -s /bin/bash net
+  getent passwd llama >/dev/null || useradd -m -u 1007 -g llama -s /bin/bash llama
 
   # Do not reset existing passwords or recursively change ownership.
   grep -qxF 'system ALL=NOPASSWD: ALL' /etc/sudoers ||

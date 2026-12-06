@@ -1,26 +1,43 @@
-# Optional adapter from the verified sidecar; operator units take precedence.
+# Install by linking to /etc/systemd/system
+# InitOS contract: the initrd mounts /mnt/initos and provides a
+# container-ready environment before systemd starts. This unit is therefore
+# not ordered after local-fs.target or tmpfiles; on a stock distro root,
+# arrange the same mount (or an equivalent) before enabling this unit.
 [Unit]
-Description=Mesh supervisor and activated ssh-mesh services
+Description=Mesh/network services supervisor.
 DefaultDependencies=no
-After=local-fs.target systemd-tmpfiles-setup.service systemd-modules-load.service systemd-udev-trigger.service
-# Trigger completion is not device readiness; do not wait for udev settle.
-# Ordering only: do not pull in optional distro services.
-Before=sysinit.target shutdown.target network-pre.target
+
+After=systemd-modules-load.service systemd-udev-trigger.service
+
+Before=sysinit.target network-pre.target
 Conflicts=shutdown.target
+
 ConditionFileIsExecutable=/mnt/initos/opt/ssh-mesh/bin/mesh-init
-AssertPathExists=!/home/system/etc/mesh-init/initos-console.toml
 
 [Service]
 Type=simple
+
 Environment=HOME=/home/system
+
+# Determines which binaries get loaded. Units using full paths can override this.
 Environment=PATH=/mnt/initos/opt/ssh-mesh/bin:/mnt/initos/opt/initos/bin:/mnt/initos/opt/dmesh/bin:/mnt/initos/opt/busybox/bin:/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# TODO: should be replaced with better defaults
 Environment=MESH_SCHEMA_DIR=/mnt/initos/opt/dmesh/etc/schemas
+
+# This is the important one: the units in initos are added to the path.
+# TODO: rename to ../initos/etc/mesh-init/
 Environment=MESH_INIT_FALLBACK_DIR=/mnt/initos/opt/initos/share/mesh-init/defaults
+
+# TODO: not sure why we need this, should use path and $0
 Environment=INITOS=/mnt/initos/opt/initos/bin/initos
+
 ExecStart=/mnt/initos/opt/ssh-mesh/bin/mesh-init
+
 Restart=on-failure
 RestartSec=2s
-# Delegate only this service's subtree, not the entire host cgroup tree.
+
+# mesh-init manages cgroups for the services it starts.
 Delegate=yes
 
 [Install]

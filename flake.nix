@@ -49,7 +49,7 @@
       # while including new scripts supplied by a path: flake source.
       sidecarSrc = pkgs.lib.fileset.toSource {
         root = ./.;
-        fileset = pkgs.lib.fileset.unions [ ./scripts ./sidecar ./vm/bin/initos-init-vm ];
+        fileset = pkgs.lib.fileset.unions [ ./scripts ./sidecar ];
       };
 
       muslLinkerName = "x86_64-unknown-linux-musl-gcc";
@@ -738,6 +738,12 @@
       packages.${system} = {
         inherit initos-bwrap;
         inherit (vmFlake.packages.${system}) vm-image;
+        inherit (linuxFlake.packages.${system})
+          opengl-driver
+          opengl-driver-intel
+          opengl-driver-intel-legacy
+          opengl-driver-nvidia
+          opengl-driver-gpu;
         inherit initos efi sshMesh initos-signer initos-install-tools initos-host-tools initos-registry-tools initos-registry-service docker-host-tools-image directBootInitrd linux-direct-efi kernel-host-direct-efi docker-image docker-nix-sync-image docker-signer-tools-image docker-kernel-artifacts-image docker-kernel-artifacts-gpu-image docker-signer-kernel-image docker-host-runtime-image deps dev-deps dev-inputs qemu-activation-tools rust-sdk ssh-mesh-runtime-deps initos-host vm nixComposefs cfsctl cfsMkcomposefs composefsTools ociCrane ociRegctl ociUmoci dmeshPkg;
         default = initos-signer;
       };

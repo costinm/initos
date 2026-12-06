@@ -1,11 +1,13 @@
-# InitOS adaptation of dmesh crates/lmesh/mesh-init/lmesh.toml.
-# No host WLAN or companion ownership is assumed in the signed default.
+# Local mesh: may set up network, local discovery.
+
 [Service]
 Type = "exec"
 ExecStart = "lmesh"
 WorkingDirectory = "/home/lmesh"
 User = "0"
 Group = "0"
+
+# Technically we can run it periodically (for announces, in DW) and on events or activation
 Restart = "always"
 RestartSec = "1s"
 KillMode = "control-group"
@@ -13,11 +15,18 @@ TimeoutStopSec = "2s"
 
 [Environment]
 HOME = "/home/lmesh"
+
+# TODO: we should not need both
 MESH_LOG_DIR = "/home/lmesh/log"
 MESH_LOG_FILE = "/home/lmesh/log/lmesh.log"
+
+# TODO: better schema auto-discovery
 # MESH_SCHEMA_DIR is supplied by the boot adapter for its actual mount context.
 PATH = "/mnt/initos/opt/dmesh/bin:/opt/dmesh/bin:/mnt/initos/opt/ssh-mesh/bin:/opt/ssh-mesh/bin:/mnt/initos/opt/busybox/bin:/opt/busybox/bin"
+
 LMESH_INTERFACES = ""
+
+# TODO: should be default, relative to home. Same for LOG_DIR
 DMESH_PAIRED_DEVICES_DIR = "/home/lmesh/etc/paired"
 
 [Mesh]

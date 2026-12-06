@@ -1,0 +1,13 @@
+[Service]
+Type = "exec"
+ExecStart = "/opt/vm/bin/vrun start"
+Restart = "on-failure"
+
+[Environment]
+POD = "nixos-vm"
+WORK = "/run/virt/nixos-vm"
+virt = "ch"
+NO_NET = "1"
+VIRT_ROOT_MODE = "prepared"
+vm_mem = "3G"
+vm_cpu = "2"

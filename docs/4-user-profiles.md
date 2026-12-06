@@ -36,6 +36,17 @@ Other example bundles (from a local checkout):
 |---|---|
 | `system` | `nix build 'path:./examples/profiles/system#initos-system-user' --override-input initos "path:$PWD" --no-write-lock-file -o target/profiles/system` |
 | `root` | `nix build 'path:./examples#root-tools' -o target/profiles/root` |
+| `opengl-driver` (Intel default) | `nix build 'path:.#opengl-driver' -o target/opengl-driver` |
+| `opengl-driver-intel-legacy` (Gen8/9/11) | `nix build 'path:.#opengl-driver-intel-legacy' -o target/opengl-driver-intel-legacy` |
+| `opengl-driver-nvidia` (GPU) | `nix build 'path:.#opengl-driver-nvidia' -o target/opengl-driver-nvidia` |
+
+To provision `/z/c/initos/opengl-driver` on a host (exposed at `/run/opengl-driver` by `initos-boot-hook`), copy the built store path to the host and run:
+
+```sh
+DRIVER=$(readlink -e target/opengl-driver-nvidia) # or target/opengl-driver
+nix copy --to "ssh://$HOST" "$DRIVER"
+ssh "$HOST" "setup-initos-host install_opengl_driver '$DRIVER'"
+```
 
 ## Push to one or more hosts
 

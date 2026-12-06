@@ -1,0 +1,13 @@
+[Service]
+Type = "exec"
+ExecStart = "/opt/vm/bin/vrun start"
+Restart = "on-failure"
+
+[Environment]
+POD = "debian-vm"
+WORK = "/run/virt/debian-vm"
+virt = "ch"
+NO_NET = "1"
+VIRT_ROOT_MODE = "prepared"
+vm_mem = "3G"
+vm_cpu = "2"

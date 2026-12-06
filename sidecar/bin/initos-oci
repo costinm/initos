@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Packs/transports signed releases and CAS for builders, CI and operator imports.
-# Kept for OCI packaging, publication and verified firmware-object acquisition.
+# Wrappers around utilities to use an OCI registry for distribution of composefs artifacts and Initos binaries.
+# InotOS is using verity images, and composefs is a CAS using the verity hash as identity, with erofs support
+# Used for firmware - but may also be used for other artifacts
 
 set -euo pipefail
 

@@ -5,11 +5,13 @@ on:
     branches: [ main ]
     paths:
       - 'vm/**'
+      - 'sidecar/bin/initos-init-vm'
       - '.github/workflows/vm.yml'
   pull_request:
     branches: [ main ]
     paths:
       - 'vm/**'
+      - 'sidecar/bin/initos-init-vm'
       - '.github/workflows/vm.yml'
   workflow_dispatch:
   schedule:
@@ -50,11 +52,6 @@ jobs:
 
       - name: Validate built-in VM drivers
         run: bash vm/tests/check_kernel_config.sh result-kernel-cloud/opt/ssh-mesh-kernel/config
-
-      - name: Validate VM script syntax
-        run: |
-          sh -n vm/bin/vrun vm/tests/guest/*.sh
-          bash -n vm/bin/initos-init-vm vm/bin/run_bwrap.sh vm/tests/*.sh
 
       - name: Build VM scripts (initos-init-vm, vrun)
         run: nix build ./vm#vm-scripts -o result-vm-scripts

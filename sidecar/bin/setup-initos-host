@@ -134,6 +134,97 @@ add_main_user() {
   adduser
 }
 
+# install_opengl_driver DRIVER_PATH [STATE_INITOS_DIR]
+# Provision or atomically update the persistent machine-local
+# /z/c/initos/opengl-driver symlink consumed by initos-boot-hook to expose
+# /run/opengl-driver. Fails closed on incomplete / compute-only trees or
+# mismatched NVIDIA kernel/userspace versions.
+install_opengl_driver() (
+  driver_arg=${1:?Usage: setup-initos-host install_opengl_driver DRIVER_PATH [STATE_INITOS_DIR]}
+  initos_dir=${2:-/z/c/initos}
+  case "$driver_arg" in
+    /*) ;;
+    *) echo "ERROR: DRIVER_PATH must be an absolute path: $driver_arg" >&2; exit 2 ;;
+  esac
+  case "$initos_dir" in
+    /*) ;;
+    *) echo "ERROR: STATE_INITOS_DIR must be an absolute path: $initos_dir" >&2; exit 2 ;;
+  esac
+  driver=$(readlink -f "$driver_arg" 2>/dev/null) || driver=
+  [ -n "$driver" ] && [ -d "$driver" ] || {
+    echo "ERROR: opengl-driver directory not found: $driver_arg" >&2
+    exit 1
+  }
+  [ -d "$driver/lib" ] || {
+    echo "ERROR: opengl-driver missing lib/: $driver" >&2
+    exit 1
+  }
+  found=0
+  for f in "$driver/share/vulkan/icd.d/"*.json; do
+    [ -f "$f" ] && found=1 && break
+  done
+  [ "$found" = 1 ] || {
+    echo "ERROR: opengl-driver missing share/vulkan/icd.d/*.json: $driver" >&2
+    exit 1
+  }
+  found=0
+  for f in "$driver/share/glvnd/egl_vendor.d/"*.json; do
+    [ -f "$f" ] && found=1 && break
+  done
+  [ "$found" = 1 ] || {
+    echo "ERROR: opengl-driver missing share/glvnd/egl_vendor.d/*.json: $driver" >&2
+    exit 1
+  }
+  found=0
+  for f in "$driver/etc/OpenCL/vendors/"*.icd; do
+    [ -f "$f" ] && found=1 && break
+  done
+  [ "$found" = 1 ] || {
+    echo "ERROR: opengl-driver missing etc/OpenCL/vendors/*.icd: $driver" >&2
+    exit 1
+  }
+  if [ -f "$driver/nvidia-version" ] || [ -f "$driver/share/vulkan/icd.d/nvidia_icd.json" ]; then
+    for req in \
+      bin/nvidia-smi \
+      lib/libcuda.so.1 \
+      lib/libGLX_nvidia.so.0 \
+      lib/libEGL_nvidia.so.0 \
+      share/vulkan/icd.d/nvidia_icd.json \
+      share/glvnd/egl_vendor.d/10_nvidia.json \
+      etc/OpenCL/vendors/nvidia.icd
+    do
+      [ -e "$driver/$req" ] || {
+        echo "ERROR: NVIDIA opengl-driver missing $req: $driver" >&2
+        exit 1
+      }
+    done
+    nv_mod_ver_file=${INITOS_NVIDIA_MODULE_VERSION_FILE:-/sys/module/nvidia/version}
+    if [ -f "$driver/nvidia-version" ] && [ -r "$nv_mod_ver_file" ]; then
+      want_ver=$(tr -d ' \t\r\n' < "$driver/nvidia-version")
+      have_ver=$(tr -d ' \t\r\n' < "$nv_mod_ver_file")
+      if [ -n "$want_ver" ] && [ -n "$have_ver" ] && [ "$want_ver" != "$have_ver" ]; then
+        echo "ERROR: NVIDIA driver version mismatch: userspace=$want_ver kernel=$have_ver" >&2
+        exit 1
+      fi
+    fi
+  fi
+  if [ -L "$initos_dir" ]; then
+    echo "ERROR: refusing symlink destination directory: $initos_dir" >&2
+    exit 1
+  fi
+  mkdir -p "$initos_dir" || exit 1
+  link="$initos_dir/opengl-driver"
+  if [ -e "$link" ] && [ ! -L "$link" ]; then
+    echo "ERROR: refusing to replace non-symlink: $link" >&2
+    exit 1
+  fi
+  tmp_link="$initos_dir/.opengl-driver.tmp.$$"
+  rm -f "$tmp_link"
+  ln -s "$driver" "$tmp_link" || exit 1
+  mv -Tf "$tmp_link" "$link" || { rm -f "$tmp_link"; exit 1; }
+  echo "Installed $link -> $driver"
+)
+
 ### UI ###
 
 

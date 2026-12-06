@@ -38,7 +38,7 @@
 
   programs.firefox.enable = true;
   nixpkgs.config.allowUnfree = true;
-  environment.systemPackages = [ pkgs.vim ];
+  environment.systemPackages = with pkgs; [ vim curl pciutils openssh ];
   services.openssh.enable = true;
   system.stateVersion = "26.05";
 }

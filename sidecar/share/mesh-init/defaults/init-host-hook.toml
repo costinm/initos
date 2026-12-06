@@ -1,11 +1,9 @@
-# Signed normal-boot host compatibility tasks, supervised after mesh-init startup.
-# This is not an ordering barrier for distro udev/modules or other children.
-# Authenticated local Recovery never starts this supervisor or reads STATE hooks.
-[Service]
+# Post start hook - doesn't have network, but is running as child of mesh-init
 Type = "oneshot"
 ExecStart = "initos-boot-hook"
 User = "0"
 Group = "0"
 
 [Environment]
+# TODO: we can inherit path from mesh-init or defaults
 PATH = "/mnt/initos/opt/initos/bin:/opt/initos/bin:/mnt/initos/opt/busybox/bin:/opt/busybox/bin:/run/current-system/sw/bin:/usr/sbin:/usr/bin:/sbin:/bin"

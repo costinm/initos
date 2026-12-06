@@ -169,16 +169,34 @@
           ln -s ${pkgs.crun}/bin/crun                         "$out/bin/"
         '';
 
-        # Scripts that live in vm/bin/ — initos-init-vm (VM PID-1 init) and
-        # vrun (multi-hypervisor VM launcher).  run_bwrap.sh is included as a
-        # convenience helper for bwrap-based container launches.
-        vm-scripts = pkgs.runCommand "initos-vm-scripts" { } ''
-          mkdir -p "$out/opt/initos/bin" "$out/bin"
-          install -m 0755 ${./bin/initos-init-vm} "$out/opt/initos/bin/initos-init-vm"
-          install -m 0755 ${./bin/vrun}           "$out/bin/vrun"
-          install -m 0755 ${./bin/run_bwrap.sh}   "$out/bin/run_bwrap.sh"
-          ln -s vrun "$out/bin/initos-vrun"
-        '';
+        # Package the sidecar's VM PID-1 init alongside the VM launch scripts.
+        # Syntax-checks each shipped script in its target shell, so a broken
+        # edit fails the build (replaces the retired CI syntax-check step).
+        vm-scripts = pkgs.runCommand "initos-vm-scripts"
+          {
+            nativeBuildInputs = with pkgs; [ busybox dash bash ];
+          }
+          ''
+            mkdir -p "$out/opt/initos/bin" "$out/bin"
+            install -m 0755 ${../sidecar/bin/initos-init-vm} "$out/opt/initos/bin/initos-init-vm"
+            install -m 0755 ${./bin/vrun}           "$out/bin/vrun"
+            install -m 0755 ${./bin/run_bwrap.sh}   "$out/bin/run_bwrap.sh"
+            ln -s vrun "$out/bin/initos-vrun"
+
+            # BusyBox ash is initos-init-vm's runtime shell; vrun ships as
+            # /bin/sh and is checked against dash for stricter POSIX.
+            ${pkgs.busybox}/bin/busybox sh -n "$out/opt/initos/bin/initos-init-vm"
+            ${pkgs.dash}/bin/dash -n "$out/bin/vrun"
+            ${pkgs.bash}/bin/bash -n "$out/bin/run_bwrap.sh"
+            ${pkgs.dash}/bin/dash -n ${./tests/vmrun_distro.sh}
+            ${pkgs.dash}/bin/dash -n ${./tests/vmrun_mesh_init.sh}
+            ${pkgs.bash}/bin/bash -n ${./tests/check_kernel_config.sh}
+          '';
+
+        vm-runtime = pkgs.buildEnv {
+          name = "initos-vm-runtime";
+          paths = [ kernel-cloud vm-tools vm-scripts (pkgs.lib.getBin pkgs.util-linux) ];
+        };
 
         # Docker image: kernel + modules erofs + hypervisors + scripts.
         # Intended for CI publishing and as a distributable VM tool image.
@@ -202,7 +220,7 @@
       in
       {
         packages = {
-          inherit kernel-cloud vm-image vm-tools vm-scripts docker-image;
+           inherit kernel-cloud vm-image vm-tools vm-scripts vm-runtime docker-image;
           default = kernel-cloud;
         };
       }
