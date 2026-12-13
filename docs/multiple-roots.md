@@ -22,12 +22,28 @@ During migration, if legacy NixOS still owns `system`, stage `ROOTA` with
 `PROFILE=/nix/var/nix/profiles/system-profiles/ROOTA` and save that path
 in `nixos-profiles/ROOTA`. Remove the override after cutover.
 
-To select a root once, write its name to `next-boot`. For NixOS, you can
-append a generation number shown in the boot menu:
+## Select the root to boot
+
+As root on the target, write `next-boot` to select a root for the next boot
+without using the interactive selector. InitOS consumes the file when it
+accepts the selection. For NixOS, you can optionally append a generation
+number shown in the boot menu:
 
 ```sh
+echo nixos-canary > /z/c/initos/etc/next-boot
+# Or select generation 2 of that root:
 echo 'nixos-canary 2' > /z/c/initos/etc/next-boot
 ```
+
+Once tested, set the persistent default:
+
+```sh
+echo nixos-canary > /z/c/initos/etc/default-root
+```
+
+The EFI slot is separate from the root selection. See
+[Boot the new slot once](2-boot-upgrade.md#boot-the-new-slot-once) to select a
+slot for one boot.
 
 ## Shared tools
 

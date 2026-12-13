@@ -22,49 +22,48 @@ output and deployment name. For example, build the `hostui` bundle from GitHub:
 
 ```sh
 NAME=ui
-mkdir -p target/profiles
-nix build 'github:costinm/initos?dir=examples/profiles/ui#hostui' \
-  -o "target/profiles/$NAME"
+mkdir -p target/profile
+nix build 'github:costinm/remote-unlock#hostui' \
+  -o "target/profile/$NAME"
 ```
 
-Use `path:./examples/profiles/ui#hostui` to build from a local checkout,
+Use `path:../remote-unlock#hostui` to build from a local checkout,
 or pin the GitHub URL to a commit for repeatable builds.
 
 Other example bundles (from a local checkout):
 
 | Example name | Build command |
 |---|---|
-| `system` | `nix build 'path:./examples/profiles/system#initos-system-user' --override-input initos "path:$PWD" --no-write-lock-file -o target/profiles/system` |
-| `root` | `nix build 'path:./examples#root-tools' -o target/profiles/root` |
-| `opengl-driver` (Intel default) | `nix build 'path:.#opengl-driver' -o target/opengl-driver` |
-| `opengl-driver-intel-legacy` (Gen8/9/11) | `nix build 'path:.#opengl-driver-intel-legacy' -o target/opengl-driver-intel-legacy` |
-| `opengl-driver-nvidia` (GPU) | `nix build 'path:.#opengl-driver-nvidia' -o target/opengl-driver-nvidia` |
-
-To provision `/z/c/initos/opengl-driver` on a host (exposed at `/run/opengl-driver` by `initos-boot-hook`), copy the built store path to the host and run:
-
-```sh
-DRIVER=$(readlink -e target/opengl-driver-nvidia) # or target/opengl-driver
-nix copy --to "ssh://$HOST" "$DRIVER"
-ssh "$HOST" "setup-initos-host install_opengl_driver '$DRIVER'"
-```
+| `system` | `nix build 'path:./examples/profiles/system#initos-system-user' --override-input initos "path:$PWD" --no-write-lock-file -o target/profile/system` |
+| `root` | `nix build 'path:./examples#root-tools' -o target/profile/root` |
+| `opengl-driver` (Intel default) | `nix build 'path:.#opengl-driver' -o target/profile/opengl-driver` |
+| `opengl-driver` (Intel Gen8/9/11) | `nix build 'path:.#opengl-driver-intel-legacy' -o target/profile/opengl-driver` |
+| `opengl-driver` (NVIDIA) | `nix build 'path:.#opengl-driver-nvidia' -o target/profile/opengl-driver` |
 
 ## Push to one or more hosts
 
-Push to a canary first, then repeat with the other root SSH aliases.
-`nix copy` sends only missing store paths.
+Use a root SSH alias for the target:
 
 ```sh
-NAME=ui
-HOST=host22
-BUNDLE=$(readlink -e "target/profiles/$NAME")
-nix copy --to "ssh://$HOST" "$BUNDLE" &&
-  ssh "$HOST" "nix build --offline -o '/opt/$NAME' '$BUNDLE'"
+nix-initos push host22 ui
+nix-initos push host22 opengl-driver
 ```
 
-Run tools from `/opt/NAME/bin`. To update, repeat the build, push, and
-link steps, then restart the affected application. No reboot, service
-activation, or user-profile change is needed. If the host shares `/opt`
-between roots, put the link in `/z/c/opt/NAME` instead.
+The helper looks for `target/profile/NAME`, `$HOME/opt/NAME`, then
+`/opt/NAME` on the builder. It copies missing store paths using `ssh-ng`
+with an `ssh` fallback and updates the profile on the target. On older boot
+slots, install `sidecar/bin/nix-initos` in `$HOME/bin` on the builder and
+in the target root user's `$HOME/bin` first.
+
+Run tools from `/opt/NAME/bin`. Repeat the build and push to update. If
+`/opt/NAME` links to `/z/c/opt/NAME`, the shared profile is updated in place.
+`opengl-driver` is validated and installed at `/z/c/initos/opengl-driver`;
+the host boot hook exposes it as `/run/opengl-driver`.
+Put `/opt/ui/bin` before system package paths to pick up its wrappers; `hostui`
+from `remote-unlock` bundles `remote-unlock` tools directly. If you deploy
+`remote-unlock` separately under `/opt/remote-unlock`, put
+`/opt/remote-unlock/bin` before `/opt/ui/bin` in the desktop and SSH `PATH` so
+`lock-wayland` and `unlock` come from the same release.
 
 For an account-only installation, run `nix profile add "$BUNDLE"` as that
 account on the target after pushing. A composefs image can also be mounted

@@ -8,6 +8,10 @@ case "$0" in
   */setup-initos-host) PATH="${0%/*}:$PATH"; export PATH ;;
 esac
 
+if [ "${1:-}" = install ]; then
+  exec nix-initos "$@"
+fi
+
 # Disk/STATE installation is exclusively initos-installer's explicit local stages.
 # init_c remains standalone provisioning; installation never invokes it.
 

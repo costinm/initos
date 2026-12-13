@@ -91,4 +91,6 @@ initos-oci publish target/packed "$REGISTRY" "$TAG"
 Use `release` instead of `target/packed` for the container-built output.
 Prefix NVIDIA version tags with `gpu-`. The publisher updates `latest`
 or `latest-gpu`; set `INITOS_PUBLISH_LATEST=0` to leave it unchanged.
+See [Upgrade from OCI](2-boot-upgrade-oci.md) for the host command using
+`latest` or a versioned tag.
 After publishing, remove unused signing and OCI staging copies.

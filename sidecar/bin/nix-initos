@@ -1,0 +1,85 @@
+#!/bin/sh
+set -eu
+
+usage() {
+    echo "Usage: nix-initos push HOST NAME | nix-initos install NAME STORE_PATH" >&2
+    exit 2
+}
+
+check_name() {
+    case "$1" in
+        ''|[!a-zA-Z0-9]*|*[!a-zA-Z0-9._-]*) usage ;;
+    esac
+}
+
+store_path() {
+    local path name
+    path=$(readlink -f "$1") || return 1
+    name=${path#/nix/store/}
+    case "$name" in
+        ''|*[!a-zA-Z0-9._+?=-]*) return 1 ;;
+    esac
+    [ -d "$path" ] || return 1
+    printf '%s\n' "$path"
+}
+
+push_profile() {
+    local host="$1" name="$2" source path
+    check_name "$name"
+    case "$host" in
+        ''|-*|*[!a-zA-Z0-9._@-]*) usage ;;
+    esac
+    for source in "target/profile/$name" "$HOME/opt/$name" "/opt/$name"; do
+        [ -e "$source" ] || [ -L "$source" ] || continue
+        path=$(store_path "$source") || {
+            echo "Not a Nix store profile: $source" >&2
+            return 1
+        }
+        break
+    done
+    [ -n "${path:-}" ] || { echo "Profile not found: $name" >&2; return 1; }
+
+    export NIX_SSHOPTS="${NIX_SSHOPTS:--o BatchMode=yes}"
+    if ! nix copy --to "ssh-ng://$host?remote-store=local" "$path"; then
+        echo "ssh-ng failed; retrying with ssh." >&2
+        nix copy --to "ssh://$host?remote-store=local" "$path" || return 1
+    fi
+    # Older signed slots can use a copy in the target administrator's home.
+    ssh -o BatchMode=yes "$host" "
+        if [ -x \"\$HOME/bin/nix-initos\" ]; then
+            exec \"\$HOME/bin/nix-initos\" install '$name' '$path'
+        fi
+        exec setup-initos-host install '$name' '$path'
+    "
+}
+
+install_profile() {
+    local name="$1" path link
+    check_name "$name"
+    [ "$(id -u)" = 0 ] || { echo "Install as root." >&2; return 1; }
+    path=$(store_path "$2") || { echo "Not a Nix store profile: $2" >&2; return 1; }
+    nix path-info --store local "$path" >/dev/null
+
+    link="/opt/$name"
+    if [ "$name" = opengl-driver ]; then
+        # Keep the existing graphics driver and NVIDIA version checks.
+        setup-initos-host install_opengl_driver "$path"
+        link=/z/c/initos/opengl-driver
+    elif [ "$(readlink "$link" 2>/dev/null || true)" = "/z/c/opt/$name" ]; then
+        link="/z/c/opt/$name"
+    fi
+    if [ -e "$link" ] && [ ! -L "$link" ]; then
+        echo "Refusing to replace non-symlink: $link" >&2
+        return 1
+    fi
+    mkdir -p "$(dirname "$link")"
+    nix build --store local --offline -o "$link" "$path"
+    printf 'Installed %s -> %s\n' "$link" "$path"
+}
+
+[ "$#" = 3 ] || usage
+case "$1" in
+    push) push_profile "$2" "$3" ;;
+    install) install_profile "$2" "$3" ;;
+    *) usage ;;
+esac

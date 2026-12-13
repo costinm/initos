@@ -1,5 +1,5 @@
 # Shared InitOS NixOS root; provision hostname and SSH keys per host.
-# Edit accounts here; install desktop/apps from examples/profiles/ui.
+# Edit accounts here; install desktop/apps from remote-unlock (#hostui).
 # Local init/rc.local hooks: /z/c/home/system/etc.
 
 { config, lib, pkgs, ... }:
@@ -97,12 +97,21 @@ in
 
   systemd.defaultUnit = lib.mkForce "multi-user.target";
 
-  # Desktop packages belong in profiles/ui, not every host root.
+  # Desktop packages belong in remote-unlock (#hostui), not every host root.
   services.graphical-desktop.enable = lib.mkForce false;
   # Keep NixOS's /run/opengl-driver integration for opt-in user UI profiles.
   hardware.graphics.enable = true;
   # Avoid dbus-broker's extra stock-systemd dependency.
   services.dbus.implementation = "dbus";
+  # The host owns /opt/ui. Load only the BlueZ policy when the UI is installed;
+  # mesh-init, not D-Bus activation, starts the optional daemon.
+  services.dbus.packages = [
+    (pkgs.writeTextDir "share/dbus-1/system.d/initos-bluez-ui.conf" ''
+      <busconfig>
+        <include ignore_missing="yes">/opt/ui/share/dbus-1/system.d/bluetooth.conf</include>
+      </busconfig>
+    '')
+  ];
 
   # The verified boot slot supplies the service; the NixOS image enables it.
   systemd.packages = [
@@ -137,6 +146,8 @@ in
     build.gid = 1005;
     net.gid = 1006;
     llama.gid = 1007;
+    browser.gid = 1008;
+    dev.gid = 1009;
   };
   # Provision passwords and authorized keys separately.
   users.users = {
@@ -169,9 +180,12 @@ in
         createHome = true;
         extraGroups = desktopGroups;
       };
-      build = { isNormalUser = true; uid = 1005; group = "build"; };
-      net = { isNormalUser = true; uid = 1006; group = "net"; };
-      llama = { isNormalUser = true; uid = 1007; group = "llama"; };
+      # These homes come from STATE; activation must not take ownership of them.
+      build = { isNormalUser = true; uid = 1005; group = "build"; createHome = false; };
+      net = { isNormalUser = true; uid = 1006; group = "net"; createHome = false; };
+      llama = { isNormalUser = true; uid = 1007; group = "llama"; createHome = false; };
+      browser = { isNormalUser = true; uid = 1008; group = "browser"; shell = pkgs.shadow + "/bin/nologin"; };
+      dev = { isNormalUser = true; uid = 1009; group = "dev"; };
   };
 
   programs.nix-ld = {
@@ -243,7 +257,7 @@ in
     export PATH="$PATH:/opt/initos/bin:/opt/ssh-mesh/bin:/opt/dmesh/bin"
   '';
 
-  # Host tools; desktop/apps live in profiles/ui.
+  # Host tools; desktop/apps live in remote-unlock (#hostui).
   environment.systemPackages = with pkgs; [
     # Common
     tmux

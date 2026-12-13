@@ -6,10 +6,28 @@ Update the kernel, initrd, and firmware via [InitOS boot upgrades](2-boot-upgrad
 using a copied release or an available OCI image. Those images do not contain
 the NixOS closure.
 
-Build on a separate machine and copy the closure to the target; no
-checkout is needed on the target.
+Build once on a separate machine. Push the closure with `nix copy` or
+pull the same closure from a signed OCI ComposeFS release.
 
 ## Build from your NixOS flake
+
+For the generic InitOS root from this checkout:
+
+```sh
+nix build path:./examples#nixos-root -o target/nix/nixos-root
+SYSTEM=$(readlink -f target/nix/nixos-root)
+```
+
+Use the same closure across hosts. Keep hostname, login credentials, SSH
+host keys, and per-machine network settings in the target root or STATE.
+
+Use `path:./examples#nixos-desktop-root` for the optional mesh-init desktop:
+tty7 and tty8 arm the console and DRM greeters, respectively. Provision
+`/opt/remote-unlock` and `/opt/ui` in the target root before boot. The desktop
+variant reads operator manifests from `/etc/mesh-init`; link any existing
+host-local manifests there and update any older `MESH_INIT_DIR` override.
+
+### Bring your own flake
 
 Use a flake that exposes `nixosConfigurations.NAME`. Configure it for
 InitOS: disable the NixOS bootloader and initrd, and put host networking,
@@ -31,9 +49,11 @@ SYSTEM=$(readlink -f target/nix/nixos)
 
 Use `SOURCE=path:.` to build local changes from your flake directory, or
 `SOURCE=github:OWNER/REPO/COMMIT_SHA` to build a GitHub revision without a
-checkout. The [InitOS example flake](../examples/flake.nix) is optional.
+checkout.
 
-## Copy the closure if you built elsewhere
+## Deliver the generic closure
+
+### Push with Nix
 
 Set `HOST` to the target’s root SSH alias.
 
@@ -41,8 +61,31 @@ Set `HOST` to the target’s root SSH alias.
 nix copy --to "ssh://$HOST" "$SYSTEM"
 ```
 
+If the target's Nix daemon is unavailable and your SSH alias logs in as root,
+use `nix copy --to "ssh://$HOST?remote-store=local" "$SYSTEM"`.
 
 If the builder is also the target, skip `nix copy`.
+
+### Pull from OCI
+
+On the target as root, set `METADATA_REF`, `OBJECTS_REF`, and `SYSTEM` to
+the publisher's two OCI refs and the exact NixOS toplevel store path.
+The signed `nixos.composefs` must contain a **Nix store closure** (as
+produced by `nix-composefs build`), not an expanded `/` tree.
+
+```sh
+TOOLS=/mnt/initos/opt/initos/bin
+"$TOOLS/setup-initos-host" pull_root "$METADATA_REF" "$OBJECTS_REF" nixos.composefs
+NIX_REMOTE=local "$TOOLS/nix-composefs" checkout --cas /z/composefs \
+  --image nixos.composefs --require-verity --import /nix/store
+nix path-info --store local "$SYSTEM"
+```
+
+Checkout uses hardlinks: the CAS and target store must be on the same
+filesystem with compatible encryption policies. Otherwise use `nix copy`.
+OCI import verifies the image and objects and registers the closure; it
+does not create a writable root or select it at boot. Continue below
+with either delivery method.
 
 ## Create a writable root once
 
@@ -54,44 +97,84 @@ at `/mnt/initos`, set `SYSTEM` to the store path you built or copied.
 Use an unused root name and matching unused Nix profile. The launcher
 activates the closure on the first boot.
 
-The example below assumes the standard `system` profile is free. If legacy
-NixOS still owns it, use a [separate profile](multiple-roots.md).
+Use a named profile when testing a fresh root alongside an existing one.
+The example below stages `nixos2` without changing the current root or the
+default NixOS `system` profile.
 
-```sh
+```bash
 (
   set -e
-  ROOT=/z/c/roots/ROOTA
-  PROFILE=/nix/var/nix/profiles/system
+  NAME=nixos2
+  ROOT=/z/c/roots/$NAME
+  PROFILE=/nix/var/nix/profiles/system-profiles/$NAME
   test ! -e "$PROFILE" && test ! -L "$PROFILE" || exit 1
   mkdir -p "$(dirname "$ROOT")"
   mkdir "$ROOT"
-  mkdir -p "$ROOT"/{bin,dev,etc,home,lib/{firmware,modules},nix,opt,proc,root,run,sbin,sys,tmp,usr/lib/{firmware,modules},var} \
+  mkdir -p "$ROOT"/{bin,dev,etc/initos,home,lib/{firmware,modules},mnt,nix,opt,proc,root,run,sbin,sys,tmp,usr/lib/{firmware,modules},var,z} \
     "$(dirname "$PROFILE")"
+  chmod 0700 "$ROOT/root"
+  chmod 1777 "$ROOT/tmp"
   ln -s /run "$ROOT/var/run"
   ln -s "$SYSTEM/sw/bin/sh" "$ROOT/bin/sh"
   touch "$ROOT/etc/NIXOS"
+  printf '%s\n' "$PROFILE" > "$ROOT/etc/initos/nixos-profile"
   install -m 755 /mnt/initos/opt/initos/bin/initos-init-nixos "$ROOT/sbin/init"
-  nix-env --profile "$PROFILE" --set "$SYSTEM"
+  nix-env --store local --profile "$PROFILE" --set "$SYSTEM"
 )
 ```
 
-For console password login, preserve `/etc/shadow` when migrating or
-[set a password from recovery](nixos-migration.md#4-stage-the-nixos-roots)
-after the first activation. [Migrate networking and SSH access](nixos-migration.md#before-the-first-boot)
-before switching roots. Boot `ROOTA` and verify access. If you use
+## Copy host-local settings
+
+Before booting the new root, [migrate networking and SSH access](nixos-migration.md#before-the-first-boot).
+For example, for a fresh root with matching `root` and `system` account IDs:
+
+```sh
+ROOT=/z/c/roots/nixos2
+install -m 0644 /etc/hostname "$ROOT/etc/hostname"
+for file in passwd group; do
+  grep -E '^(root|system):' "/etc/$file" > "$ROOT/etc/$file"
+done
+(umask 077; grep -E '^(root|system):' /etc/shadow > "$ROOT/etc/shadow")
+mkdir -p "$ROOT/etc/ssh"
+cp -a /etc/ssh/ssh_host_* "$ROOT/etc/ssh/"
+```
+
+Use these account commands only before first activation. To set a new
+password instead, see [recovery](nixos-migration.md#4-stage-the-nixos-roots).
+For a host whose existing mesh-init manifest owns static Wi-Fi, copy the
+resolver and supplicant files the service uses, and disable DHCP in this root.
+Adjust the supplicant filename to match the service:
+
+```sh
+install -m 0644 /etc/resolv.conf "$ROOT/etc/resolv.conf"
+mkdir -p "$ROOT/etc/wpa_supplicant"
+install -m 0600 /etc/wpa_supplicant/wpa_supplicant-wlan0.conf \
+  "$ROOT/etc/wpa_supplicant/"
+LOCAL_UNITS="$ROOT/etc/systemd/system.control"
+mkdir -p "$LOCAL_UNITS/mesh-init.service.d"
+ln -s /dev/null "$LOCAL_UNITS/dhcpcd.service"
+printf '[Service]\nEnvironment=MESH_INIT_DIR=/home/system/etc/mesh-init\n' \
+  > "$LOCAL_UNITS/mesh-init.service.d/90-local.conf"
+```
+
+`system.control` keeps these local overrides separate from NixOS's generated
+unit directory.
+
+Select the new root at boot and verify console and SSH access. If you use
 `mesh-init.service`, enable it in your flake or during offline root setup;
 InitOS does not install systemd units at boot.
 
-Copy the exact configuration used for the build into the new root. Keep
-the lock file and imported modules together, with relative imports:
+To keep the generic build source in the new root, copy its flake, lock
+and module from the builder:
 
 ```sh
 ssh "$HOST" "mkdir -p '$ROOT/etc/nixos'"
-rsync -a "$CONFIG_SOURCE/" "$HOST:$ROOT/etc/nixos/"
+rsync -aR examples/./flake.nix examples/./flake.lock \
+  examples/./etc/nixos/{configuration,desktop}.nix "$HOST:$ROOT/etc/nixos/"
 ```
 
-Here `CONFIG_SOURCE` is the directory you built from. For a flake, it
-contains `flake.nix`, `flake.lock`, and the local modules.
+For your own flake, copy the flake, lock file and imported modules together,
+preserving relative paths.
 
 Press a key during early boot to open the menu; without a key, InitOS
 boots the default immediately. `r` authenticates a root shell as PID 1:

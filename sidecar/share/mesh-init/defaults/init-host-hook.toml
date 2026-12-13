@@ -1,4 +1,5 @@
 # Post start hook - doesn't have network, but is running as child of mesh-init
+[Service]
 Type = "oneshot"
 ExecStart = "initos-boot-hook"
 User = "0"

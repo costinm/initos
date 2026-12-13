@@ -46,7 +46,7 @@ Usage:
 
 CONFIGURATION_NIX is a hostname-neutral .nix file. The legacy keywords
 ui/server both select examples/etc/nixos/configuration.nix; install the UI
-separately from examples/profiles/ui. HOSTNAME is a build label only.
+separately from remote-unlock (#hostui). HOSTNAME is a build label only.
 
 Build a hostname-neutral InitOS NixOS configuration on this
 machine. Then transfer the complete store closure
@@ -208,7 +208,7 @@ main() {
     [ -f "${conf_source}" ] || { echo "ERROR: config not found: ${conf_source}" >&2; exit 1; }
     cp "${conf_source}" "${rendered}"
     if grep -qE '\$INITOS_HOSTNAME|\$INITOS_UI' "${rendered}"; then
-        echo "ERROR: remove legacy host/role placeholders from ${conf_source}; hostname belongs to installation and UI to profiles/ui" >&2
+        echo "ERROR: remove legacy host/role placeholders from ${conf_source}; hostname belongs to installation and UI to remote-unlock" >&2
         exit 1
     fi
 

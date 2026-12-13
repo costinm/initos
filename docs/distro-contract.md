@@ -20,6 +20,7 @@ Verified sidecar menu modes (`Recovery` and `mesh-init`) bypass distro roots and
 | `/run`, `/tmp`, `/mnt` | `tmpfs` (`0755`, `1777`, `0755`) | `/tmp` chmod `1777`; `/mnt` holds host payloads |
 | `/z` | `STATE` ext4 partition | Host storage root |
 | `/home`, `/root`, `/nix` | `/z/c/home`, `/z/c/home/root`, `/z/c/nix` | Bound when source dirs exist |
+| `/var/lib/bluetooth` | `/z/c/home/bluetooth` | Bound when source dirs exist |
 | `/opt` | `/z/c/opt` | Shared when the source exists and the distro provides an empty mountpoint |
 | `/lib/modules`, `/lib/firmware` | `/mnt/modules/<uname -r>`, `/mnt/firmware` | Bound **only if** `/lib/modules` and `/lib/firmware` already exist in the rootfs |
 | `/mnt/initos` (and `/opt/*`) | Verified `initos.erofs` (non-fatal if absent) | On non-NixOS roots, missing/empty `/opt/<pkg>` dirs bind `/mnt/initos/opt/<pkg>`; NixOS roots skip `/opt` binds |

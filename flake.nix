@@ -269,7 +269,7 @@
         chmod u+w "$out/bin"
         cp ${initos}/bin/initos "$out/bin/"
         cp --remove-destination ${pkgs.pkgsStatic.rsync}/bin/rsync "$out/bin/"
-        for script in setup-initos-host initos-init-nixos; do
+        for script in setup-initos-host initos-init-nixos nix-initos; do
           cp ${./sidecar/bin}/"$script" "$out/bin/$script"
         done
         # Working OS entrypoints must not require the boot-only /opt shell.

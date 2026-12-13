@@ -10,7 +10,7 @@ let
   };
   users = evaluated.config.users.users;
   groups = evaluated.config.users.groups;
-  names = [ "system" "ui" "build" "net" "llama" ];
+  names = [ "system" "ui" "build" "net" "llama" "browser" "dev" ];
   ids = map (name: users.${name}.uid) names;
 in
 assert builtins.length ids == builtins.length (evaluated.lib.unique ids);
@@ -26,6 +26,8 @@ assert users.net.uid == 1006 && users.net.group == "net";
 assert users.llama.uid == 1007 && users.llama.group == "llama";
 assert groups.system.gid == 1000 && groups.build.gid == 1005;
 assert groups.net.gid == 1006 && groups.llama.gid == 1007;
+assert users.browser.uid == 1008 && users.browser.group == "browser" && groups.browser.gid == 1008;
+assert users.dev.uid == 1009 && users.dev.group == "dev" && groups.dev.gid == 1009;
 assert groups.users.gid == 100;
 assert builtins.all (user:
   user.openssh.authorizedKeys.keys == [ ]

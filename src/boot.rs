@@ -1670,12 +1670,20 @@ fn bind_shared_opt(state: &Path, root: &Path) -> Result<bool, Box<dyn std::error
     Ok(true)
 }
 
+fn encrypted_state_binds(state_mount: &Path, root_mount: &Path) -> [(PathBuf, PathBuf); 4] {
+    [
+        (state_mount.join("c/home"), root_mount.join("home")),
+        (state_mount.join("c/home/root"), root_mount.join("root")),
+        (
+            state_mount.join("c/home/bluetooth"),
+            root_mount.join("var/lib/bluetooth"),
+        ),
+        (state_mount.join("c/nix"), root_mount.join("nix")),
+    ]
+}
+
 fn bind_encrypted_state_paths(state_mount: &str, root_mount: &str) {
-    for (source, target) in [
-        (Path::new(state_mount).join("c/home"), Path::new(root_mount).join("home")),
-        (Path::new(state_mount).join("c/home/root"), Path::new(root_mount).join("root")),
-        (Path::new(state_mount).join("c/nix"), Path::new(root_mount).join("nix")),
-    ] {
+    for (source, target) in encrypted_state_binds(Path::new(state_mount), Path::new(root_mount)) {
         optional_bind(&source, &target, bind_if_both_dirs_exist);
     }
     // The store bind above replaces the root's whole /nix with the shared
@@ -1742,6 +1750,52 @@ mod optional_bind_tests {
         assert!(optional_bind(&state, &root, |_, _| { attempted = true; Ok(()) }));
         assert!(attempted);
     }
+
+    #[test]
+    fn bluetooth_state_bind_creates_missing_target_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let root = dir.path().join("root");
+        let binds = encrypted_state_binds(&state, &root);
+        assert!(binds.contains(&(
+            state.join("c/home/bluetooth"),
+            root.join("var/lib/bluetooth")
+        )));
+
+        // Missing source skips without creating /var/lib/bluetooth on target.
+        fs::create_dir_all(&root).unwrap();
+        bind_if_both_dirs_exist(&state.join("c/home/bluetooth"), &root.join("var/lib/bluetooth"))
+            .unwrap();
+        assert!(!root.join("var/lib/bluetooth").exists());
+
+        // Symlinked target (even dangling or pointing to a directory) is handled non-fatally
+        // and never replaced.
+        fs::create_dir_all(state.join("c/home/bluetooth")).unwrap();
+        fs::create_dir_all(root.join("var/lib")).unwrap();
+        std::os::unix::fs::symlink("/home/bluetooth", root.join("var/lib/bluetooth")).unwrap();
+        assert!(!optional_bind(
+            &state.join("c/home/bluetooth"),
+            &root.join("var/lib/bluetooth"),
+            bind_if_both_dirs_exist
+        ));
+        assert_eq!(
+            fs::read_link(root.join("var/lib/bluetooth")).unwrap(),
+            Path::new("/home/bluetooth")
+        );
+
+        // Missing /var/lib/bluetooth parent dirs can be created on a writable rootfs;
+        // bind_if_both_dirs_exist only fails later at mount(2) without CAP_SYS_ADMIN.
+        fs::remove_file(root.join("var/lib/bluetooth")).unwrap();
+        fs::remove_dir_all(root.join("var")).unwrap();
+        assert!(!optional_bind(
+            &state.join("c/home/bluetooth"),
+            &root.join("var/lib/bluetooth"),
+            bind_if_both_dirs_exist
+        ));
+        assert!(fs::symlink_metadata(root.join("var/lib/bluetooth"))
+            .unwrap()
+            .is_dir());
+    }
 }
 
 fn bind_if_both_dirs_exist(source: &Path, target: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -1752,25 +1806,51 @@ fn bind_if_both_dirs_exist(source: &Path, target: &Path) -> Result<(), Box<dyn s
         );
         return Ok(());
     }
-    if !target.is_dir() {
-        // Conventional roots are writable at this point, so a missing
-        // mountpoint is created rather than silently skipped: a staged NixOS
-        // root must get /nix (shared store bind) or its /sbin/init store
-        // path cannot exec. On a read-only root the creation fails and the
-        // bind is reported as an actionable provider bug instead of a quiet
-        // skip that would leave /nix or /z absent after handoff.
-        if let Err(e) = fs::create_dir(target) {
+    match fs::symlink_metadata(target) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(meta) if meta.file_type().is_symlink() => {
             return Err(format!(
-                "bind target {} missing and could not be created ({}): the root must provide this mountpoint (see docs/3-root-nixos.md)",
+                "bind target {} is a symlink; refusing to bind through it",
+                target.display()
+            )
+            .into());
+        }
+        Ok(_) => {
+            return Err(format!(
+                "bind target {} exists and is not a directory",
+                target.display()
+            )
+            .into());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Conventional roots are writable at this point, so missing
+            // mountpoints (including /var/lib/bluetooth) are created rather than
+            // silently skipped: a staged NixOS root must get /nix (shared store
+            // bind) or its /sbin/init store path cannot exec. On a read-only
+            // root the creation fails and the bind is reported as an actionable
+            // provider bug instead of a quiet skip that would leave /nix or /z
+            // absent after handoff.
+            if let Err(e) = fs::create_dir_all(target) {
+                return Err(format!(
+                    "bind target {} missing and could not be created ({}): the root must provide this mountpoint (see docs/3-root-nixos.md)",
+                    target.display(),
+                    e
+                )
+                .into());
+            }
+            eprintln!(
+                "initos: created missing state bind mountpoint {}",
+                target.display()
+            );
+        }
+        Err(e) => {
+            return Err(format!(
+                "failed to inspect bind target {} ({})",
                 target.display(),
                 e
             )
             .into());
         }
-        eprintln!(
-            "initos: created missing state bind mountpoint {}",
-            target.display()
-        );
     }
 
     let source_str = source
