@@ -58,11 +58,15 @@ _stage_mesh_stack() {
     local staging_dir="$1" f
     if [ -n "${MESH_PKG:-}" ] && [ -d "${MESH_PKG}/bin" ]; then
         mkdir -p "${staging_dir}"/opt/ssh-mesh/bin "${staging_dir}"/opt/ssh-mesh/share/mesh-init/defaults
-        for f in mesh-init ssh-mesh mesh meshkeys mesh9p h2t mesh-api-gen sftp-server ssh-config; do
+        for f in mesh-init ssh-mesh mesh meshkeys mesh9p h2t mesh-schema mesh-api-gen sftp-server ssh-config; do
             [ -f "${MESH_PKG}/bin/${f}" ] && cp "${MESH_PKG}/bin/${f}" "${staging_dir}"/opt/ssh-mesh/bin/
         done
         chmod 755 "${staging_dir}"/opt/ssh-mesh/bin/*
         cp -r "${MESH_PKG}"/share/mesh-init/defaults/. "${staging_dir}"/opt/ssh-mesh/share/mesh-init/defaults/
+        if [ -d "${MESH_PKG}/share/mesh/schemas" ]; then
+            mkdir -p "${staging_dir}/opt/ssh-mesh/share/mesh"
+            cp -rL "${MESH_PKG}/share/mesh/schemas" "${staging_dir}/opt/ssh-mesh/share/mesh/"
+        fi
         if [ -d "${MESH_PKG}/opt" ]; then
             cp -rL "${MESH_PKG}/opt/." "${staging_dir}/opt/"
         fi
@@ -95,7 +99,9 @@ _stage_mesh_stack() {
         done
         chmod 755 "${staging_dir}"/opt/dmesh/bin/*
         mkdir -p "${staging_dir}/opt/dmesh/etc"
-        cp -rL "${DMESH_PKG}/etc/schemas" "${staging_dir}/opt/dmesh/etc/"
+        mkdir -p "${staging_dir}/opt/dmesh/share/mesh"
+        cp -rL "${DMESH_PKG}/share/mesh/schemas" "${staging_dir}/opt/dmesh/share/mesh/"
+        ln -s ../share/mesh/schemas "${staging_dir}/opt/dmesh/etc/schemas"
         chmod -R u+w "${staging_dir}/opt/dmesh"
     fi
 }
@@ -142,23 +148,25 @@ _stage_composefs_tools() {
 # Explicit store paths let the Nix signer stage it without nested nix builds.
 _stage_nix_composefs() {
     local dest="${1:?Usage: _stage_nix_composefs <bin-dir>}"
-    local output="${NIX_COMPOSEFS_PKG:-}" headers
+    local output="${NIX_COMPOSEFS_PKG:-}" headers tool
     if [ -z "${output}" ]; then
         echo "ERROR: set NIX_COMPOSEFS_PKG" >&2
         return 1
     fi
-    [ -x "${output}/bin/nix-composefs" ] || {
-        echo "ERROR: ${output} is missing nix-composefs" >&2
-        return 1
-    }
-    headers=$(readelf -lW -dW "${output}/bin/nix-composefs") || return 1
-    if grep -Eq 'INTERP|[(]NEEDED[)]' <<< "${headers}"; then
-        echo "ERROR: nix-composefs must be static (no interpreter or shared libraries)" >&2
-        return 1
-    fi
+    for tool in nix-composefs composefs-sync; do
+        [ -x "${output}/bin/$tool" ] || {
+            echo "ERROR: ${output} is missing $tool" >&2
+            return 1
+        }
+        headers=$(readelf -lW -dW "${output}/bin/$tool") || return 1
+        if grep -Eq 'INTERP|[(]NEEDED[)]' <<< "${headers}"; then
+            echo "ERROR: $tool must be static (no interpreter or shared libraries)" >&2
+            return 1
+        fi
+    done
     mkdir -p "${dest}"
-    cp -L --remove-destination "${output}/bin/nix-composefs" "${dest}/nix-composefs"
-    chmod 755 "${dest}/nix-composefs"
+    cp -L --remove-destination "${output}/bin/"{nix-composefs,composefs-sync} "${dest}/"
+    chmod 755 "${dest}/"{nix-composefs,composefs-sync}
 }
 
 # Ship the same standalone shell, applets and OCI dependencies in loose

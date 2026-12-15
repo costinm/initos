@@ -27,16 +27,6 @@ jobs:
       - name: Build initos signer
         run: nix build .#initos-signer -o result-signer
 
-      - name: Run Rust checks and unit tests
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
-        run: |
-          dev_deps=$(nix build .#dev-deps --no-link --print-out-paths)
-          export PATH="$dev_deps/bin:$PATH"
-          cargo check --target x86_64-unknown-uefi --bin efi
-          cargo check --all-targets
-          cargo test -p initos
-
       - name: Package signer artifacts
         run: |
           tar -C result-signer -czf initos-signer.tar.gz .

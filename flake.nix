@@ -13,11 +13,6 @@
       url = "github:costinm/ssh-mesh";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # dmesh's Cargo.lock still uses the pre-release crypto dependencies.
-    dmesh-ssh-mesh = {
-      url = "github:costinm/ssh-mesh/bb60aa21a34b6c61ea016cb7d90f4c9f98ee19a2";
-      flake = false;
-    };
     nix-composefs = {
       url = "github:costinm/nix-composefs";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -28,7 +23,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, rust-overlay, crane, flake-utils, ssh-mesh, nix-composefs, dmesh, dmesh-ssh-mesh }:
+  outputs = { self, nixpkgs, rust-overlay, crane, flake-utils, ssh-mesh, nix-composefs, dmesh }:
     let
        system = "x86_64-linux";
       muslTarget = "x86_64-unknown-linux-musl";
@@ -134,24 +129,11 @@
       sshMesh = ssh-mesh.packages.${system}.default;
       # Upstream now supplies the static musl package.
       dmeshPkg = dmesh.packages.${system}.dmesh.overrideAttrs (old: {
-        # Match the ssh-mesh workspace in dmesh's Cargo.lock. The deployed
-        # ssh-mesh package can move independently of dmesh's build input.
+        # Use the Git revisions in dmesh's Cargo.lock for ssh-mesh and fval.
         cargoDeps = pkgs.rustPlatform.importCargoLock {
           lockFile = "${dmesh}/Cargo.lock";
+          allowBuiltinFetchGit = true;
         };
-        postPatch = (old.postPatch or "") + ''
-          cat >> Cargo.toml <<'EOF'
-          [patch."https://github.com/costinm/ssh-mesh"]
-          ssh-mesh = { path = "${dmesh-ssh-mesh}/crates/ssh-mesh" }
-          mesh = { path = "${dmesh-ssh-mesh}/crates/mesh" }
-          mesh-api = { path = "${dmesh-ssh-mesh}/crates/mesh-api" }
-          quic-base = { path = "${dmesh-ssh-mesh}/crates/quic-base" }
-          quic-link = { path = "${dmesh-ssh-mesh}/crates/quic-link" }
-          quic-mux = { path = "${dmesh-ssh-mesh}/crates/quic-mux" }
-          quic-relay = { path = "${dmesh-ssh-mesh}/crates/quic-relay" }
-          quic-tools = { path = "${dmesh-ssh-mesh}/crates/quic-tools" }
-          EOF
-        '';
         nativeBuildInputs = (old.nativeBuildInputs or []) ++ [ pkgs.binutils ];
         postFixup = (old.postFixup or "") + ''
           for tool in lmesh mesh-tun wpa_supplicant wpa_cli; do
@@ -164,7 +146,12 @@
           done
         '';
       });
-      nixComposefs = nix-composefs.packages.${system}.nixComposefs;
+      nixComposefs = nix-composefs.packages.${system}.nixComposefs.overrideAttrs (old: {
+        patches = (old.patches or []) ++ [
+          ./patches/composefs-sync-workspace.patch
+          ./patches/composefs-sync-seal-before-chmod.patch
+        ];
+      });
       # cfsctl - the composefs-rs CLI, managing the repository format that
       # nix-composefs emits (--cas: objects/ + images/refs roots + gc).
       # composefs-rs ships no flake and is not in nixpkgs yet, so build
@@ -418,7 +405,7 @@
         # Fetchable as one file with regctl; use the portable runtime only.
         tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
           -cf - -C opt/initos bin share | gzip -n > initos-installer.tar.gz
-        cp ${nixComposefs}/bin/nix-composefs ${cfsctl}/bin/cfsctl opt/initos/bin/
+        cp ${nixComposefs}/bin/{nix-composefs,composefs-sync} ${cfsctl}/bin/cfsctl opt/initos/bin/
         ln -s cfsctl opt/initos/bin/mkcomposefs
       '';
       signerImageConfig = {

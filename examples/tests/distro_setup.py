@@ -189,11 +189,17 @@ class ExampleDistroSetupTest(unittest.TestCase):
 
             deb_optout = work / "deb-optout"
             deb_optout.mkdir()
+            optout_logind = deb_optout / "usr/lib/systemd/system/systemd-logind.service"
+            optout_logind.parent.mkdir(parents=True)
+            optout_logind.touch()
             deb_prepare(deb_optout, {"INITOS_ENABLE_MESH": "0"})
             self.assertFalse((deb_optout / "etc/systemd/system/mesh-init.service").is_symlink())
+            self.assertFalse((deb_optout / "var/lib/systemd/linger/system").exists())
 
             deb_prepare()
             self.assertFalse(mask.is_symlink())
+            linger = deb_root / "var/lib/systemd/linger/system"
+            self.assertFalse(linger.exists())
             mesh = mask.with_name("mesh-init.service")
             wants = mask.parent / "sysinit.target.wants/mesh-init.service"
             self.assertEqual(os.readlink(mesh), "/mnt/initos/opt/initos/lib/systemd/system/mesh-init.service")
@@ -201,12 +207,17 @@ class ExampleDistroSetupTest(unittest.TestCase):
             vendor = deb_root / "usr/lib/systemd/system" / unit
             vendor.parent.mkdir(parents=True)
             vendor.touch()
+            (vendor.parent / "systemd-logind.service").touch()
             deb_prepare()
             self.assertEqual(os.readlink(mask), "/dev/null")
+            self.assertTrue(linger.is_file())
+            self.assertEqual(linger.stat().st_mode & 0o777, 0o644)
+            linger.write_text("existing marker\n")
             mask.unlink()
             mask.symlink_to("/operator/dangling-unit")
             deb_prepare()
             self.assertEqual(os.readlink(mask), "/operator/dangling-unit")
+            self.assertEqual(linger.read_text(), "existing marker\n")
             mesh.unlink()
             wants.unlink()
             mesh.symlink_to("/dev/null")

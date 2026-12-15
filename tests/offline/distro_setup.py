@@ -166,6 +166,25 @@ class OpenglDriverInstallTest(unittest.TestCase):
             link = initos_dir / "opengl-driver"
             self.assertEqual(link.readlink(), intel.resolve())
 
+            # A default-path install exposes the driver immediately, but
+            # leaves a runtime path provided by the host alone.
+            runtime = work / "run/opengl-driver"
+            runtime.parent.mkdir()
+            script = work / "live-installer"
+            script.write_text(host.read_text()
+                              .replace("/z/c/initos", str(initos_dir))
+                              .replace("/run/opengl-driver", str(runtime)))
+            command = ["sh", str(script), "install_opengl_driver", str(intel)]
+            result = subprocess.run(command, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertEqual(runtime.readlink(), link)
+            runtime.unlink()
+            runtime.mkdir()
+            result = subprocess.run(command, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertFalse(runtime.is_symlink())
+            self.assertTrue(runtime.is_dir())
+
             # 2. Compute-only nvidia-compute tree must be rejected without changing link.
             compute_only = work / "nvidia-compute"
             for rel in ("bin/nvidia-smi", "lib/libcuda.so.1"):
@@ -290,8 +309,412 @@ class ThinLauncherTest(unittest.TestCase):
         self.assertIn("DefaultDeviceTimeoutSec=5s", text)
 
 
+class NixInitosTest(unittest.TestCase):
+    def _setup_mock_env(self, work):
+        mock_bin = work / "bin"
+        mock_bin.mkdir(parents=True, exist_ok=True)
+        store_dir = work / "store"
+        store_dir.mkdir(parents=True, exist_ok=True)
+        builder_cas = work / "builder-cas"
+        remote_cas = work / "remote-cas"
+        mount_base = work / "mnt/profiles"
+        opt_dir = work / "opt"
+        trace = work / "trace.log"
+        registered_file = work / "registered_paths"
+        registered_file.write_text("")
+        mounted_state = work / "mounted_dirs"
+        mounted_state.write_text("")
+
+        tools = {
+            "id": "echo 0\n",
+            "ssh": """\
+shift_host=
+for a in "$@"; do
+  case "$a" in
+    -o) shift 2 ;;
+    *) shift_host="$a"; break ;;
+  esac
+done
+# Extract optional `-o arg` pairs properly.
+cmd_args=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) shift 2 ;;
+    *)
+      if [ -z "${host:-}" ]; then host="$1"; shift; else cmd_args+=("$1"); shift; fi ;;
+  esac
+done
+printf 'ssh %s\\n' "$host" >> "$MOCK_TRACE"
+exec /bin/sh -c "${cmd_args[*]}"
+""",
+            "nix": """\
+printf 'nix %s\\n' "$*" >> "$MOCK_TRACE"
+case "$1" in
+  path-info)
+    if [ "$2" = "-r" ]; then
+      cat "${MOCK_CLOSURE_FILE}"
+      exit 0
+    fi
+    if [ "$2" = "--store" ] && [ "$3" = "local" ]; then
+      p="$4"
+      if grep -Fxq "$p" "$MOCK_REGISTERED_FILE"; then
+        echo "$p"
+        exit 0
+      fi
+      exit 1
+    fi
+    ;;
+  build)
+    if [ "$2" = "--store" ] && [ "$3" = "local" ] && [ "$4" = "--offline" ] && [ "$5" = "-o" ]; then
+      link="$6"
+      target="$7"
+      mkdir -p "$(dirname "$link")"
+      ln -sfn "$target" "$link"
+      exit 0
+    fi
+    ;;
+  copy)
+    exit 0
+    ;;
+esac
+echo "unexpected nix call: $*" >&2
+exit 1
+""",
+            "nix-store": """\
+printf 'nix-store %s\\n' "$*" >> "$MOCK_TRACE"
+if [ "$1" = "--load-db" ]; then
+  data=$(cat)
+  printf '%s\\n' "$data" > "$MOCK_LAST_LOAD_DB"
+  printf '%s\\n' "$data" | grep -E "^${MOCK_STORE_DIR}/" >> "$MOCK_REGISTERED_FILE" || true
+  exit 0
+fi
+exit 1
+""",
+            "nix-composefs": """\
+printf 'nix-composefs %s\\n' "$*" >> "$MOCK_TRACE"
+sub="$1"; shift
+cas=
+image=
+subpath=
+store=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --cas) cas="$2"; shift 2 ;;
+    --image) image="$2"; shift 2 ;;
+    --subpath) subpath="$2"; shift 2 ;;
+    --store) store="$2"; shift 2 ;;
+    --paths) paths="$2"; shift 2 ;;
+    --print-db|--require-verity) shift ;;
+    *) dest="$1"; shift ;;
+  esac
+done
+if [ "$sub" = "build" ]; then
+  mkdir -p "$cas/objects" "$(dirname "$cas/images/refs/$image")"
+  rel_up=$(printf '%s' "$image" | awk -F/ '{s=".."; for(i=1;i<NF;i++) s=s"/.."; print s}')
+  digest=$(cat "$MOCK_NEXT_DIGEST_FILE")
+  printf 'fake-erofs-%s\\n' "$digest" > "$cas/images/$digest"
+  ln -sfn "$rel_up/$digest" "$cas/images/refs/$image"
+  exit 0
+elif [ "$sub" = "checkout" ]; then
+  p="$store/$subpath"
+  mkdir -p "$p/bin"
+  printf '#!/bin/sh\\necho ok\\n' > "$p/bin/tool"
+  chmod 0755 "$p/bin/tool"
+  printf '%s\\n%064d\\n128\\n\\n0\\n' "$p" 1
+  exit 0
+fi
+exit 1
+""",
+            "composefs-sync": """\
+printf 'composefs-sync %s\\n' "$*" >> "$MOCK_TRACE"
+sub="$1"; shift
+cas=
+image=
+remote_cmd=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --cas) cas="$2"; shift 2 ;;
+    --image) image="$2"; shift 2 ;;
+    --remote-cmd) remote_cmd="$2"; shift 2 ;;
+    *) host="$1"; shift ;;
+  esac
+done
+[ "$sub" = "push" ] || exit 1
+case "$remote_cmd" in
+  *"--cas "*)
+    rcas=$(printf '%s' "$remote_cmd" | sed -n 's/.*--cas \\([^ ]*\\).*/\\1/p')
+    mkdir -p "$rcas/objects" "$(dirname "$rcas/images/refs/$image")"
+    src_ref="$cas/images/refs/$image"
+    src_real=$(readlink -f "$src_ref")
+    digest=$(basename "$src_real")
+    rel_up=$(printf '%s' "$image" | awk -F/ '{s=".."; for(i=1;i<NF;i++) s=s"/.."; print s}')
+    cp "$src_real" "$rcas/images/$digest"
+    ln -sfn "$rel_up/$digest" "$rcas/images/refs/$image"
+    for sc in "${src_ref}".*.db.sig; do
+      [ -f "$sc" ] || continue
+      cp "$sc" "$rcas/images/refs/$image${sc#"$src_ref"}"
+    done
+    ;;
+esac
+exit 0
+""",
+            "initos": """\
+printf 'initos %s\\n' "$*" >> "$MOCK_TRACE"
+exit 0
+""",
+            "mount.composefs": """\
+printf 'mount.composefs %s\\n' "$*" >> "$MOCK_TRACE"
+[ "$1" = "-o" ] || exit 1
+opts="$2"; img="$3"; target="$4"
+mkdir -p "$target"
+while IFS= read -r entry; do
+  [ -n "$entry" ] || continue
+  mkdir -p "$target/$(basename "$entry")/bin"
+  printf '#!/bin/sh\\necho %s\\n' "$(basename "$entry")" > "$target/$(basename "$entry")/bin/app"
+  chmod 0755 "$target/$(basename "$entry")/bin/app"
+done < "$MOCK_CLOSURE_FILE"
+grep -Fxq "$target" "$MOCK_MOUNTED_FILE" || printf '%s\\n' "$target" >> "$MOCK_MOUNTED_FILE"
+exit 0
+""",
+            "mountpoint": """\
+[ "$1" = "-q" ] && target="$2" || target="$1"
+grep -Fxq "$target" "$MOCK_MOUNTED_FILE"
+""",
+            "mount": """\
+printf 'mount %s\\n' "$*" >> "$MOCK_TRACE"
+if [ "$1" = "--bind" ]; then
+  src="$2"; dst="$3"
+  mkdir -p "$dst"
+  cp -a "$src/." "$dst/"
+  grep -Fxq "$dst" "$MOCK_MOUNTED_FILE" || printf '%s\\n' "$dst" >> "$MOCK_MOUNTED_FILE"
+  exit 0
+fi
+exit 1
+""",
+            "umount": """\
+printf 'umount %s\\n' "$*" >> "$MOCK_TRACE"
+target="$1"
+grep -Fxv "$target" "$MOCK_MOUNTED_FILE" > "${MOCK_MOUNTED_FILE}.tmp" || true
+mv "${MOCK_MOUNTED_FILE}.tmp" "$MOCK_MOUNTED_FILE"
+rm -rf -- "${target:?}"/*
+exit 0
+""",
+            "setup-initos-host": """\
+printf 'setup-initos-host %s\\n' "$*" >> "$MOCK_TRACE"
+exit 0
+""",
+        }
+        for name, body in tools.items():
+            p = mock_bin / name
+            p.write_text("#!/usr/bin/env bash\nset -eu\n" + body)
+            p.chmod(0o755)
+
+        closure_file = work / "closure.txt"
+        next_digest = work / "next_digest.txt"
+        last_load_db = work / "last_load_db.txt"
+        env = dict(
+            os.environ,
+            PATH=f"{mock_bin}:{os.environ['PATH']}",
+            MOCK_TRACE=str(trace),
+            MOCK_STORE_DIR=str(store_dir),
+            MOCK_REGISTERED_FILE=str(registered_file),
+            MOCK_CLOSURE_FILE=str(closure_file),
+            MOCK_NEXT_DIGEST_FILE=str(next_digest),
+            MOCK_LAST_LOAD_DB=str(last_load_db),
+            MOCK_MOUNTED_FILE=str(mounted_state),
+            NIX_INITOS_CAS=str(builder_cas),
+            NIX_INITOS_REMOTE_CAS=str(remote_cas),
+            NIX_INITOS_MOUNT_BASE=str(mount_base),
+            NIX_INITOS_OPT_DIR=str(opt_dir),
+            NIX_INITOS_STORE=str(store_dir),
+            NIX_INITOS_REMOTE_BIN=str(REPO / "sidecar/bin/nix-initos"),
+        )
+        return work, env, trace, store_dir, builder_cas, remote_cas, mount_base, opt_dir, closure_file, next_digest, registered_file, last_load_db
+
+    def test_default_composefs_nix_checkout_and_rollback_transports(self):
+        script = REPO / "sidecar/bin/nix-initos"
+        with tempfile.TemporaryDirectory(prefix="nix-initos-nix.", dir=TMP_ROOT) as td:
+            work = Path(td)
+            (
+                _,
+                env,
+                trace,
+                store_dir,
+                _,
+                remote_cas,
+                _,
+                opt_dir,
+                closure_file,
+                next_digest,
+                registered_file,
+                last_load_db,
+            ) = self._setup_mock_env(work)
+
+            dep = store_dir / ("a" * 32 + "-dep")
+            app = store_dir / ("b" * 32 + "-app")
+            dep.mkdir()
+            app.mkdir()
+            (work / "target/profile").mkdir(parents=True)
+            (work / "target/profile/demo").symlink_to(app)
+            # Mark dep already present on target; only app should be checked out.
+            registered_file.write_text(f"{dep}\n")
+            closure_file.write_text(f"{dep}\n{app}\n")
+            next_digest.write_text("1" * 64)
+
+            subprocess.run(["sh", str(script), "push", "host6", "demo"], cwd=work, env=env, check=True)
+            lines = trace.read_text().splitlines()
+            self.assertTrue(any(l.startswith("nix-composefs build ") for l in lines), lines)
+            self.assertTrue(any(l.startswith("composefs-sync push ") for l in lines), lines)
+            checkout_lines = [l for l in lines if l.startswith("nix-composefs checkout ")]
+            self.assertEqual(len(checkout_lines), 1, checkout_lines)
+            self.assertIn(f"--subpath {app.name}", checkout_lines[0])
+            self.assertNotIn(dep.name, checkout_lines[0])
+            self.assertIn("nix-store --load-db", lines)
+            self.assertIn(f"{app}", last_load_db.read_text())
+            self.assertEqual((opt_dir / "demo").readlink(), app)
+            self.assertTrue((remote_cas / "images/refs/profiles/demo.composefs").is_symlink())
+
+            # Test rollback transports: ssh-ng (setup-initos-host fallback) and ssh (explicit remote bin)
+            no_remote_bin_env = {k: v for k, v in env.items() if k != "NIX_INITOS_REMOTE_BIN"}
+            (work / "empty-home").mkdir(exist_ok=True)
+            no_remote_bin_env["HOME"] = str(work / "empty-home")
+            for transport, use_remote_bin in (("ssh-ng", False), ("ssh", True)):
+                trace.write_text("")
+                registered_file.write_text(f"{dep}\n{app}\n")
+                t_env = (env if use_remote_bin else no_remote_bin_env) | {
+                    "NIX_INITOS_TRANSPORT": transport
+                }
+                subprocess.run(
+                    ["sh", str(script), "push", "host6", "demo"],
+                    cwd=work,
+                    env=t_env,
+                    check=True,
+                )
+                t_lines = trace.read_text().splitlines()
+                self.assertIn(f"nix copy --to {transport}://host6?remote-store=local {app}", t_lines)
+                if use_remote_bin:
+                    self.assertIn(f"nix build --store local --offline -o {opt_dir}/demo {app}", t_lines)
+                else:
+                    self.assertIn(f"setup-initos-host install demo {app}", t_lines)
+                self.assertFalse(any(l.startswith("composefs-sync") for l in t_lines), t_lines)
+
+            # Invalid transport and install modes exit 2.
+            for key, bad in (("NIX_INITOS_TRANSPORT", "bogus"), ("NIX_INITOS_INSTALL", "bogus")):
+                res = subprocess.run(
+                    ["sh", str(script), "push", "host6", "demo"],
+                    cwd=work,
+                    env=env | {key: bad},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 2)
+
+    def test_mount_mode_upgrade_signing_insecure_and_bind(self):
+        script = REPO / "sidecar/bin/nix-initos"
+        with tempfile.TemporaryDirectory(prefix="nix-initos-mnt.", dir=TMP_ROOT) as td:
+            work = Path(td)
+            (
+                _,
+                env,
+                trace,
+                store_dir,
+                _,
+                remote_cas,
+                mount_base,
+                opt_dir,
+                closure_file,
+                next_digest,
+                _,
+                _,
+            ) = self._setup_mock_env(work)
+
+            sign_dir = work / "sign"
+            sign_dir.mkdir()
+            subprocess.run(
+                [
+                    "openssl",
+                    "req",
+                    "-new",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=test-db/",
+                    "-keyout",
+                    str(sign_dir / "db.key"),
+                    "-out",
+                    str(sign_dir / "db.crt"),
+                ],
+                check=True,
+                capture_output=True,
+            )
+
+            pkg1 = store_dir / ("c" * 32 + "-pkg-v1")
+            pkg2 = store_dir / ("d" * 32 + "-pkg-v2")
+            pkg1.mkdir()
+            pkg2.mkdir()
+            (work / "target/profile").mkdir(parents=True)
+            (work / "target/profile/app").symlink_to(pkg1)
+            closure_file.write_text(f"{pkg1}\n")
+            d1 = "a" * 64
+            next_digest.write_text(d1)
+
+            mount_env = env | {
+                "NIX_INITOS_INSTALL": "mount",
+                "NIX_INITOS_SIGN_DIR": str(sign_dir),
+            }
+            subprocess.run(["sh", str(script), "push", "host6", "app"], cwd=work, env=mount_env, check=True)
+            lines = trace.read_text().splitlines()
+            sync_line = [l for l in lines if l.startswith("composefs-sync push ")][0]
+            self.assertIn("--verify-db --require-verity", sync_line)
+            self.assertTrue(any(l.startswith("initos verify ") for l in lines), lines)
+            mnt_line = [l for l in lines if l.startswith("mount.composefs ")][0]
+            self.assertIn(f"basedir={remote_cas}/objects,verity,digest={d1}", mnt_line)
+            v1_dir = mount_base / f"app-{d1[:12]}"
+            self.assertEqual((opt_dir / "app").readlink(), v1_dir / pkg1.name)
+            sigs = list((remote_cas / "images/refs/profiles").glob("app.composefs.*.db.sig"))
+            self.assertEqual(len(sigs), 1)
+
+            # Upgrade to v2 with NIX_INITOS_INSECURE=1 + existing directory bind target.
+            trace.write_text("")
+            (opt_dir / "bindapp").mkdir(parents=True)
+            (work / "target/profile/bindapp").symlink_to(pkg2)
+            closure_file.write_text(f"{pkg2}\n")
+            d2 = "b" * 64
+            next_digest.write_text(d2)
+            subprocess.run(
+                ["sh", str(script), "push", "host6", "bindapp"],
+                cwd=work,
+                env=env | {"NIX_INITOS_INSTALL": "mount", "NIX_INITOS_INSECURE": "1"},
+                check=True,
+            )
+            b_lines = trace.read_text().splitlines()
+            b_sync = [l for l in b_lines if l.startswith("composefs-sync push ")][0]
+            self.assertIn("--insecure", b_sync)
+            self.assertNotIn("--verify-db", b_sync)
+            b_mnt = [l for l in b_lines if l.startswith("mount.composefs ")][0]
+            self.assertIn(f"-o basedir={remote_cas}/objects ", b_mnt)
+            self.assertTrue(any(l.startswith("mount --bind ") for l in b_lines), b_lines)
+
+            # Upgrade `app` from v1 to v2: unmounts and removes idle v1 dir.
+            trace.write_text("")
+            (work / "target/profile/app").unlink()
+            (work / "target/profile/app").symlink_to(pkg2)
+            closure_file.write_text(f"{pkg2}\n")
+            next_digest.write_text(d2)
+            subprocess.run(["sh", str(script), "push", "host6", "app"], cwd=work, env=mount_env, check=True)
+            u_lines = trace.read_text().splitlines()
+            self.assertTrue(any(l == f"umount {v1_dir}" for l in u_lines), u_lines)
+            self.assertFalse(v1_dir.exists())
+            v2_dir = mount_base / f"app-{d2[:12]}"
+            self.assertEqual((opt_dir / "app").readlink(), v2_dir / pkg2.name)
+
+
 if __name__ == "__main__":
     if "--list" in sys.argv[1:]:
-        print("distro_setup: HostAccountPolicyTest HostSetupTest OpenglDriverInstallTest ThinLauncherTest")
+        print("distro_setup: HostAccountPolicyTest HostSetupTest OpenglDriverInstallTest ThinLauncherTest NixInitosTest")
     else:
         unittest.main()

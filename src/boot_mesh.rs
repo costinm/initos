@@ -22,7 +22,10 @@ fn prepare_with(root: &Path, own_logs: impl FnOnce(&Path) -> io::Result<()>) -> 
     reject_console_collision(&under(root, "/home/system/etc/mesh-init"))?;
     env::set_var("HOME", "/home/system");
     env::set_var("PATH", "/opt/ssh-mesh/bin:/opt/initos/bin:/opt/dmesh/bin:/opt/busybox/bin:/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
-    env::set_var("MESH_SCHEMA_DIR", "/opt/dmesh/etc/schemas");
+    env::set_var(
+        "MESH_SCHEMA_DIR",
+        "/opt/dmesh/etc/schemas:/opt/ssh-mesh/share/mesh/schemas",
+    );
     // Use mesh-init's root defaults, not path overrides inherited from boot.
     for key in [
         "MESH_INIT_DIR",

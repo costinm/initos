@@ -676,6 +676,22 @@ post_install() {
     local root=${1:?target root required}
     if [ "${INITOS_ENABLE_MESH:-1}" = 1 ]; then
         install_mesh_unit "$root" || return 1
+        # Offline equivalent of loginctl enable-linger system. The owner's
+        # runtime directory must survive logout while mesh-init owns the desktop.
+        if [ -f "$root/usr/lib/systemd/system/systemd-logind.service" ] ||
+           [ -f "$root/lib/systemd/system/systemd-logind.service" ]; then
+            local linger="$root/var/lib/systemd/linger"
+            for directory in "$root/var" "$root/var/lib" "$root/var/lib/systemd" "$linger"; do
+                if [ -L "$directory" ]; then
+                    echo "Refusing to provision lingering through symlink: $directory" >&2
+                    return 1
+                fi
+            done
+            mkdir -p "$linger" || return 1
+            if [ ! -e "$linger/system" ] && [ ! -L "$linger/system" ]; then
+                (umask 022; set -C; : > "$linger/system") || return 1
+            fi
+        fi
     fi
 
     if [ -e "$root/usr/lib/systemd/system/systemd-boot-update.service" ] ||

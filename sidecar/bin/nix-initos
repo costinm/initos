@@ -1,8 +1,14 @@
 #!/bin/sh
 set -eu
 
+# NOTE: All dynamic Nix closures expect their shared libraries under `/nix/store`.
+# `NIX_INITOS_INSTALL=nix` (the default) therefore checks out missing store
+# paths as zero-copy hardlinks into `/nix/store` + `nix-store --load-db`.
+# `NIX_INITOS_INSTALL=mount` is opt-in for static/self-contained profiles or
+# hosts where `/nix/store` already supplies runtime dependencies.
+
 usage() {
-    echo "Usage: nix-initos push HOST NAME | nix-initos install NAME STORE_PATH" >&2
+    echo "Usage: nix-initos push HOST NAME | nix-initos install NAME STORE_PATH | nix-initos install-cfs NAME STORE_PATH IMAGE" >&2
     exit 2
 }
 
@@ -12,23 +18,294 @@ check_name() {
     esac
 }
 
-store_path() {
-    local path name
-    path=$(readlink -f "$1") || return 1
-    name=${path#/nix/store/}
-    case "$name" in
-        ''|*[!a-zA-Z0-9._+?=-]*) return 1 ;;
+check_host() {
+    case "$1" in
+        ''|-*|*[!a-zA-Z0-9._@-]*) usage ;;
     esac
+}
+
+check_bool() {
+    case "$2" in
+        0|1) ;;
+        *) echo "Invalid $1 (expected 0 or 1): $2" >&2; exit 2 ;;
+    esac
+}
+
+check_safe_path() {
+    case "$2" in
+        /*) ;;
+        *) echo "Invalid $1 (must be an absolute path): $2" >&2; exit 2 ;;
+    esac
+    case "$2" in
+        *[!a-zA-Z0-9._/+:=@-]*)
+            echo "Unsafe characters in $1: $2" >&2
+            exit 2
+            ;;
+    esac
+}
+
+check_bin() {
+    case "$2" in
+        ''|*[!a-zA-Z0-9._/+:=@-]*)
+            echo "Unsafe characters in $1: $2" >&2
+            exit 2
+            ;;
+    esac
+    case "$2" in
+        /*) ;;
+        */*)
+            echo "Invalid $1 (relative path with slash): $2" >&2
+            exit 2
+            ;;
+    esac
+}
+
+check_image_ref() {
+    case "$2" in
+        ''|/*|*/|..|*//*) echo "Invalid $1: $2" >&2; exit 2 ;;
+        *[!a-zA-Z0-9._/-]*) echo "Invalid $1: $2" >&2; exit 2 ;;
+    esac
+    case "/$2/" in
+        */../*|*/./*) echo "Invalid $1: $2" >&2; exit 2 ;;
+    esac
+}
+
+check_digest_hex() {
+    [ "${#1}" = 64 ] || return 1
+    case "$1" in
+        ''|*[!0-9a-f]*) return 1 ;;
+    esac
+}
+
+default_builder_cas() {
+    if [ -n "${NIX_INITOS_CAS:-}" ]; then
+        printf '%s\n' "$NIX_INITOS_CAS"
+    elif [ -d /ws/CACHE ] || { [ -d /ws ] && [ -w /ws ]; }; then
+        printf '%s\n' "/ws/CACHE/cfs"
+    else
+        printf '%s\n' "${XDG_CACHE_HOME:-$HOME/.cache}/nix-composefs"
+    fi
+}
+
+store_dir_default() {
+    local d="${NIX_INITOS_STORE:-/nix/store}"
+    check_safe_path NIX_INITOS_STORE "$d"
+    d=${d%/}
+    [ -n "$d" ] || { echo "Invalid NIX_INITOS_STORE" >&2; exit 2; }
+    printf '%s\n' "$d"
+}
+
+validate_store_entry_syntax() {
+    local path="$1" store_dir="$2" entry
+    case "$path" in
+        "$store_dir"/*) entry=${path#"$store_dir"/} ;;
+        *) return 1 ;;
+    esac
+    case "$entry" in
+        ''|*/*|*[!a-zA-Z0-9._+?=-]*) return 1 ;;
+    esac
+    printf '%s\n' "$entry"
+}
+
+store_path() {
+    local path store_dir
+    store_dir=$(store_dir_default)
+    path=$(readlink -f "$1") || return 1
+    validate_store_entry_syntax "$path" "$store_dir" >/dev/null || return 1
     [ -d "$path" ] || return 1
     printf '%s\n' "$path"
 }
 
-push_profile() {
-    local host="$1" name="$2" source path
-    check_name "$name"
-    case "$host" in
-        ''|-*|*[!a-zA-Z0-9._@-]*) usage ;;
+hex_to_bin() {
+    local hex="$1" out="$2" rest pair
+    if command -v xxd >/dev/null 2>&1; then
+        printf '%s' "$hex" | xxd -r -p > "$out"
+        return 0
+    fi
+    : > "$out"
+    rest=$hex
+    while [ -n "$rest" ]; do
+        pair=$(printf '%s' "$rest" | cut -c1-2)
+        rest=$(printf '%s' "$rest" | cut -c3-)
+        printf "\\$(printf '%03o' "$((0x$pair))")" >> "$out"
+    done
+}
+
+sign_erofs_ref() {
+    local sign_dir="$1" ref_path="$2" digest key_id digest_bin sig_path
+    [ -s "$sign_dir/db.key" ] || {
+        echo "Missing signing key: $sign_dir/db.key" >&2
+        return 1
+    }
+    [ -s "$sign_dir/db.crt" ] || {
+        echo "Missing signing certificate: $sign_dir/db.crt" >&2
+        return 1
+    }
+    digest=$(basename "$(readlink "$ref_path")")
+    check_digest_hex "$digest" || {
+        echo "Unexpected EROFS symlink target for $ref_path: $digest" >&2
+        return 1
+    }
+    key_id=$(
+        openssl x509 -in "$sign_dir/db.crt" -pubkey -noout 2>/dev/null | \
+            openssl pkey -pubin -pubout -outform DER 2>/dev/null | \
+            openssl dgst -sha256 | \
+            sed 's/.*= //' | \
+            cut -c 1-16
+    )
+    case "$key_id" in
+        *[!0-9a-f]*|'') echo "Failed to compute db key_id from $sign_dir/db.crt" >&2; return 1 ;;
     esac
+    [ "${#key_id}" = 16 ] || {
+        echo "Unexpected db key_id length ($key_id) from $sign_dir/db.crt" >&2
+        return 1
+    }
+    digest_bin=$(mktemp)
+    sig_path="${ref_path}.${key_id}.db.sig"
+    hex_to_bin "$digest" "$digest_bin"
+    if ! openssl dgst -sha256 -sign "$sign_dir/db.key" -out "$sig_path" "$digest_bin"; then
+        rm -f "$digest_bin"
+        return 1
+    fi
+    rm -f "$digest_bin"
+}
+
+run_remote_install_legacy() {
+    local host="$1" name="$2" path="$3"
+    local remote_bin="${NIX_INITOS_REMOTE_BIN:-}"
+    local opt_dir="${NIX_INITOS_OPT_DIR:-/opt}"
+    local store_dir
+    store_dir=$(store_dir_default)
+    [ -z "$remote_bin" ] || check_bin NIX_INITOS_REMOTE_BIN "$remote_bin"
+    check_safe_path NIX_INITOS_OPT_DIR "$opt_dir"
+
+    ssh -o BatchMode=yes "$host" "
+        export NIX_INITOS_OPT_DIR='$opt_dir' NIX_INITOS_STORE='$store_dir'
+        if [ -n '$remote_bin' ]; then
+            exec '$remote_bin' install '$name' '$path'
+        elif [ -x \"\$HOME/bin/nix-initos\" ]; then
+            exec \"\$HOME/bin/nix-initos\" install '$name' '$path'
+        fi
+        exec setup-initos-host install '$name' '$path'
+    "
+}
+
+push_composefs() {
+    local host="$1" name="$2" path="$3"
+    local cas remote_cas image sign_dir verify insecure install_mode
+    local nix_composefs composefs_sync remote_sync_bin remote_bin
+    local mount_base opt_dir store_dir closure_tmp ref_path remote_serve_cmd
+
+    nix_composefs="${NIX_COMPOSEFS:-nix-composefs}"
+    composefs_sync="${COMPOSEFS_SYNC:-composefs-sync}"
+    check_bin NIX_COMPOSEFS "$nix_composefs"
+    check_bin COMPOSEFS_SYNC "$composefs_sync"
+
+    if ! command -v "$nix_composefs" >/dev/null 2>&1; then
+        echo "Missing $nix_composefs in PATH (set NIX_INITOS_TRANSPORT=ssh-ng or ssh to fall back)" >&2
+        return 1
+    fi
+    if ! command -v "$composefs_sync" >/dev/null 2>&1; then
+        echo "Missing $composefs_sync in PATH (set NIX_INITOS_TRANSPORT=ssh-ng or ssh to fall back)" >&2
+        return 1
+    fi
+
+    cas=$(default_builder_cas)
+    remote_cas="${NIX_INITOS_REMOTE_CAS:-/z/composefs}"
+    image="${NIX_INITOS_IMAGE:-profiles/$name.composefs}"
+    sign_dir="${NIX_INITOS_SIGN_DIR:-}"
+    if [ -n "${NIX_INITOS_VERIFY+x}" ] && [ -n "${NIX_INITOS_VERIFY}" ]; then
+        verify="$NIX_INITOS_VERIFY"
+    elif [ -n "$sign_dir" ]; then
+        verify=1
+    else
+        verify=0
+    fi
+    insecure="${NIX_INITOS_INSECURE:-0}"
+    install_mode="${NIX_INITOS_INSTALL:-nix}"
+    remote_sync_bin="${NIX_INITOS_REMOTE_SYNC_BIN:-composefs-sync}"
+    remote_bin="${NIX_INITOS_REMOTE_BIN:-}"
+    mount_base="${NIX_INITOS_MOUNT_BASE:-/mnt/profiles}"
+    opt_dir="${NIX_INITOS_OPT_DIR:-/opt}"
+    store_dir=$(store_dir_default)
+
+    check_safe_path NIX_INITOS_CAS "$cas"
+    check_safe_path NIX_INITOS_REMOTE_CAS "$remote_cas"
+    check_image_ref NIX_INITOS_IMAGE "$image"
+    [ -z "$sign_dir" ] || check_safe_path NIX_INITOS_SIGN_DIR "$sign_dir"
+    check_bool NIX_INITOS_VERIFY "$verify"
+    check_bool NIX_INITOS_INSECURE "$insecure"
+    case "$install_mode" in
+        nix|mount) ;;
+        *) echo "Invalid NIX_INITOS_INSTALL: $install_mode" >&2; exit 2 ;;
+    esac
+    check_bin NIX_INITOS_REMOTE_SYNC_BIN "$remote_sync_bin"
+    [ -z "$remote_bin" ] || check_bin NIX_INITOS_REMOTE_BIN "$remote_bin"
+    check_safe_path NIX_INITOS_MOUNT_BASE "$mount_base"
+    check_safe_path NIX_INITOS_OPT_DIR "$opt_dir"
+
+    closure_tmp=$(mktemp)
+    trap 'rm -f "$closure_tmp"' EXIT
+    nix path-info -r "$path" > "$closure_tmp"
+
+    ref_path="$cas/images/refs/$image"
+    rm -f "${ref_path}".*.db.sig "${ref_path}.db.sig" "${ref_path}.sig"
+    "$nix_composefs" build --cas "$cas" --store "$store_dir" --image "$image" --paths "$closure_tmp"
+
+    if [ -n "$sign_dir" ]; then
+        sign_erofs_ref "$sign_dir" "$ref_path"
+    fi
+
+    remote_serve_cmd="$remote_sync_bin serve --stdio --cas $remote_cas"
+    if [ "$insecure" = 1 ]; then
+        remote_serve_cmd="$remote_serve_cmd --insecure"
+    fi
+    if [ "$verify" = 1 ]; then
+        remote_serve_cmd="$remote_serve_cmd --verify-db"
+        if [ "$insecure" != 1 ]; then
+            remote_serve_cmd="$remote_serve_cmd --require-verity"
+        fi
+    fi
+
+    "$composefs_sync" push --cas "$cas" --image "$image" \
+        --remote-cmd "$remote_serve_cmd" "$host"
+
+    ssh -o BatchMode=yes "$host" "
+        export NIX_INITOS_INSTALL='$install_mode' \
+               NIX_INITOS_REMOTE_CAS='$remote_cas' \
+               NIX_INITOS_VERIFY='$verify' \
+               NIX_INITOS_INSECURE='$insecure' \
+               NIX_INITOS_MOUNT_BASE='$mount_base' \
+               NIX_INITOS_OPT_DIR='$opt_dir' \
+               NIX_INITOS_STORE='$store_dir'
+        if [ -n '$remote_bin' ]; then
+            exec '$remote_bin' install-cfs '$name' '$path' '$image'
+        elif [ -x \"\$HOME/bin/nix-initos\" ]; then
+            exec \"\$HOME/bin/nix-initos\" install-cfs '$name' '$path' '$image'
+        fi
+        exec nix-initos install-cfs '$name' '$path' '$image'
+    " < "$closure_tmp"
+
+    rm -f "$closure_tmp"
+    trap - EXIT
+}
+
+push_profile() {
+    local host="$1" name="$2" source path="" transport install_mode
+    check_host "$host"
+    check_name "$name"
+
+    transport="${NIX_INITOS_TRANSPORT:-composefs}"
+    install_mode="${NIX_INITOS_INSTALL:-nix}"
+    case "$transport" in
+        composefs|ssh-ng|ssh) ;;
+        *) echo "Invalid NIX_INITOS_TRANSPORT: $transport" >&2; exit 2 ;;
+    esac
+    case "$install_mode" in
+        nix|mount) ;;
+        *) echo "Invalid NIX_INITOS_INSTALL: $install_mode" >&2; exit 2 ;;
+    esac
+
     for source in "target/profile/$name" "$HOME/opt/$name" "/opt/$name"; do
         [ -e "$source" ] || [ -L "$source" ] || continue
         path=$(store_path "$source") || {
@@ -37,36 +314,49 @@ push_profile() {
         }
         break
     done
-    [ -n "${path:-}" ] || { echo "Profile not found: $name" >&2; return 1; }
+    [ -n "$path" ] || { echo "Profile not found: $name" >&2; return 1; }
 
-    export NIX_SSHOPTS="${NIX_SSHOPTS:--o BatchMode=yes}"
-    if ! nix copy --to "ssh-ng://$host?remote-store=local" "$path"; then
-        echo "ssh-ng failed; retrying with ssh." >&2
-        nix copy --to "ssh://$host?remote-store=local" "$path" || return 1
+    case "$transport" in
+        composefs)
+            push_composefs "$host" "$name" "$path"
+            ;;
+        ssh-ng)
+            export NIX_SSHOPTS="${NIX_SSHOPTS:--o BatchMode=yes}"
+            nix copy --to "ssh-ng://$host?remote-store=local" "$path" || return 1
+            run_remote_install_legacy "$host" "$name" "$path"
+            ;;
+        ssh)
+            export NIX_SSHOPTS="${NIX_SSHOPTS:--o BatchMode=yes}"
+            nix copy --to "ssh://$host?remote-store=local" "$path" || return 1
+            run_remote_install_legacy "$host" "$name" "$path"
+            ;;
+    esac
+}
+
+resolve_profile_link() {
+    local name="$1" opt_dir="$2" link
+    link="$opt_dir/$name"
+    if [ "$(readlink "$link" 2>/dev/null || true)" = "/z/c/opt/$name" ]; then
+        link="/z/c/opt/$name"
     fi
-    # Older signed slots can use a copy in the target administrator's home.
-    ssh -o BatchMode=yes "$host" "
-        if [ -x \"\$HOME/bin/nix-initos\" ]; then
-            exec \"\$HOME/bin/nix-initos\" install '$name' '$path'
-        fi
-        exec setup-initos-host install '$name' '$path'
-    "
+    printf '%s\n' "$link"
 }
 
 install_profile() {
-    local name="$1" path link
+    local name="$1" path link opt_dir
     check_name "$name"
     [ "$(id -u)" = 0 ] || { echo "Install as root." >&2; return 1; }
     path=$(store_path "$2") || { echo "Not a Nix store profile: $2" >&2; return 1; }
     nix path-info --store local "$path" >/dev/null
 
-    link="/opt/$name"
+    opt_dir="${NIX_INITOS_OPT_DIR:-/opt}"
+    check_safe_path NIX_INITOS_OPT_DIR "$opt_dir"
+
+    link=$(resolve_profile_link "$name" "$opt_dir")
     if [ "$name" = opengl-driver ]; then
         # Keep the existing graphics driver and NVIDIA version checks.
         setup-initos-host install_opengl_driver "$path"
         link=/z/c/initos/opengl-driver
-    elif [ "$(readlink "$link" 2>/dev/null || true)" = "/z/c/opt/$name" ]; then
-        link="/z/c/opt/$name"
     fi
     if [ -e "$link" ] && [ ! -L "$link" ]; then
         echo "Refusing to replace non-symlink: $link" >&2
@@ -77,9 +367,188 @@ install_profile() {
     printf 'Installed %s -> %s\n' "$link" "$path"
 }
 
-[ "$#" = 3 ] || usage
-case "$1" in
-    push) push_profile "$2" "$3" ;;
-    install) install_profile "$2" "$3" ;;
-    *) usage ;;
+checkout_into_nix() {
+    local name="$1" path="$2" image="$3" remote_cas="$4" verify="$5" insecure="$6" store_dir="$7"
+    local nix_composefs reg_tmp saw_paths p p_entry verity_opt=""
+    nix_composefs="${NIX_COMPOSEFS:-nix-composefs}"
+    check_bin NIX_COMPOSEFS "$nix_composefs"
+
+    if [ "$verify" = 1 ] && [ "$insecure" != 1 ]; then
+        verity_opt="--require-verity"
+    fi
+
+    reg_tmp=$(mktemp)
+    trap 'rm -f "$reg_tmp"' EXIT
+
+    saw_paths=0
+    if [ ! -t 0 ]; then
+        while IFS= read -r p || [ -n "$p" ]; do
+            [ -n "$p" ] || continue
+            saw_paths=1
+            p_entry=$(validate_store_entry_syntax "$p" "$store_dir") || {
+                echo "Invalid closure store path: $p" >&2
+                return 1
+            }
+            if nix path-info --store local "$p" >/dev/null 2>&1 && [ -d "$p" ]; then
+                continue
+            fi
+            if [ -n "$verity_opt" ]; then
+                "$nix_composefs" checkout --cas "$remote_cas" --image "$image" \
+                    --subpath "$p_entry" --print-db --store "$store_dir" \
+                    "$verity_opt" "$store_dir/$p_entry" >> "$reg_tmp"
+            else
+                "$nix_composefs" checkout --cas "$remote_cas" --image "$image" \
+                    --subpath "$p_entry" --print-db --store "$store_dir" \
+                    "$store_dir/$p_entry" >> "$reg_tmp"
+            fi
+        done
+    fi
+
+    if [ "$saw_paths" = 0 ]; then
+        if [ -n "$verity_opt" ]; then
+            "$nix_composefs" checkout --cas "$remote_cas" --image "$image" \
+                --print-db --store "$store_dir" "$verity_opt" "$store_dir" > "$reg_tmp"
+        else
+            "$nix_composefs" checkout --cas "$remote_cas" --image "$image" \
+                --print-db --store "$store_dir" "$store_dir" > "$reg_tmp"
+        fi
+    fi
+
+    if [ -s "$reg_tmp" ]; then
+        nix-store --load-db < "$reg_tmp"
+    fi
+
+    rm -f "$reg_tmp"
+    trap - EXIT
+    install_profile "$name" "$path"
+}
+
+mount_profile() {
+    local name="$1" entry="$2" img="$3" remote_cas="$4" insecure="$5" opt_dir="$6" mount_base="$7"
+    local digest ver_dir mount_opts mounted_pkg link tmp_link old
+
+    digest=$(basename "$(readlink "$img" 2>/dev/null || true)")
+    check_digest_hex "$digest" || {
+        echo "Image ref is not a symlink to a SHA-256 digest blob: $img" >&2
+        return 1
+    }
+
+    ver_dir="$mount_base/$name-$(printf '%s' "$digest" | cut -c1-12)"
+    if ! mountpoint -q "$ver_dir" 2>/dev/null; then
+        mkdir -p "$ver_dir"
+        if [ "$insecure" = 1 ]; then
+            mount_opts="basedir=$remote_cas/objects"
+        else
+            mount_opts="basedir=$remote_cas/objects,verity,digest=$digest"
+        fi
+        mount.composefs -o "$mount_opts" "$img" "$ver_dir"
+    fi
+
+    mounted_pkg="$ver_dir/$entry"
+    [ -d "$mounted_pkg" ] || {
+        echo "Mounted profile path missing in EROFS image: $mounted_pkg" >&2
+        return 1
+    }
+
+    if [ "$name" = opengl-driver ]; then
+        setup-initos-host install_opengl_driver "$mounted_pkg"
+        link=/z/c/initos/opengl-driver
+    else
+        link=$(resolve_profile_link "$name" "$opt_dir")
+        if [ -d "$link" ] && [ ! -L "$link" ]; then
+            mount --bind "$mounted_pkg" "$link"
+        else
+            mkdir -p "$(dirname "$link")"
+            tmp_link="$link.tmp.$$"
+            rm -f "$tmp_link"
+            ln -s "$mounted_pkg" "$tmp_link"
+            mv -Tf "$tmp_link" "$link"
+        fi
+    fi
+
+    for old in "$mount_base/$name"-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]; do
+        [ -e "$old" ] || [ -L "$old" ] || continue
+        [ "$old" != "$ver_dir" ] || continue
+        if mountpoint -q "$old" 2>/dev/null; then
+            if umount "$old" 2>/dev/null; then
+                rmdir "$old" 2>/dev/null || true
+            fi
+        else
+            rmdir "$old" 2>/dev/null || true
+        fi
+    done
+
+    printf 'Mounted %s -> %s (%s)\n' "$link" "$mounted_pkg" "$ver_dir"
+}
+
+install_cfs() {
+    local name="$1" path="$2" image="$3" entry
+    local remote_cas verify insecure install_mode mount_base opt_dir store_dir img initos_bin
+
+    check_name "$name"
+    check_image_ref image "$image"
+    [ "$(id -u)" = 0 ] || { echo "Install as root." >&2; return 1; }
+
+    remote_cas="${NIX_INITOS_REMOTE_CAS:-/z/composefs}"
+    if [ -n "${NIX_INITOS_VERIFY+x}" ] && [ -n "${NIX_INITOS_VERIFY}" ]; then
+        verify="$NIX_INITOS_VERIFY"
+    else
+        verify=0
+    fi
+    insecure="${NIX_INITOS_INSECURE:-0}"
+    install_mode="${NIX_INITOS_INSTALL:-nix}"
+    mount_base="${NIX_INITOS_MOUNT_BASE:-/mnt/profiles}"
+    opt_dir="${NIX_INITOS_OPT_DIR:-/opt}"
+    store_dir=$(store_dir_default)
+    initos_bin="${INITOS:-initos}"
+
+    check_safe_path NIX_INITOS_REMOTE_CAS "$remote_cas"
+    check_bool NIX_INITOS_VERIFY "$verify"
+    check_bool NIX_INITOS_INSECURE "$insecure"
+    case "$install_mode" in
+        nix|mount) ;;
+        *) echo "Invalid NIX_INITOS_INSTALL: $install_mode" >&2; exit 2 ;;
+    esac
+    check_safe_path NIX_INITOS_MOUNT_BASE "$mount_base"
+    check_safe_path NIX_INITOS_OPT_DIR "$opt_dir"
+    check_bin INITOS "$initos_bin"
+
+    entry=$(validate_store_entry_syntax "$path" "$store_dir") || {
+        echo "Invalid Nix store path for $store_dir: $path" >&2
+        return 1
+    }
+
+    img="$remote_cas/images/refs/$image"
+    [ -e "$img" ] || { echo "Missing synced EROFS ref: $img" >&2; return 1; }
+
+    if [ "$verify" = 1 ]; then
+        "$initos_bin" verify "$img"
+    fi
+
+    case "$install_mode" in
+        nix)
+            checkout_into_nix "$name" "$path" "$image" "$remote_cas" "$verify" "$insecure" "$store_dir"
+            ;;
+        mount)
+            mount_profile "$name" "$entry" "$img" "$remote_cas" "$insecure" "$opt_dir" "$mount_base"
+            ;;
+    esac
+}
+
+case "${1:-}" in
+    push)
+        [ "$#" = 3 ] || usage
+        push_profile "$2" "$3"
+        ;;
+    install)
+        [ "$#" = 3 ] || usage
+        install_profile "$2" "$3"
+        ;;
+    install-cfs)
+        [ "$#" = 4 ] || usage
+        install_cfs "$2" "$3" "$4"
+        ;;
+    *)
+        usage
+        ;;
 esac

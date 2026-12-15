@@ -140,8 +140,9 @@ add_main_user() {
 
 # install_opengl_driver DRIVER_PATH [STATE_INITOS_DIR]
 # Provision or atomically update the persistent machine-local
-# /z/c/initos/opengl-driver symlink consumed by initos-boot-hook to expose
-# /run/opengl-driver. Fails closed on incomplete / compute-only trees or
+# /z/c/initos/opengl-driver symlink consumed by initos-boot-hook on reboot.
+# Expose it immediately on a live install if the runtime path is free.
+# Fails closed on incomplete / compute-only trees or
 # mismatched NVIDIA kernel/userspace versions.
 install_opengl_driver() (
   driver_arg=${1:?Usage: setup-initos-host install_opengl_driver DRIVER_PATH [STATE_INITOS_DIR]}
@@ -227,6 +228,11 @@ install_opengl_driver() (
   ln -s "$driver" "$tmp_link" || exit 1
   mv -Tf "$tmp_link" "$link" || { rm -f "$tmp_link"; exit 1; }
   echo "Installed $link -> $driver"
+  if [ "$initos_dir" = /z/c/initos ] &&
+    [ ! -e /run/opengl-driver ] && [ ! -L /run/opengl-driver ]; then
+    ln -sT "$link" /run/opengl-driver || exit 1
+    echo "Enabled /run/opengl-driver -> $link"
+  fi
 )
 
 ### UI ###

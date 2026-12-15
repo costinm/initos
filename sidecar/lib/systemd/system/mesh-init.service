@@ -23,7 +23,7 @@ Environment=HOME=/home/system
 Environment=PATH=/mnt/initos/opt/ssh-mesh/bin:/mnt/initos/opt/initos/bin:/mnt/initos/opt/dmesh/bin:/mnt/initos/opt/busybox/bin:/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 # TODO: should be replaced with better defaults
-Environment=MESH_SCHEMA_DIR=/mnt/initos/opt/dmesh/etc/schemas
+Environment=MESH_SCHEMA_DIR=/mnt/initos/opt/dmesh/etc/schemas:/mnt/initos/opt/ssh-mesh/share/mesh/schemas
 
 # This is the important one: the units in initos are added to the path.
 # TODO: rename to ../initos/etc/mesh-init/

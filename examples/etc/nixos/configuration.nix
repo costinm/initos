@@ -124,9 +124,26 @@ in
   systemd.units."mesh-init.service" = {
     wantedBy = [ "sysinit.target" ];
     overrideStrategy = "asDropin";
-    # This root reads signed manifests only, so it needs no local-console check.
+    # Keep operator units in shared STATE and retain the slot's signed fallback.
     text = lib.generators.toINI { } {
-      Service.Environment = "MESH_INIT_DIR=/mnt/initos/opt/initos/share/mesh-init/defaults";
+      Service = {
+        # Use mesh-init's owner-home default even on roots with a stale
+        # MESH_INIT_DIR setting from earlier generations.
+        UnsetEnvironment = "MESH_INIT_DIR";
+        ExecStartPre = pkgs.writeShellScript "initos-owner-runtime" ''
+          set -eu
+          dir=/run/user/1000
+          if ${pkgs.util-linux}/bin/mountpoint -q "$dir"; then exit 0; fi
+          ${pkgs.coreutils}/bin/mkdir -p "$dir"
+          # A live upgrade must not hide sockets in a runtime already in use.
+          if [ -L "$dir" ] || [ -n "$(${pkgs.coreutils}/bin/ls -A "$dir")" ]; then
+            echo "Leaving existing owner runtime $dir in place until reboot" >&2
+            exit 0
+          fi
+          ${pkgs.util-linux}/bin/mount -t tmpfs \
+            -o nosuid,nodev,mode=0700,uid=1000,gid=1000,size=10% tmpfs "$dir"
+        '';
+      };
       Unit.AssertPathExists = "";
     };
   };
@@ -148,6 +165,7 @@ in
     llama.gid = 1007;
     browser.gid = 1008;
     dev.gid = 1009;
+    wayland-apps = { };
   };
   # Provision passwords and authorized keys separately.
   users.users = {
@@ -164,6 +182,8 @@ in
         # Pin the account targeted by the console unit's --user 1000.
         uid = 1000;
         group = "system";
+        # Keep the early runtime mount available across SSH/console logouts.
+        linger = true;
         # Unprivileged labwc uses direct DRM/input access, not seatd.
         extraGroups = [ "wheel" "networkmanager" ] ++ desktopGroups;
 

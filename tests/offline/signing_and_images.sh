@@ -165,9 +165,12 @@ nix_composefs_staging() {
     cmp "$INITOS_LOGIN_BIN" "$work/root/opt/initos/bin/initos-login"
     cmp "$NIX_COMPOSEFS_PKG/bin/nix-composefs" "$work/root/opt/initos/bin/nix-composefs"
     "$work/root/opt/initos/bin/nix-composefs" --help >/dev/null
+    cmp "$NIX_COMPOSEFS_PKG/bin/composefs-sync" "$work/root/opt/initos/bin/composefs-sync"
+    "$work/root/opt/initos/bin/composefs-sync" --help >/dev/null
     build_bin
     cmp "$INITOS_LOGIN_BIN" "$out/artifacts/bin/initos-login"
     cmp "$NIX_COMPOSEFS_PKG/bin/nix-composefs" "$out/artifacts/bin/nix-composefs"
+    cmp "$NIX_COMPOSEFS_PKG/bin/composefs-sync" "$out/artifacts/bin/composefs-sync"
     mkdir -p "$work/dynamic/bin"
     cp /bin/sh "$work/dynamic/bin/nix-composefs"
     if NIX_COMPOSEFS_PKG="$work/dynamic" _stage_nix_composefs "$work/rejected"; then

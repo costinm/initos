@@ -21,11 +21,8 @@ SYSTEM=$(readlink -f target/nix/nixos-root)
 Use the same closure across hosts. Keep hostname, login credentials, SSH
 host keys, and per-machine network settings in the target root or STATE.
 
-Use `path:./examples#nixos-desktop-root` for the optional mesh-init desktop:
-tty7 and tty8 arm the console and DRM greeters, respectively. Provision
-`/opt/remote-unlock` and `/opt/ui` in the target root before boot. The desktop
-variant reads operator manifests from `/etc/mesh-init`; link any existing
-host-local manifests there and update any older `MESH_INIT_DIR` override.
+Desktop profiles and mesh-init desktop units are installed separately; see
+[remote-unlock’s desktop runbook](https://github.com/costinm/remote-unlock/blob/main/docs/desktop-operations.md).
 
 ### Bring your own flake
 
@@ -151,14 +148,16 @@ mkdir -p "$ROOT/etc/wpa_supplicant"
 install -m 0600 /etc/wpa_supplicant/wpa_supplicant-wlan0.conf \
   "$ROOT/etc/wpa_supplicant/"
 LOCAL_UNITS="$ROOT/etc/systemd/system.control"
-mkdir -p "$LOCAL_UNITS/mesh-init.service.d"
+mkdir -p "$LOCAL_UNITS"
 ln -s /dev/null "$LOCAL_UNITS/dhcpcd.service"
-printf '[Service]\nEnvironment=MESH_INIT_DIR=/home/system/etc/mesh-init\n' \
-  > "$LOCAL_UNITS/mesh-init.service.d/90-local.conf"
 ```
 
-`system.control` keeps these local overrides separate from NixOS's generated
-unit directory.
+The example root reads operator manifests from `/home/system/etc/mesh-init`
+and the signed slot defaults. Those operator manifests are shared across roots
+through STATE. Put the Wi-Fi unit there, alongside the other host-local
+mesh-init units. If `resolvconf` manages DNS, have the Wi-Fi setup register
+its nameservers with `resolvconf -a wlan0`; a copied `resolv.conf` can be
+overwritten on boot.
 
 Select the new root at boot and verify console and SSH access. If you use
 `mesh-init.service`, enable it in your flake or during offline root setup;
@@ -170,7 +169,7 @@ and module from the builder:
 ```sh
 ssh "$HOST" "mkdir -p '$ROOT/etc/nixos'"
 rsync -aR examples/./flake.nix examples/./flake.lock \
-  examples/./etc/nixos/{configuration,desktop}.nix "$HOST:$ROOT/etc/nixos/"
+  examples/./etc/nixos/configuration.nix "$HOST:$ROOT/etc/nixos/"
 ```
 
 For your own flake, copy the flake, lock file and imported modules together,

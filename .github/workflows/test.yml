@@ -1,0 +1,63 @@
+name: Test
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'examples/**'
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - 'examples/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: Rust Unit & UEFI Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-uefi
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests and checks
+        run: ./tests/run.sh unit
+
+  offline:
+    name: Offline Script & Packaging Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install BusyBox for offline suites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends busybox-static
+
+      - name: Check shell syntax
+        run: |
+          bash -n \
+            env.sh scripts/*.sh sidecar/bin/* \
+            tests/run.sh tests/lib/*.sh tests/offline/*.sh tests/package/*.sh \
+            tests/qemu/*.sh tests/qemu/lib/*.sh
+
+      - name: Run distro setup Python tests
+        run: python3 tests/offline/distro_setup.py
+
+      - name: Run standalone offline suites
+        run: |
+          bash tests/offline/installer.sh
+          bash tests/offline/host_updater.sh
+          bash tests/offline/oci_packaging.sh
+          bash tests/offline/qemu_harness.sh

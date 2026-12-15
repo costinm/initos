@@ -31,6 +31,15 @@ bash "$TOOLS/bin/initos-installer" prepare-slot /z/initos --manifest "$TOOLS/slo
 "$TOOLS/bin/initos" verity-enable /z/initos/boot-cfs/objects
 ```
 
+On NixOS, use the native `mountpoint` (put `/run/current-system/sw/bin`
+first in `PATH`) when STATE is mounted through a bind mount.
+
+The boot image also includes
+[`composefs-sync`](https://github.com/costinm/nix-composefs#sync-over-ssh-or-sockets-composefs-sync)
+for signed ComposeFS refs and their missing objects. It transfers a ref; it
+does not install an EFI slot. Warm-cache trials still need the normal slot
+preparation and signature checks.
+
 ## Write the prepared slot
 
 Set `VFAT` to the printed image path and `ESP` to the matching, unmounted

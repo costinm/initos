@@ -15,6 +15,13 @@ or [upgrade](2-boot-upgrade.md).
 
 ## Build the unsigned inputs
 
+To refresh the mesh and ComposeFS tools, update the inputs and keep the new
+`flake.lock` with the build:
+
+```sh
+nix flake update ssh-mesh nix-composefs dmesh
+```
+
 Build the signer tools and host kernel on an x86-64 Linux builder:
 
 ```sh
