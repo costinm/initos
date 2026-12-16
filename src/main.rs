@@ -19,7 +19,7 @@
 //!   fscrypt-setup <DIR>    Check FSCRYPT_KEY env or prompt for key + add to keyring + set encryption policy
 //!   boot                   Full initrd boot sequence (mount, verify, switch_root)
 //!   nixos-boot             Activate and exec the selected NixOS generation
-//!   mount_slot <IMG> <DIR> Verify and loop-mount a slot image
+//!   mount_slot <IMG> <DIR> Verify and mount an EROFS slot image
 //!   verify <IMG>           Verify fsverity digest + .sig signature of an image
 //!   verity-enable [--full] <DIR>  Enable fs-verity on digest-named CAS objects
 //!   verity-provision <DIR> Trusted install: enable only, without digest checks
@@ -577,12 +577,12 @@ fn cmd_verify(img: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Verify a slot payload image and loop-mount it read-only (Design B:
-/// nvidia-compute.erofs -> /run/opengl-driver). One atomic mechanism in
-/// Rust so shell/systemd glue only names image + target. Verification
-/// follows the boot.rs trust rules: `INITOS_PUB_KEY` overrides UEFI `db` when set;
-/// otherwise UEFI db applies in verified boot and development mode passes through.
-/// Verification and `LOOP_SET_FD` share one opened file descriptor.
+/// Verify a slot payload image and mount it read-only via Linux >= 6.15 direct
+/// file-backed EROFS (Design B: nvidia-compute.erofs -> /run/opengl-driver).
+/// One atomic mechanism in Rust so shell/systemd glue only names image + target.
+/// Verification follows the boot.rs trust rules: `INITOS_PUB_KEY` overrides
+/// UEFI `db` when set; otherwise UEFI db applies in verified boot and
+/// development mode passes through. Verification and mounting share one opened fd.
 fn cmd_mount_slot(img: &str, target: &str) -> Result<(), Box<dyn std::error::Error>> {
     let pub_key = env::var("INITOS_PUB_KEY").unwrap_or_default();
     let verified_boot = initos::boot::detect_verified_boot_strict()?;
@@ -601,7 +601,7 @@ fn cmd_mount_slot(img: &str, target: &str) -> Result<(), Box<dyn std::error::Err
     }
 
     std::fs::create_dir_all(target)?;
-    initos::mount::mount_loop_file(&img_file, target).map_err(|e| -> Box<dyn std::error::Error> {
+    initos::mount::mount_erofs_file(img_file, target).map_err(|e| -> Box<dyn std::error::Error> {
         format!("initos: mount {} at {}: {}", img, target, e).into()
     })?;
     eprintln!("initos: verified {} and mounted at {}", img, target);

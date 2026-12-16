@@ -29,6 +29,12 @@ binary_package() {
     [[ ! -e "$work/initrd/opt/initos/bin/initos-init" ]]
     [[ -x "$work/initrd/opt/initos/bin/initos" ]]
     [[ ! -e "$work/initrd/opt/initos/bin/initos-login" ]]
+    # Production initrd carries no BusyBox; the dev image does.
+    [[ ! -e "$work/initrd/opt/busybox/bin/busybox" ]]
+    mkdir -p "$work/initrd-dev"
+    (cd "$work/initrd-dev"; gzip -dc "$signer/img/initrd-dev.img" | cpio --quiet -id --no-absolute-filenames)
+    [[ -x "$work/initrd-dev/opt/busybox/bin/busybox" ]]
+    [[ -f "$work/initrd-dev/init" ]]
     if cmp -s "$work/initrd/init" "$work/initrd/opt/initos/bin/initos"; then
         echo "FAIL: /init is still the full CLI" >&2; exit 1
     fi
@@ -37,7 +43,7 @@ binary_package() {
     "$work/sidecar/opt/busybox/bin/sh" -c true
     login="$work/sidecar/opt/initos/bin/initos-login"
     [[ -x "$login" ]]
-    [[ -x "$work/sidecar/opt/initos/bin/initos-host-setup" ]]
+    [[ -x "$work/sidecar/opt/initos/bin/setup-initos-host" ]]
     [[ -x "$work/sidecar/opt/initos/bin/initos-boot-hook" ]]
     [[ ! -e "$work/sidecar/opt/initos/bin/initos-systemd-oneshot" ]]
     readelf -h "$login" >/dev/null

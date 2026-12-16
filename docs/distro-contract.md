@@ -1,13 +1,18 @@
 # Distro Boot Contract
 
-This document defines the exact environment a rootfs receives immediately after `initos-initrd` runs `switch_root`, what initrd intentionally omits, and the post-processing and runtime choices for OCI-sourced distributions.
+This document defines the exact environment a rootfs receives immediately after `initos-initrd` runs `switch_root`, what initrd intentionally omits, and the post-processing and runtime choices for OCI-sourced distributions. Pre-handoff initrd behavior (image verification, STATE unlock, slot handling) is detailed in [initrd.md](initrd.md) and is subject to change.
+
+## Kernel Requirements
+
+- **Linux >= 6.15** is required: `initos-initrd` and `initos` mount EROFS images and composefs overlays directly via the new mount API (`fsopen`/`fsconfig`/`fsmount`/`move_mount`) without loop devices.
+- Required built-in kernel config options: `CONFIG_EROFS_FS=y`, `CONFIG_EROFS_FS_XATTR=y`, `CONFIG_EROFS_FS_BACKED_BY_FILE=y`, `CONFIG_OVERLAY_FS=y`, `CONFIG_OVERLAY_FS_METACOPY=y`, `CONFIG_OVERLAY_FS_REDIRECT_ALWAYS_FOLLOW=y`, `CONFIG_EXT4_FS=y` ([`linux/filesystems.fragment`](../linux/filesystems.fragment)), plus `CONFIG_FS_VERITY=y` and `CONFIG_FS_ENCRYPTION=y` ([`linux/crypto.fragment`](../linux/crypto.fragment)).
 
 ## 1. Rootfs Selection and Storage Forms
 
-Normal boot selects `/z/c/roots/<NAME>` (default `ROOTA`, or via boot menu / `INITOS_ROOT`) in one of two forms:
+Normal boot selects a root registered under `/z/c/roots/<NAME>` in one of two forms. Selection order: the one-shot `/z/c/initos/etc/next-boot` (deleted after use), then `/z/c/initos/etc/default-root`, then a root matching the boot slot (`ROOT101`/`ROOT102`), then `ROOTA`, then the first sorted candidate. `INITOS_ROOT` overrides all of these; the console menu (20 s timeout) offers the same list.
 
 - **Expanded writable rootfs**: `/z/c/roots/<NAME>` is bind-mounted at `/` (`STATE` encrypted under `/z/c`).
-- **Signed composefs overlay**: `<NAME>.composefs` plus `/z/initos/boot-cfs/objects` (`verity=require` when Secure Boot is enforced), overlaid with persistent `/z/c/roots/<NAME>/rw/{upper,work}` (or a volatile `tmpfs` upper if `/z/c` is locked). Empty `/z/c/roots/<NAME>` or `rw`-only directories resolve to `<NAME>.composefs`.
+- **Signed composefs overlay**: `/z/initos/<slot>/<NAME>.composefs` (slotless `/z/initos/<NAME>.composefs` when the firmware boot slot is unknown) plus `/z/initos/boot-cfs/objects` (`verity=require` when Secure Boot is enforced), overlaid with persistent `/z/c/roots/<NAME>/rw/{upper,work}` (or a volatile `tmpfs` upper if `/z/c` is locked). Empty `/z/c/roots/<NAME>` or `rw`-only directories resolve to `<NAME>.composefs`.
 
 Verified sidecar menu modes (`Recovery` and `mesh-init`) bypass distro roots and boot `initos.erofs` directly.
 
@@ -19,8 +24,8 @@ Verified sidecar menu modes (`Recovery` and `mesh-init`) bypass distro roots and
 | `/dev`, `/dev/pts`, `/dev/shm` | `devtmpfs`, `devpts` (`gid=5,mode=620,ptmxmode=0666`), `tmpfs` (`1777`) | Kernel device nodes only |
 | `/run`, `/tmp`, `/mnt` | `tmpfs` (`0755`, `1777`, `0755`) | `/tmp` chmod `1777`; `/mnt` holds host payloads |
 | `/z` | `STATE` ext4 partition | Host storage root |
-| `/home`, `/root`, `/nix` | `/z/c/home`, `/z/c/home/root`, `/z/c/nix` | Bound when source dirs exist |
-| `/var/lib/bluetooth` | `/z/c/home/bluetooth` | Bound when source dirs exist |
+| `/home`, `/root`, `/nix` | `/z/c/home`, `/z/c/home/root`, `/z/c/nix` | Bound when source dirs exist; missing target mountpoints are created |
+| `/var/lib/bluetooth` | `/z/c/home/bluetooth` | Bound when source dirs exist; missing target mountpoints are created |
 | `/opt` | `/z/c/opt` | Shared when the source exists and the distro provides an empty mountpoint |
 | `/lib/modules`, `/lib/firmware` | `/mnt/modules/<uname -r>`, `/mnt/firmware` | Bound **only if** `/lib/modules` and `/lib/firmware` already exist in the rootfs |
 | `/mnt/initos` (and `/opt/*`) | Verified `initos.erofs` (non-fatal if absent) | On non-NixOS roots, missing/empty `/opt/<pkg>` dirs bind `/mnt/initos/opt/<pkg>`; NixOS roots skip `/opt` binds |
@@ -30,9 +35,9 @@ If `/nix/var/nix/profiles/system` resolves to a directory inside the rootfs, ini
 
 ## 3. Init Selection and Process Environment
 
-Init resolution stops at the first executable in order and fails closed if none match:
+Init resolution stops at the first executable in order and fails closed if none match. The resolved program is `execve`d after `switch_root`, replacing `initos-initrd` as PID 1:
 
-1. `INITOS_INIT` (override) -> `/z/c/initos/init-<slot>` (`101`/`102`) -> `/z/c/home/system/etc/init`
+1. `INITOS_INIT` (override) -> `/z/c/initos/init-<slot>` (only when the firmware boot partition is `101`/`102`; the legacy `/z/c/initos/init` is ignored) -> `/z/c/home/system/etc/init`
 2. `/sbin/init` -> `/usr/lib/systemd/systemd` -> `/lib/systemd/systemd`
 
 When the resolved init is `systemd`:
@@ -41,7 +46,7 @@ When the resolved init is `systemd`:
 - Environment sets `HOME=/root`, `PATH=/mnt/initos/opt/busybox/bin:/mnt/initos/opt/initos/bin:/opt/busybox/bin:/opt/initos/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, `SYSTEMD_MASK="local-fs.target remote-fs.target"`, and `SYSTEMD_FSTAB=/dev/null`.
 - Initrd **never** modifies `/etc/systemd/system`, leaving read-only composefs images untouched.
 
-Boot secrets and initrd-internal variables (`KEY`, `FSCRYPT_KEY`, `INITOS_SECRET`, `INITOS_PUB_KEY`, `INITOS_INIT`, etc.) are stripped before `execve`; `INITOS_BOOT_DISK` and `INITOS_BOOT_PARTITION` remain set when detected.
+Boot secrets and initrd-internal variables are stripped before `execve`: `KEY`, `FSCRYPT_KEY`, `INITOS_SECRET`, `ID`, `KEY_FILE`, `INITOS_PUB_KEY`, `ENV`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `INITOS_TEST_PROVISION`, `INITOS_TEST_PROVISION_VERITY`, `INITOS_TEST_PASSWORD_BUDGET_SECS`, `INITOS_EFI_PATH`, `INITOS_STATELESS`, and `INITOS_INIT`. `INITOS_BOOT_DISK` and `INITOS_BOOT_PARTITION` remain set when detected.
 
 ### Boot without `initos.erofs`
 

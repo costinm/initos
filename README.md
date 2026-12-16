@@ -8,7 +8,7 @@
 3. [Install or upgrade native NixOS](docs/3-root-nixos.md) *(optional example)*
 4. [Install user profiles](docs/4-user-profiles.md) *(optional example)*
 
-Reference: [Distro boot contract](docs/distro-contract.md) · [OCI images and publication](docs/oci-images.md) · [Key rotation](docs/key-rotation.md)
+Reference: [Distro boot contract](docs/distro-contract.md) · [Initrd boot behavior](docs/initrd.md) · [OCI images and publication](docs/oci-images.md) · [Key rotation](docs/key-rotation.md)
 
 "Owner Verified" boot means the kernel, modules and initial rootfs are signed by keys owned or trusted
 by the machine or mesh owner - and the EFI is locked to only allow those keys, instead of keys
@@ -51,7 +51,7 @@ The boot chain establishes a secure path from the UEFI firmware up to the execut
 ┌────────────────────────────▼─────────────────────────────┐
 │  initos-initrd (src/bin/initrd.rs, /init in initrd.img)  │
 │  ┌─────────────────────────────────────────────────────┐ │
-│  │ mount.rs  — /proc, /sys, /dev, find STATE, loops    │ │
+│  │ mount.rs  — /proc, /sys, /dev, find STATE, EROFS    │ │
 │  │ verity.rs — fs-verity enable / measure (ioctl)      │ │
 │  │ verify.rs — UEFI db RSA/X.509 & optional dev Ed25519│ │
 │  │ state.rs  — TPM2 unseal + age recovery + fscrypt v2 │ │

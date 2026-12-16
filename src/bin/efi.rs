@@ -779,30 +779,51 @@ mod uefi_bin {
         // 6. Load initrd (optional for built-in initramfs kernels; fail closed on read/format errors)
         let initrd_load_start = timer.now();
         let mut initrd_load_ms = None;
-        let (initrd_addr, initrd_size) =
-            match load_optional_file_to_address("\\EFI\\BOOT\\INITRD.IMG") {
-                Ok(Some((addr, size))) => {
-                    initrd_load_ms = initrd_load_start.and_then(|start| timer.elapsed_ms_since(start));
-                    if secure_boot {
-                        let initrd_data =
-                            unsafe { core::slice::from_raw_parts(addr as *const u8, size) };
-                        if let Err(detail) = verify_data_signature(
-                            initrd_data,
-                            db_slice,
-                            "\\EFI\\BOOT\\{}.initrd.sig",
-                            "initrd",
-                        ) {
-                            fail_signature("initrd", &db_sha, detail);
-                        }
-                    }
-                    (addr, size)
+        // Secure Boot off: prefer the dev initrd (BusyBox emergency shell)
+        // when the ESP ships one; fall back to the production initrd.
+        let mut used_dev_initrd = false;
+        let initrd_result = if secure_boot {
+            load_optional_file_to_address("\\EFI\\BOOT\\INITRD.IMG")
+        } else {
+            let dev = load_optional_file_to_address("\\EFI\\BOOT\\INITRD-DEV.IMG");
+            match dev {
+                Ok(Some(_)) => {
+                    used_dev_initrd = true;
+                    dev
                 }
-                Ok(None) => (0, 0),
+                Ok(None) => load_optional_file_to_address("\\EFI\\BOOT\\INITRD.IMG"),
                 Err(e) => {
-                    println!("Failed to load initrd: {:?}", e);
-                    fail_and_reboot("Initrd load failed");
+                    println!("Dev initrd load failed ({:?}); falling back to production", e);
+                    load_optional_file_to_address("\\EFI\\BOOT\\INITRD.IMG")
                 }
-            };
+            }
+        };
+        let (initrd_addr, initrd_size) = match initrd_result {
+            Ok(Some((addr, size))) => {
+                if used_dev_initrd {
+                    println!("Loaded dev initrd (Secure Boot off)");
+                }
+                initrd_load_ms = initrd_load_start.and_then(|start| timer.elapsed_ms_since(start));
+                if secure_boot {
+                    let initrd_data =
+                        unsafe { core::slice::from_raw_parts(addr as *const u8, size) };
+                    if let Err(detail) = verify_data_signature(
+                        initrd_data,
+                        db_slice,
+                        "\\EFI\\BOOT\\{}.initrd.sig",
+                        "initrd",
+                    ) {
+                        fail_signature("initrd", &db_sha, detail);
+                    }
+                }
+                (addr, size)
+            }
+            Ok(None) => (0, 0),
+            Err(e) => {
+                println!("Failed to load initrd: {:?}", e);
+                fail_and_reboot("Initrd load failed");
+            }
+        };
 
         linux_exec(
             &cmdline,

@@ -49,7 +49,23 @@ RUN rustup target add x86_64-unknown-linux-musl
 RUN rustup target add x86_64-unknown-uefi
 WORKDIR /ws/initos
 COPY . .
-RUN cargo build --release --target x86_64-unknown-linux-musl --bin initos
+RUN set -eu; \
+    CARGO_PROFILE_RELEASE_DEBUG=0 \
+    CARGO_PROFILE_RELEASE_STRIP=symbols \
+    cargo build --release --target x86_64-unknown-linux-musl --bin initos; \
+    for bin in /ws/initos/target/x86_64-unknown-linux-musl/release/initos; do \
+        [ -x "$bin" ] || { echo "ERROR: missing executable $bin" >&2; exit 1; }; \
+        readelf -h "$bin" >/dev/null; \
+        if readelf -lW "$bin" | grep -F INTERP >/dev/null; then \
+            echo "ERROR: $bin has PT_INTERP (dynamic loader)" >&2; exit 1; \
+        fi; \
+        if readelf -dW "$bin" | grep -F '(NEEDED)' >/dev/null; then \
+            echo "ERROR: $bin has DT_NEEDED dependencies" >&2; exit 1; \
+        fi; \
+        if readelf -SW "$bin" | grep -E '[[:space:]]\.(symtab|debug_)' >/dev/null; then \
+            echo "ERROR: $bin is not stripped" >&2; exit 1; \
+        fi; \
+    done
 RUN cargo build --release --target x86_64-unknown-uefi --bin efi
 
 ### Package a docker image containing efi

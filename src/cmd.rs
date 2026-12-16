@@ -652,7 +652,7 @@ pub fn print_help() {
     eprintln!(
         "  nixos-boot                    Activate and exec the selected NixOS generation"
     );
-    eprintln!("  mount_slot <IMG> <DIR>        Verify and loop-mount a slot image");
+    eprintln!("  mount_slot <IMG> <DIR>        Verify and mount an EROFS slot image");
     eprintln!(
         "  verify <IMG>                  Verify fsverity digest + .sig signature of an image"
     );

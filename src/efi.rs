@@ -6,14 +6,12 @@
 //! - `db` (Signature Database) → list of X.509 certificates with public keys and SANs
 
 use std::ffi::CString;
-use std::fmt;
 use std::fs;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::Path;
 
-use base64::Engine;
-use x509_cert::der::{Decode, Encode};
+pub use cfs_sig::verify::DbCert;
 
 /// EFI global variable GUID.
 const EFI_GLOBAL_GUID: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
@@ -38,37 +36,6 @@ impl BootDeviceInfo {
                 g[3], g[2], g[1], g[0], g[5], g[4], g[7], g[6], g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]
             )
         })
-    }
-}
-
-/// EFI Image Security Database GUID (used for db, dbx, dbt, dbr).
-const EFI_IMAGE_SECURITY_DB_GUID: &str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f";
-
-/// EFI_CERT_X509_GUID: {a5c059a1-94e4-4aa7-87b5-ab155c2bf072}
-const EFI_CERT_X509_GUID: [u8; 16] = [
-    0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a, 0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b, 0xf0, 0x72,
-];
-
-/// An X.509 certificate extracted from an EFI Signature List.
-#[derive(Debug)]
-pub struct EfiCert {
-    /// First 16 lowercase hex chars of SHA-256(SubjectPublicKeyInfo DER).
-    pub key_id: String,
-    /// Base64-encoded RSA public key (PKCS#1 DER) from SubjectPublicKeyInfo.
-    pub rsa_public_key_b64: String,
-    /// Subject Common Name.
-    pub cn: String,
-    /// Subject Alternative Names (formatted strings like "DNS:example.com").
-    pub sans: Vec<String>,
-}
-
-impl fmt::Display for EfiCert {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} CN={}", self.key_id, self.cn)?;
-        if !self.sans.is_empty() {
-            write!(f, " SAN={}", self.sans.join(","))?;
-        }
-        Ok(())
     }
 }
 
@@ -279,6 +246,16 @@ pub fn extract_boot_device_info(base_path: &str) -> io::Result<Option<BootDevice
     Ok(None)
 }
 
+fn log_skipped_esl_certs(report: cfs_sig::verify::EslParseReport) -> Vec<DbCert> {
+    for skipped in &report.skipped {
+        eprintln!(
+            "initos: efi: skipping unparseable X.509 cert in ESL at offset {}: {}",
+            skipped.offset, skipped.error
+        );
+    }
+    report.certs
+}
+
 /// Parse an EFI Signature List and extract X.509 certificates.
 ///
 /// ESL binary format:
@@ -292,238 +269,24 @@ pub fn extract_boot_device_info(base_path: &str) -> io::Result<Option<BootDevice
 ///   [16 bytes] SignatureOwner GUID
 ///   [SignatureSize - 16 bytes] DER X.509 certificate
 /// ```
-pub fn parse_esl(data: &[u8]) -> io::Result<Vec<EfiCert>> {
-    let mut certs = Vec::new();
-    let mut offset = 0;
-
-    while offset + 28 <= data.len() {
-        // Parse ESL header
-        let sig_type = &data[offset..offset + 16];
-        let list_size =
-            u32::from_le_bytes(data[offset + 16..offset + 20].try_into().unwrap()) as usize;
-        let header_size =
-            u32::from_le_bytes(data[offset + 20..offset + 24].try_into().unwrap()) as usize;
-        let sig_size =
-            u32::from_le_bytes(data[offset + 24..offset + 28].try_into().unwrap()) as usize;
-
-        if list_size == 0 {
-            break;
-        }
-        if list_size < 28 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "malformed ESL: signature list at offset {} smaller than 28-byte header (size={})",
-                    offset, list_size
-                ),
-            ));
-        }
-        let Some(sigs_end) = offset.checked_add(list_size) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "malformed ESL: signature list size overflow",
-            ));
-        };
-        if sigs_end > data.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "malformed ESL: signature list at offset {} extends past data size {}",
-                    offset,
-                    data.len()
-                ),
-            ));
-        }
-
-        if sig_type != EFI_CERT_X509_GUID {
-            // Skip non-X.509 signature lists
-            offset = sigs_end;
-            continue;
-        }
-
-        let Some(sigs_start) = offset.checked_add(28).and_then(|v| v.checked_add(header_size))
-        else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "malformed ESL: signature header size overflow",
-            ));
-        };
-        if sig_size < 16 || sigs_start > sigs_end {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "malformed ESL: invalid X.509 list at offset {} header_size={} sig_size={}",
-                    offset, header_size, sig_size
-                ),
-            ));
-        }
-
-        let cert_data_size = sig_size - 16; // subtract owner GUID
-
-        let mut sig_offset = sigs_start;
-        while let Some(next_sig_offset) = sig_offset.checked_add(sig_size) {
-            if next_sig_offset > sigs_end {
-                break;
-            }
-            // Skip 16-byte SignatureOwner GUID
-            let der_start = sig_offset + 16;
-            let der_end = der_start + cert_data_size;
-            let der_bytes = &data[der_start..der_end];
-            match parse_x509_cert(der_bytes) {
-                Ok(cert) => certs.push(cert),
-                Err(e) => {
-                    eprintln!("efi: failed to parse X.509 cert: {}", e);
-                }
-            }
-            sig_offset = next_sig_offset;
-        }
-
-        offset = sigs_end;
-    }
-
-    Ok(certs)
+pub fn parse_esl(data: &[u8]) -> io::Result<Vec<DbCert>> {
+    cfs_sig::verify::parse_esl_certs_with_diagnostics(data)
+        .map(log_skipped_esl_certs)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
 }
 
 /// Read db (Signature Database) EFI variable. Returns parsed certificates.
-pub fn read_db(base_path: &str) -> io::Result<Vec<EfiCert>> {
-    let path = format!("{}/db-{}", base_path, EFI_IMAGE_SECURITY_DB_GUID);
-    let data = std::fs::read(&path)?;
-    if data.len() < 4 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("EFI variable too short: {} bytes", data.len()),
-        ));
-    }
-    parse_esl(&data[4..])
-}
-
-/// Parse a DER-encoded X.509 certificate, extracting the public key and SANs.
-fn parse_x509_cert(der_bytes: &[u8]) -> io::Result<EfiCert> {
-    let cert = x509_cert::Certificate::from_der(der_bytes)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("DER parse: {}", e)))?;
-
-    let tbs = &cert.tbs_certificate;
-
-    // Extract SubjectPublicKeyInfo as DER
-    let spki_der = tbs
-        .subject_public_key_info
-        .to_der()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("SPKI DER: {}", e)))?;
-    let key_id = public_key_id(&spki_der);
-
-    // Extract Subject CN
-    let cn = extract_cn(&tbs.subject);
-
-    // Extract SANs from extensions
-    let sans = extract_sans(tbs);
-
-    const RSA_ENCRYPTION_OID: x509_cert::der::oid::ObjectIdentifier =
-        x509_cert::der::oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
-    let rsa_public_key_b64 = if tbs.subject_public_key_info.algorithm.oid == RSA_ENCRYPTION_OID {
-        tbs.subject_public_key_info
-            .subject_public_key
-            .as_bytes()
-            .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-
-    Ok(EfiCert {
-        key_id,
-        rsa_public_key_b64,
-        cn,
-        sans,
-    })
-}
-
-fn public_key_id(spki_der: &[u8]) -> String {
-    use std::fmt::Write;
-
-    use sha2::{Digest, Sha256};
-
-    let digest = Sha256::digest(spki_der);
-    let mut key_id = String::with_capacity(16);
-    for b in &digest[..8] {
-        let _ = write!(&mut key_id, "{:02x}", b);
-    }
-    key_id
-}
-
-/// Extract the Common Name from an X.509 Name (RDN sequence).
-fn extract_cn(name: &x509_cert::name::Name) -> String {
-    use x509_cert::der::asn1::{PrintableStringRef, Utf8StringRef};
-    use x509_cert::der::oid::db::rfc4519::CN;
-    for rdn in name.0.iter() {
-        for atv in rdn.0.iter() {
-            if atv.oid == CN {
-                // Try UTF-8 first, then PrintableString
-                if let Ok(s) = Utf8StringRef::try_from(&atv.value) {
-                    return s.as_str().to_string();
-                }
-                if let Ok(s) = PrintableStringRef::try_from(&atv.value) {
-                    return s.as_str().to_string();
-                }
-                // Fallback: raw bytes as lossy UTF-8
-                return String::from_utf8_lossy(atv.value.value()).to_string();
-            }
-        }
-    }
-    String::new()
-}
-
-/// Extract Subject Alternative Names from TBS certificate extensions.
-fn extract_sans(tbs: &x509_cert::TbsCertificate) -> Vec<String> {
-    use x509_cert::der::Decode as _;
-    use x509_cert::ext::pkix::name::GeneralName;
-    use x509_cert::ext::pkix::SubjectAltName;
-
-    let extensions = match &tbs.extensions {
-        Some(exts) => exts,
-        None => return Vec::new(),
-    };
-
-    // SAN OID: 2.5.29.17
-    let san_oid = x509_cert::der::oid::db::rfc5280::ID_CE_SUBJECT_ALT_NAME;
-
-    for ext in extensions.iter() {
-        if ext.extn_id == san_oid {
-            if let Ok(san) = SubjectAltName::from_der(ext.extn_value.as_bytes()) {
-                return san
-                    .0
-                    .iter()
-                    .map(|gn| match gn {
-                        GeneralName::DnsName(dns) => format!("DNS:{}", dns.as_str()),
-                        GeneralName::Rfc822Name(email) => format!("email:{}", email.as_str()),
-                        GeneralName::UniformResourceIdentifier(uri) => {
-                            format!("URI:{}", uri.as_str())
-                        }
-                        GeneralName::IpAddress(ip) => {
-                            let bytes = ip.as_bytes();
-                            if bytes.len() == 4 {
-                                format!("IP:{}.{}.{}.{}", bytes[0], bytes[1], bytes[2], bytes[3])
-                            } else if bytes.len() == 16 {
-                                // IPv6
-                                let mut parts = Vec::new();
-                                for chunk in bytes.chunks(2) {
-                                    parts.push(format!(
-                                        "{:x}",
-                                        u16::from_be_bytes([chunk[0], chunk[1]])
-                                    ));
-                                }
-                                format!("IP:{}", parts.join(":"))
-                            } else {
-                                format!("IP:<{} bytes>", bytes.len())
-                            }
-                        }
-                        _ => format!("{:?}", gn),
-                    })
-                    .collect();
-            }
-        }
-    }
-
-    Vec::new()
+pub fn read_db(base_path: &str) -> io::Result<Vec<DbCert>> {
+    cfs_sig::verify::read_efi_db_with_diagnostics(Some(Path::new(base_path)))
+        .map(log_skipped_esl_certs)
+        .map_err(|e| {
+            let kind = e
+                .chain()
+                .find_map(|c| c.downcast_ref::<io::Error>())
+                .map(|io| io.kind())
+                .unwrap_or(io::ErrorKind::InvalidData);
+            io::Error::new(kind, format!("{e:#}"))
+        })
 }
 
 /// Read and display all EFI info. Returns formatted output string.
@@ -558,6 +321,7 @@ pub fn read_efi_info(base_path: &str) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cfs_sig::verify::EFI_CERT_X509_GUID;
     use std::path::PathBuf;
 
     fn test_data_dir() -> PathBuf {
@@ -594,6 +358,20 @@ mod tests {
         );
         assert!(!cert.key_id.is_empty(), "key_id should not be empty");
         eprintln!("db cert: {}", cert);
+
+        let dir = test_data_dir();
+        let db_certs = read_db(dir.to_str().unwrap()).unwrap();
+        assert_eq!(db_certs, certs);
+    }
+
+    #[test]
+    fn test_parse_esl_skips_unparseable_x509_entry() {
+        let mut esl = vec![0u8; 48];
+        esl[..16].copy_from_slice(&EFI_CERT_X509_GUID);
+        esl[16..20].copy_from_slice(&48u32.to_le_bytes());
+        esl[24..28].copy_from_slice(&20u32.to_le_bytes());
+        esl[44..48].copy_from_slice(&[0xff, 0x01, 0x02, 0x03]);
+        assert!(parse_esl(&esl).unwrap().is_empty());
     }
 
     #[test]

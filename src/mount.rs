@@ -1,13 +1,13 @@
 //! Filesystem mount operations for the initrd boot process.
 //!
 //! Provides functions to mount pseudo-filesystems (proc, sys, devtmpfs),
-//! find block devices by label, mount ext4/erofs filesystems, set up loop devices,
+//! find block devices by label, mount ext4/EROFS/composefs filesystems via `mnt-rt`,
 //! and perform switch_root.
 
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
@@ -567,18 +567,6 @@ pub fn mount_filesystem(
     mount_filesystem_inner(device, target, fs_type, flags, None)
 }
 
-/// Mount a filesystem with an explicit comma-separated option string.
-pub fn mount_filesystem_with_options(
-    device: &str,
-    target: &str,
-    fs_type: &str,
-    readonly: bool,
-    options: &str,
-) -> io::Result<()> {
-    let flags = if readonly { libc::MS_RDONLY } else { 0 };
-    mount_filesystem_inner(device, target, fs_type, flags, Some(options))
-}
-
 /// Mount a filesystem with explicit kernel mount flags and optional option string.
 pub fn mount_filesystem_with_flags(
     device: &str,
@@ -592,18 +580,15 @@ pub fn mount_filesystem_with_flags(
 
 /// Best-effort unmount, falling back to `MNT_DETACH` on `EBUSY`.
 pub fn umount_best_effort(target: &str) {
-    let Ok(target_c) = CString::new(target) else {
-        return;
-    };
-    if unsafe { libc::umount2(target_c.as_ptr(), 0) } != 0
-        && io::Error::last_os_error().raw_os_error() == Some(libc::EBUSY)
-    {
-        unsafe { libc::umount2(target_c.as_ptr(), libc::MNT_DETACH) };
+    let path = Path::new(target);
+    if let Err(err) = mnt_rt::unmount_path(path, false) {
+        if io::Error::from(err).raw_os_error() == Some(libc::EBUSY) {
+            let _ = mnt_rt::unmount_path(path, true);
+        }
     }
 }
 
-/// Bind mount an existing mounted path at another path.
-pub fn bind_mount(source: &str, target: &str) -> io::Result<()> {
+fn bind_mount_with_flags(source: &str, target: &str, flags: libc::c_ulong) -> io::Result<()> {
     fs::create_dir_all(target)?;
 
     let source_c =
@@ -616,7 +601,7 @@ pub fn bind_mount(source: &str, target: &str) -> io::Result<()> {
             source_c.as_ptr(),
             target_c.as_ptr(),
             std::ptr::null(),
-            libc::MS_BIND,
+            flags,
             std::ptr::null(),
         )
     };
@@ -627,119 +612,65 @@ pub fn bind_mount(source: &str, target: &str) -> io::Result<()> {
     Ok(())
 }
 
-const LOOP_SET_FD: libc::c_ulong = 0x4C00;
-const LOOP_CLR_FD: libc::c_ulong = 0x4C01;
-const LOOP_SET_STATUS64: libc::c_ulong = 0x4C04;
-const LOOP_GET_STATUS64: libc::c_ulong = 0x4C05;
-const LO_FLAGS_AUTOCLEAR: u32 = 4;
-
-#[repr(C)]
-struct LoopInfo64 {
-    lo_device: u64,
-    lo_inode: u64,
-    lo_rdevice: u64,
-    lo_offset: u64,
-    lo_sizelimit: u64,
-    lo_number: u32,
-    lo_encrypt_type: u32,
-    lo_encrypt_key_size: u32,
-    lo_flags: u32,
-    lo_file_name: [u8; 64],
-    lo_crypt_name: [u8; 64],
-    lo_encrypt_key: [u8; 32],
-    lo_init: [u64; 2],
+/// Bind mount an existing mounted path at another path.
+pub fn bind_mount(source: &str, target: &str) -> io::Result<()> {
+    bind_mount_with_flags(source, target, libc::MS_BIND)
 }
 
-impl LoopInfo64 {
-    fn zeroed() -> Self {
-        Self {
-            lo_device: 0,
-            lo_inode: 0,
-            lo_rdevice: 0,
-            lo_offset: 0,
-            lo_sizelimit: 0,
-            lo_number: 0,
-            lo_encrypt_type: 0,
-            lo_encrypt_key_size: 0,
-            lo_flags: 0,
-            lo_file_name: [0; 64],
-            lo_crypt_name: [0; 64],
-            lo_encrypt_key: [0; 32],
-            lo_init: [0; 2],
-        }
-    }
+/// Recursively bind mount an existing mounted tree at another path.
+pub fn recursive_bind_mount(source: &str, target: &str) -> io::Result<()> {
+    bind_mount_with_flags(source, target, libc::MS_BIND | libc::MS_REC)
 }
 
-/// Set up a loop device for an already-opened image file descriptor and mount it as erofs.
-///
-/// Using the caller's verified `File` avoids reopening the image path after signature
-/// verification (closes path-swap TOCTOU) and retries `LOOP_SET_FD` on concurrent `EBUSY`.
-pub fn mount_loop_file(img_file: &File, target: &str) -> io::Result<()> {
-    fs::create_dir_all(target)?;
-
-    const LOOP_CTL_GET_FREE: libc::c_ulong = 0x4C82;
-    let ctrl_path = CString::new("/dev/loop-control").unwrap();
-    let img_fd = img_file.as_raw_fd();
-
-    let (loop_dev, loop_fd) = (|| -> io::Result<(String, libc::c_int)> {
-        for _attempt in 0..8 {
-            let ctrl_fd = unsafe { libc::open(ctrl_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-            if ctrl_fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let free_idx = unsafe { libc::ioctl(ctrl_fd, LOOP_CTL_GET_FREE as _) };
-            unsafe { libc::close(ctrl_fd) };
-            if free_idx < 0 {
-                return Err(io::Error::last_os_error());
-            }
-
-            let loop_dev = format!("/dev/loop{}", free_idx);
-            let loop_dev_c = CString::new(loop_dev.as_str())
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-            let loop_fd = unsafe { libc::open(loop_dev_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-            if loop_fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-
-            let ret = unsafe { libc::ioctl(loop_fd, LOOP_SET_FD as _, img_fd) };
-            if ret == 0 {
-                return Ok((loop_dev, loop_fd));
-            }
-            let err = io::Error::last_os_error();
-            unsafe { libc::close(loop_fd) };
-            if err.raw_os_error() == Some(libc::EBUSY) {
-                continue;
-            }
-            return Err(err);
-        }
-        Err(io::Error::from_raw_os_error(libc::EBUSY))
-    })()?;
-
-    let mut info = LoopInfo64::zeroed();
-    if unsafe { libc::ioctl(loop_fd, LOOP_GET_STATUS64 as _, &mut info as *mut LoopInfo64) } == 0 {
-        info.lo_flags |= LO_FLAGS_AUTOCLEAR;
-        let _ = unsafe {
-            libc::ioctl(loop_fd, LOOP_SET_STATUS64 as _, &info as *const LoopInfo64)
-        };
-    }
-
-    // Keep loop_fd open across mount so LO_FLAGS_AUTOCLEAR does not detach the
-    // backing file before erofs takes a kernel reference.
-    let res = mount_filesystem(&loop_dev, target, "erofs", true);
-    if res.is_err() {
-        unsafe { libc::ioctl(loop_fd, LOOP_CLR_FD as _, 0) };
-    }
-    unsafe { libc::close(loop_fd) };
-    res
-}
-
-/// Set up a loop device for the given image path and mount it as erofs.
-pub fn mount_loop(image_path: &str, target: &str) -> io::Result<()> {
+fn open_dir_fd(path: &Path) -> io::Result<OwnedFd> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_CLOEXEC)
-        .open(image_path)?;
-    mount_loop_file(&file, target)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(path)?;
+    Ok(OwnedFd::from(file))
+}
+
+/// Mount an already-opened EROFS image read-only via Linux >= 6.15 direct
+/// file-backed EROFS (`mnt-rt`), avoiding loop devices and path-swap TOCTOU.
+pub fn mount_erofs_file(img_file: File, target: &str) -> io::Result<()> {
+    mnt_rt::mount_erofs_at(OwnedFd::from(img_file), Path::new(target))?;
+    Ok(())
+}
+
+/// Mount an already-opened composefs EROFS metadata image layered over
+/// `objects_dir` via Linux >= 6.15 detached overlayfs layers (`mnt-rt`).
+pub fn mount_composefs_file(
+    img_file: File,
+    name: &str,
+    objects_dir: &Path,
+    target: &str,
+    verity: bool,
+    xino_auto: bool,
+    overlay_rw: Option<(&Path, &Path)>,
+) -> io::Result<()> {
+    let objects_fd = open_dir_fd(objects_dir)?;
+    let mut opts = mnt_rt::MountOptions::default();
+    opts.set_xino_auto(xino_auto);
+    if let Some((upper, work)) = overlay_rw {
+        let upper_fd = open_dir_fd(upper)?;
+        let work_fd = open_dir_fd(work)?;
+        opts.set_overlay(upper_fd, work_fd);
+        opts.set_read_write(true);
+    }
+    let verity_req = if verity {
+        mnt_rt::VerityRequirement::Required
+    } else {
+        mnt_rt::VerityRequirement::Disabled
+    };
+    mnt_rt::mount_composefs_at(
+        OwnedFd::from(img_file),
+        name,
+        &[objects_fd.as_fd()],
+        verity_req,
+        &opts,
+        Path::new(target),
+    )?;
+    Ok(())
 }
 
 fn open_dir_readonly(path: &CStr) -> io::Result<File> {
@@ -1040,12 +971,6 @@ mod tests {
             custom,
             vec![PathBuf::from("/dev/foo9"), PathBuf::from("/dev/foo2")]
         );
-    }
-
-    #[test]
-    fn loop_info64_matches_linux_uapi_layout() {
-        assert_eq!(std::mem::size_of::<LoopInfo64>(), 232);
-        assert_eq!(std::mem::offset_of!(LoopInfo64, lo_flags), 52);
     }
 
     #[test]

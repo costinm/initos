@@ -316,6 +316,7 @@
         mkdir -p "$out/img"
         mv "$out/artifacts/img/initos.erofs" "$out/img/"
         mv "$out/artifacts/boot/EFI/BOOT/initrd.img" "$out/img/"
+        mv "$out/artifacts/boot/EFI/BOOT/initrd-dev.img" "$out/img/"
         cp "$EFI_BIN" "$out/img/initos.EFI"
         mv "$out/artifacts/bin" "$out/bin"
         mv "$out/artifacts/share" "$out/share"
@@ -349,6 +350,8 @@
         bash $src/scripts/build.sh build_initrd
 
         mkdir -p "$finalOut"
+        # Production initrd (no BusyBox): direct-boot kernels embed it as
+        # CONFIG_INITRAMFS_SOURCE; there is no dev emergency shell by design.
         cp "$buildOut/artifacts/boot/EFI/BOOT/initrd.img" "$finalOut/initrd.cpio.gz"
       '';
 

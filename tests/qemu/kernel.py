@@ -398,7 +398,8 @@ def case_dev_unlock_and_binary_split(ctx: Context) -> None:
     if not ctx.state_disk.is_file():
         case_login_policy(ctx)
     image = ctx.work / "dev-unlock-split.initrd"
-    image.write_bytes((ctx.signer / "img/initrd.img").read_bytes() + ctx.efi_cpio_gz(0))
+    # Dev initrd: the BusyBox emergency shell only exists in initrd-dev.img.
+    image.write_bytes((ctx.signer / "img/initrd-dev.img").read_bytes() + ctx.efi_cpio_gz(0))
     cmd = qemu_base_cmd(
         ctx.kernel, image,
         "rdinit=/init console=ttyS0,115200 console=hvc0 loglevel=6 panic=-1 INITOS_EFI_PATH=/qemu-efi -- decrypt",

@@ -152,6 +152,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
 
 [[package]]
+name = "cfs-sig"
+version = "0.1.0"
+source = "git+https://github.com/costinm/nix-composefs#8b60bca1aa644e8926a11a20fc60d374b72cf6a6"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "hex",
+ "rsa",
+ "sha2",
+ "x509-cert",
+]
+
+[[package]]
 name = "chacha20"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -191,6 +205,16 @@ name = "comma"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55b672471b4e9f9e95499ea597ff64941a309b2cdbffcc46f2cc5e2d971fd335"
+
+[[package]]
+name = "composefs-ioctls"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6aad17a5f5c2c2f667c1c5cb543f6d6a5b5984fab651178eecc62b83008ebe6d"
+dependencies = [
+ "rustix",
+ "thiserror 2.0.18",
+]
 
 [[package]]
 name = "const-oid"
@@ -263,7 +287,6 @@ dependencies = [
  "const-oid",
  "der_derive",
  "flagset",
- "pem-rfc7468",
  "zeroize",
 ]
 
@@ -420,6 +443,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
+name = "fs-verity"
+version = "0.1.0"
+source = "git+https://github.com/costinm/nix-composefs#8b60bca1aa644e8926a11a20fc60d374b72cf6a6"
+dependencies = [
+ "anyhow",
+ "composefs-ioctls",
+ "hex",
+ "rustix",
+ "thiserror 2.0.18",
+ "zerocopy",
+]
+
+[[package]]
 name = "futures"
 version = "0.3.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -563,6 +599,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "hex"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
 name = "hkdf"
 version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -670,10 +712,13 @@ version = "0.1.0"
 dependencies = [
  "age",
  "base64 0.22.1",
+ "cfs-sig",
  "chacha20poly1305",
  "curve25519-dalek",
  "ed25519-dalek",
+ "fs-verity",
  "libc",
+ "mnt-rt",
  "rand",
  "rand_core",
  "rexpect",
@@ -783,6 +828,14 @@ name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
+
+[[package]]
+name = "mnt-rt"
+version = "0.1.0"
+source = "git+https://github.com/costinm/nix-composefs#8b60bca1aa644e8926a11a20fc60d374b72cf6a6"
+dependencies = [
+ "rustix",
+]
 
 [[package]]
 name = "nix"
@@ -895,15 +948,6 @@ checksum = "f8ed6a7761f76e3b9f92dfb0a60a6a6477c61024b775147ff0973a02653abaf2"
 dependencies = [
  "digest",
  "hmac",
-]
-
-[[package]]
-name = "pem-rfc7468"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88b39c9bfcfc231068454382784bb460aae594343fb030d46e9f50a645418412"
-dependencies = [
- "base64ct",
 ]
 
 [[package]]

@@ -316,18 +316,24 @@ EOF
     [[ ! -e "$tmp/root/opt/initos/bin/initos-initrd" ]]
     [[ ! -e "$tmp/root/opt/initos/bin/initos-init" ]]
     [[ "$(find "$tmp/root/opt/initos/bin" -type f | wc -l)" = 1 ]]
-    [[ -x "$tmp/root/opt/busybox/bin/busybox" ]]
-    [[ "$(readlink "$tmp/root/opt/busybox/bin/modprobe")" = busybox ]]
+    # Production initrd carries no BusyBox and no applet symlinks.
+    [[ ! -e "$tmp/root/opt/busybox/bin/busybox" ]]
+    [[ ! -e "$tmp/root/usr/bin/cat" ]]
     [[ ! -e "$tmp/root/opt/ssh-mesh" ]]
     [[ ! -e "$tmp/root/opt/dmesh" ]]
-    [[ "$(readlink "$tmp/root/usr/bin/cat")" = /opt/busybox/bin/cat ]]
-    [[ "$(readlink "$tmp/root/usr/bin/env")" = /opt/busybox/bin/env ]]
+    # The dev initrd is identical plus BusyBox for the emergency shell.
+    _stage_initrd_dev "$tmp/root-dev"
+    [[ -x "$tmp/root-dev/opt/busybox/bin/busybox" ]]
+    [[ "$(readlink "$tmp/root-dev/opt/busybox/bin/modprobe")" = busybox ]]
+    [[ "$(readlink "$tmp/root-dev/usr/bin/cat")" = /opt/busybox/bin/cat ]]
+    [[ "$(readlink "$tmp/root-dev/usr/bin/env")" = /opt/busybox/bin/env ]]
+    cmp "$INITOS_INITRD_BIN" "$tmp/root-dev/init"
     if (INITOS_INITRD_BIN="$tmp/missing" _stage_initrd "$tmp/missing-root") > "$tmp/error" 2>&1; then
         echo "FAIL: missing fixed-entry ELF accepted" >&2
         exit 1
     fi
     grep -q "$tmp/missing" "$tmp/error"
-    if (unset USE_BUSYBOX; _stage_initrd "$tmp/missing-busybox") > "$tmp/error" 2>&1; then
+    if (unset USE_BUSYBOX; _stage_initrd_dev "$tmp/missing-busybox") > "$tmp/error" 2>&1; then
         echo "FAIL: unspecified BusyBox accepted" >&2
         exit 1
     fi

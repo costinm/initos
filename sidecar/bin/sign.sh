@@ -656,6 +656,11 @@ _artifacts_build() (
     mkdir -p "${boot_stage}/EFI/BOOT"
 
     cp "${artifact_dir}/img/initrd.img" "${boot_stage}/EFI/BOOT/initrd.img"
+    # Dev initrd (BusyBox emergency shell) travels alongside when present;
+    # the EFI loader selects it only when Secure Boot is off, so it stays
+    # unsigned.
+    [ -f "${artifact_dir}/img/initrd-dev.img" ] && \
+        cp "${artifact_dir}/img/initrd-dev.img" "${boot_stage}/EFI/BOOT/initrd-dev.img"
     cp "${artifact_dir}/img/initos.EFI" "${boot_stage}/EFI/BOOT/initos.EFI"
     cp "${bzimage}" "${boot_stage}/EFI/BOOT/bzImage"
 
@@ -839,108 +844,6 @@ _copy_uefi_public_keys() {
 }
 
 
-build_boot_limine_unsigned() {
-    local artifact_dir="${1:?Usage: build_boot_limine_unsigned <artifact_dir> <output_dir> [secrets_dir]}"
-    local output_dir="${2:?Usage: build_boot_limine_unsigned <artifact_dir> <output_dir> [secrets_dir]}"
-    local sec_dir="${3:-${SECRETS:-/var/run/secrets/uefi-keys}}"
-    local SECRETS="${sec_dir}"
-    local boot_path=$(mktemp -d)
-    echo "=== Building limine-unsigned boot ==="
-
-    mkdir -p "${boot_path}/EFI/BOOT"
-
-    local bzimage_src initrd_src bootx64_src limine_conf_src initos_efi_src config_src
-    bzimage_src=$(_resolve_path "$artifact_dir" "EFI/BOOT/bzImage")
-    initrd_src=$(_resolve_path "$artifact_dir" "EFI/BOOT/initrd.img")
-    bootx64_src=$(_resolve_path "$artifact_dir" "boot/EFI/BOOT/BOOTX64.EFI")
-    [ -z "$bootx64_src" ] && bootx64_src=$(_resolve_path "$artifact_dir" "EFI/BOOT/BOOTX64.EFI")
-    limine_conf_src=$(_resolve_path "$artifact_dir" "boot/EFI/BOOT/limine.conf")
-    [ -z "$limine_conf_src" ] && limine_conf_src=$(_resolve_path "$artifact_dir" "EFI/BOOT/limine.conf")
-    initos_efi_src=$(_resolve_path "$artifact_dir" "EFI/BOOT/initos.EFI")
-    [ -z "$initos_efi_src" ] && initos_efi_src=$(_resolve_path "$artifact_dir" "target/x86_64-unknown-uefi/release/efi.efi")
-    config_src=$(_resolve_path "$artifact_dir" "EFI/BOOT/config")
-    [ -z "$config_src" ] && config_src=$(_resolve_path "$artifact_dir" "config")
-
-    _safe_cp "$bzimage_src" "${boot_path}/EFI/BOOT/bzImage"
-    _safe_cp "$initrd_src" "${boot_path}/EFI/BOOT/initrd.img"
-    _safe_cp "$bootx64_src" "${boot_path}/EFI/BOOT/BOOTX64.EFI"
-    _safe_cp "$limine_conf_src" "${boot_path}/EFI/BOOT/limine.conf"
-    _safe_cp "$initos_efi_src" "${boot_path}/EFI/BOOT/initos.EFI"
-    _safe_cp "$config_src" "${boot_path}/EFI/BOOT/config"
-
-    _copy_uefi_public_keys "${boot_path}/keys" "${sec_dir}"
-
-    mkdir -p "${output_dir}/img"
-    _build_fat_image "${boot_path}" "${output_dir}/img/boot-limine-unsigned.vfat" "INITOS-DEV"
-    rm -rf "${boot_path}"
-}
-
-build_boot_limine_signed() {
-    local artifact_dir="${1:?Usage: build_boot_limine_signed <artifact_dir> <output_dir> [secrets_dir]}"
-    local output_dir="${2:?Usage: build_boot_limine_signed <artifact_dir> <output_dir> [secrets_dir]}"
-    local sec_dir="${3:-${SECRETS:-/var/run/secrets/uefi-keys}}"
-    local SECRETS="${sec_dir}"
-
-    local boot_path=$(mktemp -d)
-    echo "=== Building limine-signed boot ==="
-
-    mkdir -p "${boot_path}/EFI/BOOT"
-
-    local bzimage_src initrd_src bootx64_src
-    bzimage_src=$(_resolve_path "$artifact_dir" "EFI/BOOT/bzImage")
-    initrd_src=$(_resolve_path "$artifact_dir" "EFI/BOOT/initrd.img")
-    bootx64_src=$(_resolve_path "$artifact_dir" "boot/EFI/BOOT/BOOTX64.EFI")
-    [ -z "$bootx64_src" ] && bootx64_src=$(_resolve_path "$artifact_dir" "EFI/BOOT/BOOTX64.EFI")
-
-    _safe_cp "$bzimage_src" "${boot_path}/EFI/BOOT/bzImage"
-    _safe_cp "$initrd_src" "${boot_path}/EFI/BOOT/initrd.img"
-    
-    local sha_kernel sha_initrd
-    sha_kernel=$(b2sum "${boot_path}/EFI/BOOT/bzImage" | awk '{print $1}')
-    sha_initrd=$(b2sum "${boot_path}/EFI/BOOT/initrd.img" | awk '{print $1}')
-
-    local cmdline="${INITOS_CMDLINE:-rdinit=/init console=tty1 console=ttyS0,115200 console=hvc0 net.ifnames=0 panic=5 loglevel=6}"
-    cat > "${boot_path}/EFI/BOOT/limine.conf" <<LIMINECFG
-timeout: 2
-serial: yes
-graphics: no
-verbose: yes
-editor_enabled: no
-
-/Boot
-  protocol: linux
-  path: boot():/EFI/BOOT/bzImage#${sha_kernel}
-  cmdline: ${cmdline}
-  module_path: boot():/EFI/BOOT/initrd.img#${sha_initrd}
-LIMINECFG
-
-    local cfg_sha
-    cfg_sha=$(b2sum "${boot_path}/EFI/BOOT/limine.conf" | awk '{print $1}')
-    if command -v limine >/dev/null 2>&1; then
-        local limine_tmp
-        limine_tmp=$(mktemp "${TMPDIR:-/tmp}/limine-tmp.XXXXXX.EFI")
-        _safe_cp "$bootx64_src" "${limine_tmp}"
-
-        limine enroll-config "${limine_tmp}" "${cfg_sha}"
-
-        sbsign --key "${sec_dir}/db.key" \
-               --cert "${sec_dir}/db.crt" \
-               --output "${boot_path}/EFI/BOOT/BOOTX64.EFI" \
-               "${limine_tmp}"
-        rm -f "${limine_tmp}"
-    else
-        echo "  WARNING: limine tool not installed — skipping config hash enrollment"
-        echo "  Install limine for full config verification: https://github.com/limine-bootloader/limine"
-        return
-    fi
-
-    _copy_uefi_public_keys "${boot_path}/keys" "${sec_dir}"
-
-    mkdir -p "${output_dir}/img"
-    _build_fat_image "${boot_path}" "${output_dir}/img/boot-limine-signed.vfat" "INITOSL"
-    rm -rf "${boot_path}"
-}
-
 build_boot_initos_signed() (
     local artifact_dir="${1:?Usage: build_boot_initos_signed <artifact_dir> <output_dir> [secrets_dir]}"
     local output_dir="${2:?Usage: build_boot_initos_signed <artifact_dir> <output_dir> [secrets_dir]}"
@@ -956,15 +859,21 @@ build_boot_initos_signed() (
 
     mkdir -p "${boot_path}/EFI/BOOT"
 
-    local bzimage_src initrd_src initos_efi_src
+    local bzimage_src initrd_src initrd_dev_src initos_efi_src
 
     bzimage_src=$(_resolve_path "$artifact_dir" "EFI/BOOT/bzImage")
     initrd_src=$(_resolve_path "$artifact_dir" "EFI/BOOT/initrd.img")
+    initrd_dev_src=$(_resolve_path "$artifact_dir" "EFI/BOOT/initrd-dev.img")
     initos_efi_src=$(_resolve_path "$artifact_dir" "EFI/BOOT/initos.EFI")
     [ -z "$initos_efi_src" ] && initos_efi_src=$(_resolve_path "$artifact_dir" "target/x86_64-unknown-uefi/release/efi.efi")
 
     _safe_cp "$bzimage_src" "${boot_path}/EFI/BOOT/bzImage"
     _safe_cp "$initrd_src" "${boot_path}/EFI/BOOT/initrd.img"
+    # Dev initrd: only loaded by the EFI loader when Secure Boot is off, so
+    # it is shipped unsigned (no initrd-dev signature is ever verified).
+    if [ -n "$initrd_dev_src" ]; then
+        _safe_cp "$initrd_dev_src" "${boot_path}/EFI/BOOT/initrd-dev.img"
+    fi
     _safe_cp "$initos_efi_src" "${boot_path}/EFI/BOOT/initos.EFI"
     
     local cmdline="${INITOS_CMDLINE:-rdinit=/init console=tty1 systemd.default_timeout_start_sec=15 console=ttyS0,115200 console=hvc0 loglevel=6 net.ifnames=0 panic=5}"
@@ -1016,8 +925,6 @@ show_help() {
     echo "                                         Requires explicit SECRETS; forces SIGNING_KEYS_REQUIRED=1"
     echo "  copy_nix [daemon-socket]               Copy /result to an existing Nix daemon (needs docker-nix-sync-image, built locally)"
     echo "  init_nix [host-store-parent]           Initialize mounted host /nix from /result (needs docker-nix-sync-image, built locally)"
-    echo "  build_boot_limine_unsigned <artifact_dir> <output_dir> [keys]"
-    echo "  build_boot_limine_signed <artifact_dir> <output_dir> [keys]"
     echo "  build_boot_initos_signed <artifact_dir> <output_dir> [keys]"
     echo "  help                                   Show this help"
 }

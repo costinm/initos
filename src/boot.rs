@@ -4,9 +4,8 @@
 //! environment variables, paths, mount order, or switch-root behavior.
 
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::thread;
@@ -142,9 +141,9 @@ fn valid_mnt_stem(stem: &str) -> bool {
 /// Stage the INITOS_IMG root image read-only under /mnt when it did not
 /// win the root mount (a distro ROOTA is the live root). Composefs images
 /// get the full metadata + digest-store overlay view (upperless, ro);
-/// plain erofs images are loop-mounted. This gives the machine-local init
-/// script (or an operator) a verified, browsable OS image to chroot into
-/// or cut over from, without changing what is actually booted.
+/// plain erofs images use direct file-backed EROFS mounting. This gives the
+/// machine-local init script (or an operator) a verified, browsable OS image
+/// to chroot into or cut over from, without changing what is actually booted.
 ///
 /// Staging is NEVER fatal: a missing image, a bad signature or a mount
 /// refusal only warns. Nothing executes from the staged view unless the
@@ -224,38 +223,25 @@ fn stage_root_image(
 
     let result = if file_name.ends_with(".composefs") {
         let objects = boot_objects(state_mount);
-        let objects_str = match objects.to_str() {
-            Some(s) if objects.is_dir() => s,
-            _ => {
-                eprintln!(
-                    "initos: digest store missing at {} - cannot stage {}",
-                    objects.display(),
-                    image.display()
-                );
-                return;
-            }
-        };
-        // Metadata loop under the /mnt tmpfs: it pivots with the new root
-        // and stays visible in mountinfo for debugging the staged view.
-        let meta = format!("{}/mnt/.initos-stage/{}", root_mount, stem);
-        let options = format!(
-            "metacopy=on,redirect_dir=on,xino=auto,lowerdir={}::{}{}",
-            meta,
-            objects_str,
-            if verified_boot { ",verity=require" } else { "" }
-        );
-        crate::mount::mount_loop_file(&image_file, &meta).and_then(|()| {
-            let res = crate::mount::mount_filesystem_with_options(
-                "overlay", target_str, "overlay", true, &options,
+        if !objects.is_dir() {
+            eprintln!(
+                "initos: digest store missing at {} - cannot stage {}",
+                objects.display(),
+                image.display()
             );
-            if res.is_err() {
-                crate::mount::umount_best_effort(&meta);
-                let _ = fs::remove_dir(&meta);
-            }
-            res
-        })
+            return;
+        }
+        crate::mount::mount_composefs_file(
+            image_file,
+            stem,
+            &objects,
+            target_str,
+            verified_boot,
+            true,
+            None,
+        )
     } else {
-        crate::mount::mount_loop_file(&image_file, target_str)
+        crate::mount::mount_erofs_file(image_file, target_str)
     };
     match result {
         Ok(()) => eprintln!(
@@ -295,10 +281,6 @@ fn mount_os_store_images(
         );
         return;
     }
-    let objects_str = match objects.to_str() {
-        Some(s) => s.to_string(),
-        None => return,
-    };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         let Some(stem) = name.strip_suffix(".composefs") else {
@@ -320,28 +302,18 @@ fn mount_os_store_images(
         if Path::new(&target).symlink_metadata().is_ok() {
             continue; // already staged under this name
         }
-        let meta = format!("{}/mnt/.os-meta/{}", root_mount, stem);
         let res = (|| -> Result<(), Box<dyn std::error::Error>> {
             let image_file = verify_image_trusted_open(&image_str, pub_key, verified_boot)
                 .map_err(|e| format!("not verified: {}", e))?;
-            crate::mount::mount_loop_file(&image_file, &meta)?;
-            let options = format!(
-                "metacopy=on,redirect_dir=on,xino=auto,lowerdir={}::{}{}",
-                meta,
-                objects_str,
-                if verified_boot { ",verity=require" } else { "" }
-            );
-            if let Err(e) = crate::mount::mount_filesystem_with_options(
-                "composefs",
+            crate::mount::mount_composefs_file(
+                image_file,
+                stem,
+                &objects,
                 &target,
-                "overlay",
+                verified_boot,
                 true,
-                &options,
-            ) {
-                crate::mount::umount_best_effort(&meta);
-                let _ = fs::remove_dir(&meta);
-                return Err(Box::new(e));
-            }
+                None,
+            )?;
             Ok(())
         })();
         match res {
@@ -357,7 +329,7 @@ fn mount_os_store_images(
     }
 }
 
-/// loop-mount, preserve host images under /mnt, and switch_root.
+/// Mount verified images, preserve host images under /mnt, and switch_root.
 pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
     boot_log::enable();
     // None  = EFI SecureBoot state could not be read (hard fail, no dev fallback)
@@ -782,7 +754,7 @@ fn boot_signed_sidecar_at(
         .ok_or("no signed sidecar available for recovery or mesh boot")?;
     let image = image.to_str().ok_or("invalid sidecar path")?;
     let image_file = verify_image_trusted_open(image, pub_key, verified_boot)?;
-    crate::mount::mount_loop_file(&image_file, root)?;
+    crate::mount::mount_erofs_file(image_file, root)?;
     crate::mount::bind_mount(state_mount, &format!("{root}/z"))?;
     mount_system_filesystems(root)?;
     save_boot_key(root, boot_key);
@@ -1011,7 +983,7 @@ fn mount_rootfs(
             root_path.display(),
             root_mount
         );
-        recursive_bind_mount(encrypted_root_str, root_mount)?;
+        crate::mount::recursive_bind_mount(encrypted_root_str, root_mount)?;
         return Ok(None);
     }
 
@@ -1040,7 +1012,7 @@ fn mount_rootfs(
     }
 
     let img_file = verify_image_trusted_open(img_path_str, pub_key, verified_boot)?;
-    crate::mount::mount_loop_file(&img_file, root_mount)?;
+    crate::mount::mount_erofs_file(img_file, root_mount)?;
     eprintln!("initos: mounted root image at {}", root_mount);
     Ok(Some(img_path))
 }
@@ -1155,21 +1127,13 @@ fn mount_composefs_root(
         )
         .into());
     }
-    let objects_str = objects
-        .to_str()
-        .ok_or_else(|| format!("path is not valid UTF-8: {}", objects.display()))?;
 
     let image_file = verify_image_trusted_open(image_str, pub_key, verified_boot)?;
     // The boot CAS was prepared before root selection (or by import).
 
-    // Stage metadata and volatile rw helpers beside root_mount rather than
-    // underneath it so switching into the overlay never hides submounts.
+    // Stage volatile rw helpers beside root_mount rather than underneath it so
+    // switching into the overlay never hides submounts.
     let stage_parent = Path::new(root_mount).parent().unwrap_or_else(|| Path::new("/"));
-    let meta_path = stage_parent.join(".initos-root-meta");
-    let meta = meta_path
-        .to_str()
-        .ok_or_else(|| format!("path is not valid UTF-8: {}", meta_path.display()))?
-        .to_string();
     let stem = Path::new(image_str)
         .file_name()
         .and_then(|n| n.to_str())
@@ -1218,31 +1182,18 @@ fn mount_composefs_root(
         );
         (tmp.clone(), Some(tmp))
     };
-    if let Err(e) = crate::mount::mount_loop_file(&image_file, &meta) {
-        if let Some(ref tmp) = mounted_tmpfs {
-            crate::mount::umount_best_effort(tmp);
-            let _ = fs::remove_dir(tmp);
-        }
-        return Err(e.into());
-    }
 
-    let options = format!(
-        "metacopy=on,redirect_dir=on,xino=auto,lowerdir={}::{},upperdir={}/upper,workdir={}/work{}",
-        meta,
-        objects_str,
-        rw,
-        rw,
-        if verified_boot { ",verity=require" } else { "" }
-    );
-    if let Err(e) = crate::mount::mount_filesystem_with_options(
+    let upper = Path::new(&rw).join("upper");
+    let work = Path::new(&rw).join("work");
+    if let Err(e) = crate::mount::mount_composefs_file(
+        image_file,
         "initos-composefs-root",
+        &objects,
         root_mount,
-        "overlay",
-        false,
-        &options,
+        verified_boot,
+        true,
+        Some((&upper, &work)),
     ) {
-        crate::mount::umount_best_effort(&meta);
-        let _ = fs::remove_dir(&meta);
         if let Some(ref tmp) = mounted_tmpfs {
             crate::mount::umount_best_effort(tmp);
             let _ = fs::remove_dir(tmp);
@@ -1251,7 +1202,9 @@ fn mount_composefs_root(
     }
     eprintln!(
         "initos: mounted composefs root {} (objects {}, verity={})",
-        image_str, objects_str, verified_boot
+        image_str,
+        objects.display(),
+        verified_boot
     );
     Ok(())
 }
@@ -1306,7 +1259,7 @@ fn mount_sidecar(
         .to_str()
         .ok_or_else(|| format!("path is not valid UTF-8: {}", target.display()))?;
     fs::create_dir_all(target_str)?;
-    crate::mount::mount_loop_file(&sidecar_file, target_str)?;
+    crate::mount::mount_erofs_file(sidecar_file, target_str)?;
     eprintln!(
         "initos: mounted boot sidecar {} at {}",
         sidecar.display(),
@@ -1599,43 +1552,22 @@ fn mount_slot_composefs_firmware(
         .ok_or_else(|| format!("path is not valid UTF-8: {}", image.display()))?;
     let image_file = verify_image_trusted_open(image_str, pub_key, verified_boot)?;
 
-    let metadata = Path::new(root_mount).join("mnt/.firmware-composefs");
     let target = Path::new(root_mount).join("mnt/firmware");
-    let metadata_str = metadata
-        .to_str()
-        .ok_or_else(|| format!("path is not valid UTF-8: {}", metadata.display()))?;
     let target_str = target
         .to_str()
         .ok_or_else(|| format!("path is not valid UTF-8: {}", target.display()))?;
-    let objects_str = objects
-        .to_str()
-        .ok_or_else(|| format!("path is not valid UTF-8: {}", objects.display()))?;
 
-    crate::mount::mount_loop_file(&image_file, metadata_str)?;
     // Secure Boot uses verity=require at mount. All backing objects are
     // enabled and digest-validated by import tools or first-boot preparation.
-    let options = if verified_boot {
-        format!(
-            "metacopy=on,redirect_dir=on,lowerdir={}::{},verity=require",
-            metadata_str, objects_str
-        )
-    } else {
-        format!(
-            "metacopy=on,redirect_dir=on,lowerdir={}::{}",
-            metadata_str, objects_str
-        )
-    };
-    if let Err(e) = crate::mount::mount_filesystem_with_options(
-        "composefs",
+    crate::mount::mount_composefs_file(
+        image_file,
+        "firmware",
+        &objects,
         target_str,
-        "overlay",
-        true,
-        &options,
-    ) {
-        crate::mount::umount_best_effort(metadata_str);
-        let _ = fs::remove_dir(&metadata);
-        return Err(Box::new(e));
-    }
+        verified_boot,
+        false,
+        None,
+    )?;
     eprintln!(
         "initos: mounted slot {:?} composefs firmware {} using objects {}",
         slot,
@@ -1864,7 +1796,7 @@ fn bind_if_both_dirs_exist(source: &Path, target: &Path) -> Result<(), Box<dyn s
         source.display(),
         target.display()
     );
-    recursive_bind_mount(source_str, target_str)?;
+    crate::mount::recursive_bind_mount(source_str, target_str)?;
     Ok(())
 }
 
@@ -1898,31 +1830,7 @@ fn bind_if_root_dir_exists(
         source.display(),
         target.display()
     );
-    recursive_bind_mount(source_str, target_str)?;
-    Ok(())
-}
-
-fn recursive_bind_mount(source: &str, target: &str) -> io::Result<()> {
-    fs::create_dir_all(target)?;
-
-    let source_c = std::ffi::CString::new(source)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let target_c = std::ffi::CString::new(target)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-
-    let ret = unsafe {
-        libc::mount(
-            source_c.as_ptr(),
-            target_c.as_ptr(),
-            std::ptr::null(),
-            libc::MS_BIND | libc::MS_REC,
-            std::ptr::null(),
-        )
-    };
-
-    if ret != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    crate::mount::recursive_bind_mount(source_str, target_str)?;
     Ok(())
 }
 
@@ -2041,7 +1949,7 @@ fn mount_host_image(
         image_path.display(),
         target.display()
     );
-    crate::mount::mount_loop_file(&image_file, target_str)?;
+    crate::mount::mount_erofs_file(image_file, target_str)?;
     eprintln!(
         "initos: mounted {} at {}",
         image_path.display(),
@@ -2064,12 +1972,7 @@ fn check_partitioned_image(
     if let Some(part_path) = partitioned_image_path(orig_path, part_id) {
         let mut sig_exists = false;
 
-        let sig_path1 = part_path.with_extension(
-            part_path
-                .extension()
-                .map(|e| format!("{}.sig", e.to_string_lossy()))
-                .unwrap_or_else(|| "sig".to_string()),
-        );
+        let sig_path1 = cfs_sig::verify::sidecar_path_for(&part_path, ".sig");
         if sig_path1.exists() {
             sig_exists = true;
         } else if let Some(parent) = part_path.parent() {
@@ -2140,32 +2043,14 @@ fn kernel_release() -> Result<String, Box<dyn std::error::Error>> {
 
 /// Verify an image using Ed25519 if a public key is provided.
 pub fn verify_image_if_key(img: &str, pub_key: &str) -> Result<(), Box<dyn std::error::Error>> {
-    if pub_key.is_empty() {
+    if pub_key.trim().is_empty() {
         return Ok(());
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_CLOEXEC)
-        .open(img)?;
-    verify_opened_image_with_key(&file, img, pub_key)
-}
-
-fn verify_opened_image_with_key(
-    file: &fs::File,
-    img: &str,
-    pub_key: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    eprintln!("initos: verifying image {} with Ed25519 pub key", img);
-    let valid = crate::verify::verify_image_fd(file, Path::new(img), pub_key)?;
-    if !valid {
-        return Err("image signature verification FAILED".into());
-    }
-    eprintln!("initos: image signature verified OK");
-    Ok(())
+    verify_image_trusted_open(img, pub_key, false).map(|_| ())
 }
 
 /// Verify an image file and return its already-opened handle so callers can
-/// loop-mount the exact verified inode without reopening the path.
+/// mount the exact verified inode without reopening the path.
 ///
 /// Intentional trust order: when `pub_key` (`INITOS_PUB_KEY`) is non-empty
 /// (including from a signed kernel config), Ed25519 verification takes
@@ -2176,27 +2061,27 @@ pub fn verify_image_trusted_open(
     pub_key: &str,
     verified_boot: bool,
 ) -> Result<fs::File, Box<dyn std::error::Error>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_CLOEXEC)
-        .open(img)?;
-
-    if !pub_key.is_empty() {
-        verify_opened_image_with_key(&file, img, pub_key)?;
-        return Ok(file);
-    }
-
-    if verified_boot {
-        let efi_base_path =
-            env::var("INITOS_EFI_PATH").unwrap_or_else(|_| "/sys/firmware/efi/efivars".to_string());
+    let efi_base_path =
+        env::var("INITOS_EFI_PATH").unwrap_or_else(|_| "/sys/firmware/efi/efivars".to_string());
+    let key = (!pub_key.trim().is_empty()).then_some(pub_key);
+    if key.is_some() {
+        eprintln!("initos: verifying image {} with Ed25519 pub key", img);
+    } else if verified_boot {
         eprintln!("initos: verifying image {} with UEFI db", img);
-        let valid = crate::verify::verify_image_db_fd(&file, Path::new(img), &efi_base_path)?;
-        if !valid {
-            return Err("image db signature verification FAILED".into());
-        }
+    }
+    let file = cfs_sig::verify::open_and_verify(
+        Path::new(img),
+        key,
+        verified_boot,
+        Some(Path::new(&efi_base_path)),
+        |f| crate::verity::measure_or_enable_verity_sha256(f),
+    )
+    .map_err(|e| -> Box<dyn std::error::Error> { format!("{e:#}").into() })?;
+    if key.is_some() {
+        eprintln!("initos: image signature verified OK");
+    } else if verified_boot {
         eprintln!("initos: image db signature verified OK");
     }
-
     Ok(file)
 }
 
