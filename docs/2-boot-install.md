@@ -27,8 +27,9 @@ Identify the **internal disk**, not the USB, and set `DISK`:
 lsblk -o PATH,SIZE,MODEL,PARTN,PARTLABEL,MOUNTPOINTS
 ```
 
-For a direct copy, [transfer the boot objects and installer tools](2-boot-upgrade.md#upgrade-from-a-copied-release)
-into the live environment and set `INSTALLER="$TOOLS/bin/initos-installer"`.
+For a direct copy, rsync `$PACKED/img/composefs/objects/`, `$PACKED/img/slot.links`,
+and `$SIGNER/bin/{initos-installer,initos}` into the live environment (`$TOOLS`)
+and set `INSTALLER="$TOOLS/bin/initos-installer"`.
 
 For OCI with Podman, set `REF` to the signed release tag and
 `SIGNER_IMAGE` to an independently trusted tools image:
@@ -55,14 +56,14 @@ INSTALLER="$TOOLS/bin/initos-installer"
 ```
 
 For an existing disk with an incompatible updater, skip partition creation.
-Use the new tools to [prepare the inactive slot](2-boot-upgrade.md#write-the-prepared-slot):
+Use the new tools to prepare the inactive slot:
 
 ```sh
 "$TOOLS/bin/setup-initos-host" prepare_oci "$REF"
 ```
 
 Write the printed image to the matching inactive ESP, then
-[boot it once](2-boot-upgrade.md#boot-the-new-slot-once).
+[boot it](2-boot-upgrade.md#upgrade).
 
 ## Create the three partitions
 
@@ -134,7 +135,7 @@ Remove the USB and select **InitOS 101** in firmware. If `STATE` has not yet bee
 provisioned and unlocked, locked-STATE fallback enters the verified local recovery
 shell (`initos-login`); follow the encrypted `STATE` provisioning prompt to
 create `/z/c` and retain the recovery password. InitOS creates
-`/z/initos/next -> 102` when it boots slot 101.
+`/run/initos/next -> /z/initos/102` when it boots slot 101.
 
 Once `STATE` is provisioned and unlocked, normal boot expects at least one
 distro root under `/z/c/roots` with a standard `/sbin/init` or systemd

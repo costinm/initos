@@ -1106,7 +1106,7 @@ upgrade() (
 # A local scheduler calls this, never the publisher. Config is data, not shell.
 # Marker is a bandwidth/no-op hint only; it cannot authorize any payload.
 scheduled_upgrade() (
-  config=${1:-/home/system/etc/initos-update.conf}
+  config=${1:-/home/root/etc/initos-update.conf}
   [ -f "$config" ] || { echo "scheduled upgrade disabled (no local config)"; exit 0; }
   [ ! -L "$config" ] && [ "$(stat -c %u "$config")" = 0 ] || exit 1
   case "$(stat -c %a "$config")" in 400|600|640|644) ;; *) exit 1 ;; esac
@@ -1151,7 +1151,15 @@ scheduled_upgrade() (
 # Initrd selects next from the canonical sidecar it actually used.
 # Directory presence is never a slot-selection mechanism.
 _next_slot() {
-  local next
+  local run_next="${INITOS_RUN_DIR:-/run/initos}/next" next
+  if [ -L "$run_next" ]; then
+    next=$(readlink "$run_next") || return 1
+    case "$next" in
+      101|102|/z/initos/101|/z/initos/102|"$UPDATE_DIR"/101|"$UPDATE_DIR"/102)
+        printf '%s\n' "${next##*/}"; return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
   next=$(readlink "$UPDATE_DIR/next") || {
     echo "ERROR: next unavailable; boot with a canonical signed slot first" >&2; return 1;
   }

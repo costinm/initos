@@ -39,7 +39,7 @@ jobs:
 
       - name: Test UEFI boot and OCI upgrade with fixture keys
         run: |
-          deps=$(nix build .#dev-deps --no-link --print-out-paths)
+          deps=$(nix build ./devenv#initos-dev --no-link --print-out-paths)
           export PATH="$deps/bin:$PATH"
           export KERNEL_DIR="$RUNNER_TEMP/kernel-image"
           export QEMU_PREPARE_OCI=1

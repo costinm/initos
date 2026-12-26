@@ -1,0 +1,23 @@
+# Sandboxed exec unit for SSH user `cfs` (invoked via ssh-mesh -> mesh-init start_terminal).
+# Default-deny filesystem: / RO (ProtectSystem=strict), /home+/root+/run/user masked mode=000
+# (ProtectHome=true), /nix and /opt RO (mesh-init default), private /tmp, /dev, and netns.
+[Service]
+ExecStart = "/opt/cfs/bin/cfs serve"
+WorkingDirectory = "/nix/var/cfs"
+User = "cfs"
+Group = "cfs"
+Type = "oneshot"
+Restart = "no"
+NoNewPrivileges = true
+CapabilityBoundingSet = []
+ProtectSystem = "strict"
+ProtectHome = "true"
+PrivateTmp = true
+PrivateDevices = true
+PrivateNetwork = true
+
+[Environment]
+PATH = "/opt/cfs/bin:/usr/bin:/bin"
+
+[Resources]
+MemoryMax = "128M"

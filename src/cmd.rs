@@ -643,8 +643,8 @@ pub fn print_help() {
     eprintln!("  console-login [--user NAME|UID]  Compatibility exec of /opt/initos/bin/initos-login");
     eprintln!("                                Password-authenticated /dev/console shell;");
     eprintln!("                                default root recovery, --user drops to a built-in");
-    eprintln!("                                identity (root/0, ssh-mesh/150, system/1000, ui/1001,");
-    eprintln!("                                build/1005, net/1006, llama/1007, restic/2000) or");
+    eprintln!("                                identity (root/0, ssh-mesh/150, system/1000, shell/2000, admin/2900,");
+    eprintln!("                                build/1005, net/1006, llama/1007, restic/2901) or");
     eprintln!("                                any numeric UID without reading /etc/passwd or /etc/group");
     eprintln!(
         "  boot                          Full initrd boot sequence (mount, verify, switch_root)"

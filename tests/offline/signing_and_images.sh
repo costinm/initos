@@ -18,7 +18,7 @@ _resolve_pkg() {
         nix build "path:${INITOS_ROOT}#${flake_attr}" --no-link --print-out-paths
         return 0
     fi
-    echo "Missing ${var_name} (source ./env.sh or set ${var_name})" >&2
+    echo "Missing ${var_name} (activate initos-dev or set ${var_name})" >&2
     return 1
 }
 

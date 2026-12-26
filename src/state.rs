@@ -818,8 +818,19 @@ pub(crate) fn unlock_existing(c: &Path, key: &[u8]) -> Result<()> {
         Some(_) => {}
         None => crate::fscrypt::set_policy(dir, &identifier)?,
     }
-    for relative in ["home/root", "home/system/etc", "mnt"] {
+    for relative in ["home/root/etc", "home/system/etc", "mnt"] {
         fs::create_dir_all(c.join(relative))?;
+    }
+    // Provision only fresh operator directories. Leave existing ownership alone.
+    for relative in ["home/admin", "home/admin/etc", "home/admin/etc/mesh-init"] {
+        use std::os::unix::fs::DirBuilderExt;
+        let path = c.join(relative);
+        match fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => std::os::unix::fs::chown(&path, Some(2900), Some(2900))?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists
+                && path.symlink_metadata()?.is_dir() => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     File::open(&c)?.sync_all()?;
     Ok(())

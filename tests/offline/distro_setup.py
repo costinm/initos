@@ -83,7 +83,7 @@ class HostSetupTest(unittest.TestCase):
 
             self.assertEqual(run(), [])
             for path in ("mnt/modules/fixture-version", "mnt/firmware", "lib/modules",
-                         "lib/firmware", "run", "slot", "z/c/home/system/etc", "z/c/initos"):
+                         "lib/firmware", "run", "slot", "z/c/home/root/etc", "z/c/initos"):
                 (root / path).mkdir(parents=True, exist_ok=True)
             persistent_gpu = root / "z/c/initos/opengl-driver"
             persistent_gpu.symlink_to(root / "missing-driver")
@@ -102,7 +102,7 @@ class HostSetupTest(unittest.TestCase):
             self.assertEqual(run(), [])
             self.assertEqual(gpu.readlink(), Path("/operator/existing"))
             gpu.unlink()
-            hook = root / "z/c/home/system/etc/rc.local"
+            hook = root / "z/c/home/root/etc/rc.local"
             hook.write_text('echo hook >> "$TRACE"\nexit 9\n')
             lines = run()
             self.assertEqual(lines, ["hook"])
@@ -255,7 +255,7 @@ class ThinLauncherTest(unittest.TestCase):
                               "mnt/initos/opt/initos/bin", "mnt/initos/opt/busybox/bin",
                               "mnt/initos/opt/ssh-mesh/bin"):
                 (guest / directory).mkdir(parents=True)
-            prefixes = ("/mnt/initos", "/nix/var", "/run", "/usr/lib/systemd", "/etc/initos", "/home/system/etc")
+            prefixes = ("/mnt/initos", "/nix/var", "/run", "/usr/lib/systemd", "/etc/initos", "/home/admin/etc")
             boot = re.sub(
                 "|".join(re.escape(p) for p in prefixes),
                 lambda match: str(guest) + match.group(),
@@ -275,7 +275,7 @@ class ThinLauncherTest(unittest.TestCase):
             for settings, expected in (
                 ({}, ["systemd --system"]),
                 ({"INITOS_NIXOS_DEBUG": "1"}, ["login", "systemd --system"]),
-                ({"INITOS_MESH": "1"}, ["mesh /home/system"]),
+                ({"INITOS_MESH": "1"}, ["mesh /home/admin"]),
             ):
                 trace.unlink(missing_ok=True)
                 subprocess.run(["sh", str(script)],
@@ -382,6 +382,9 @@ exit 1
 """,
             "nix-store": """\
 printf 'nix-store %s\\n' "$*" >> "$MOCK_TRACE"
+if [ "$1" = "--store" ]; then
+  shift 2
+fi
 if [ "$1" = "--load-db" ]; then
   data=$(cat)
   printf '%s\\n' "$data" > "$MOCK_LAST_LOAD_DB"
@@ -390,22 +393,29 @@ if [ "$1" = "--load-db" ]; then
 fi
 exit 1
 """,
-            "nix-composefs": """\
-printf 'nix-composefs %s\\n' "$*" >> "$MOCK_TRACE"
+            "nix-cfs": """\
+printf 'CFS_CAS=%s nix-cfs %s\\n' "${CFS_CAS:-}" "$*" >> "$MOCK_TRACE"
 sub="$1"; shift
-cas=
+cas="${CFS_CAS:-}"
 image=
 subpath=
 store=
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --cas) cas="$2"; shift 2 ;;
+    --cas|--print-db) echo "unexpected flag: $1" >&2; exit 2 ;;
     --image) image="$2"; shift 2 ;;
     --subpath) subpath="$2"; shift 2 ;;
     --store) store="$2"; shift 2 ;;
     --paths) paths="$2"; shift 2 ;;
-    --print-db|--require-verity) shift ;;
-    *) dest="$1"; shift ;;
+    --require-verity|--no-copy|--no-sign|--no-import|--force) shift ;;
+    *)
+      if [ "$sub" = "checkout" ] && [ -z "$image" ]; then
+        image="$1"
+      else
+        dest="$1"
+      fi
+      shift
+      ;;
   esac
 done
 if [ "$sub" = "build" ]; then
@@ -416,64 +426,104 @@ if [ "$sub" = "build" ]; then
   ln -sfn "$rel_up/$digest" "$cas/images/refs/$image"
   exit 0
 elif [ "$sub" = "checkout" ]; then
-  p="$store/$subpath"
-  mkdir -p "$p/bin"
-  printf '#!/bin/sh\\necho ok\\n' > "$p/bin/tool"
-  chmod 0755 "$p/bin/tool"
-  printf '%s\\n%064d\\n128\\n\\n0\\n' "$p" 1
+  [ -e "$cas/images/refs/$image" ] || exit 1
+  reg_out=
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    grep -Fxq "$p" "$MOCK_REGISTERED_FILE" && continue
+    mkdir -p "$p/bin"
+    printf '#!/bin/sh\\necho ok\\n' > "$p/bin/tool"
+    chmod 0755 "$p/bin/tool"
+    printf '%s\\n' "$p" >> "$MOCK_REGISTERED_FILE"
+    reg_out="${reg_out}$(printf '%s\\n%064d\\n128\\n\\n0\\n' "$p" 1)"
+  done < "$MOCK_CLOSURE_FILE"
+  printf '%s' "$reg_out" > "$MOCK_LAST_LOAD_DB"
   exit 0
 fi
 exit 1
 """,
-            "composefs-sync": """\
-printf 'composefs-sync %s\\n' "$*" >> "$MOCK_TRACE"
+            "cfs": """\
+printf 'CFS_CAS=%s cfs %s\\n' "${CFS_CAS:-}" "$*" >> "$MOCK_TRACE"
 sub="$1"; shift
-cas=
+cas="${CFS_CAS:-}"
 image=
 remote_cmd=
+remote=
+keys=
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --cas) cas="$2"; shift 2 ;;
-    --image) image="$2"; shift 2 ;;
+    --cas|--stdio|--verify-db|--unsigned|--replace-sigs) echo "unexpected flag: $1" >&2; exit 2 ;;
+    --image) echo "unexpected flag: $1" >&2; exit 2 ;;
     --remote-cmd) remote_cmd="$2"; shift 2 ;;
-    *) host="$1"; shift ;;
+    --remote) remote="$2"; shift 2 ;;
+    --keys) keys="$2"; shift 2 ;;
+    --unverified) shift ;;
+    *)
+      if [ "$sub" = "sign" ] && [ -z "$image" ]; then
+        image="$1"
+      elif [ "$sub" = "push" ] && [ -z "$image" ]; then
+        image="$1"
+      elif [ "$sub" = "mount" ] && [ -z "$image" ]; then
+        image="$1"
+      else
+        target="$1"
+      fi
+      shift
+      ;;
   esac
 done
-[ "$sub" = "push" ] || exit 1
-case "$remote_cmd" in
-  *"--cas "*)
-    rcas=$(printf '%s' "$remote_cmd" | sed -n 's/.*--cas \\([^ ]*\\).*/\\1/p')
-    mkdir -p "$rcas/objects" "$(dirname "$rcas/images/refs/$image")"
-    src_ref="$cas/images/refs/$image"
-    src_real=$(readlink -f "$src_ref")
-    digest=$(basename "$src_real")
-    rel_up=$(printf '%s' "$image" | awk -F/ '{s=".."; for(i=1;i<NF;i++) s=s"/.."; print s}')
-    cp "$src_real" "$rcas/images/$digest"
-    ln -sfn "$rel_up/$digest" "$rcas/images/refs/$image"
-    for sc in "${src_ref}".*.db.sig; do
-      [ -f "$sc" ] || continue
-      cp "$sc" "$rcas/images/refs/$image${sc#"$src_ref"}"
-    done
+case "$sub" in
+  sign)
+    [ -n "$keys" ] && [ -e "$keys/rsa.key" ] && [ -e "$keys/rsa.crt" ] || { echo "missing staged rsa.key/rsa.crt" >&2; exit 2; }
+    ref="$cas/images/refs/$image"
+    [ -e "$ref" ] || exit 1
+    touch "${ref}.0123456789abcdef.sig"
+    exit 0
+    ;;
+  push)
+    if [ "${MOCK_SKIP_PUSH_COPY:-0}" = 1 ]; then
+      exit 0
+    fi
+    case "$remote_cmd" in
+      *"CFS_CAS="*)
+        rcas=$(printf '%s' "$remote_cmd" | sed -n 's/.*CFS_CAS=\\([^ ]*\\).*/\\1/p')
+        mkdir -p "$rcas/objects" "$(dirname "$rcas/images/refs/$image")"
+        src_ref="$cas/images/refs/$image"
+        src_real=$(readlink -f "$src_ref")
+        digest=$(basename "$src_real")
+        rel_up=$(printf '%s' "$image" | awk -F/ '{s=".."; for(i=1;i<NF;i++) s=s"/.."; print s}')
+        cp "$src_real" "$rcas/images/$digest"
+        ln -sfn "$rel_up/$digest" "$rcas/images/refs/$image"
+        for sc in "${src_ref}".*.sig; do
+          [ -f "$sc" ] || continue
+          cp "$sc" "$rcas/images/refs/$image${sc#"$src_ref"}"
+        done
+        ;;
+    esac
+    exit 0
+    ;;
+  mount)
+    mkdir -p "$target"
+    while IFS= read -r entry; do
+      [ -n "$entry" ] || continue
+      mkdir -p "$target/$(basename "$entry")/bin"
+      printf '#!/bin/sh\\necho %s\\n' "$(basename "$entry")" > "$target/$(basename "$entry")/bin/app"
+      chmod 0755 "$target/$(basename "$entry")/bin/app"
+    done < "$MOCK_CLOSURE_FILE"
+    grep -Fxq "$target" "$MOCK_MOUNTED_FILE" || printf '%s\\n' "$target" >> "$MOCK_MOUNTED_FILE"
+    exit 0
+    ;;
+  umount)
+    grep -Fxv "$target" "$MOCK_MOUNTED_FILE" > "${MOCK_MOUNTED_FILE}.tmp" || true
+    mv "${MOCK_MOUNTED_FILE}.tmp" "$MOCK_MOUNTED_FILE"
+    rm -rf -- "${target:?}"/*
+    exit 0
     ;;
 esac
-exit 0
+exit 1
 """,
             "initos": """\
 printf 'initos %s\\n' "$*" >> "$MOCK_TRACE"
-exit 0
-""",
-            "mount.composefs": """\
-printf 'mount.composefs %s\\n' "$*" >> "$MOCK_TRACE"
-[ "$1" = "-o" ] || exit 1
-opts="$2"; img="$3"; target="$4"
-mkdir -p "$target"
-while IFS= read -r entry; do
-  [ -n "$entry" ] || continue
-  mkdir -p "$target/$(basename "$entry")/bin"
-  printf '#!/bin/sh\\necho %s\\n' "$(basename "$entry")" > "$target/$(basename "$entry")/bin/app"
-  chmod 0755 "$target/$(basename "$entry")/bin/app"
-done < "$MOCK_CLOSURE_FILE"
-grep -Fxq "$target" "$MOCK_MOUNTED_FILE" || printf '%s\\n' "$target" >> "$MOCK_MOUNTED_FILE"
 exit 0
 """,
             "mountpoint": """\
@@ -563,16 +613,39 @@ exit 0
 
             subprocess.run(["sh", str(script), "push", "host6", "demo"], cwd=work, env=env, check=True)
             lines = trace.read_text().splitlines()
-            self.assertTrue(any(l.startswith("nix-composefs build ") for l in lines), lines)
-            self.assertTrue(any(l.startswith("composefs-sync push ") for l in lines), lines)
-            checkout_lines = [l for l in lines if l.startswith("nix-composefs checkout ")]
+            build_lines = [l for l in lines if " nix-cfs build " in l]
+            self.assertEqual(len(build_lines), 1, lines)
+            self.assertIn("--no-copy --no-sign", build_lines[0])
+            push_lines = [l for l in lines if " cfs push " in l]
+            self.assertEqual(len(push_lines), 1, lines)
+            self.assertIn("cfs serve --allow-push", push_lines[0])
+            self.assertNotIn("--stdio", push_lines[0])
+            checkout_lines = [l for l in lines if " nix-cfs checkout " in l]
             self.assertEqual(len(checkout_lines), 1, checkout_lines)
-            self.assertIn(f"--subpath {app.name}", checkout_lines[0])
-            self.assertNotIn(dep.name, checkout_lines[0])
-            self.assertIn("nix-store --load-db", lines)
+            self.assertEqual(
+                checkout_lines[0],
+                f"CFS_CAS={remote_cas} nix-cfs checkout --store {store_dir} profiles/demo.cfs",
+            )
+            self.assertFalse(any(l.startswith("nix-store ") for l in lines), lines)
             self.assertIn(f"{app}", last_load_db.read_text())
             self.assertEqual((opt_dir / "demo").readlink(), app)
-            self.assertTrue((remote_cas / "images/refs/profiles/demo.composefs").is_symlink())
+            self.assertTrue((remote_cas / "images/refs/profiles/demo.cfs").is_symlink())
+
+            # Without NIX_INITOS_REMOTE_CAS override, push defaults remote CAS to /nix/var/cfs.
+            trace.write_text("")
+            no_rcas_env = {k: v for k, v in env.items() if k != "NIX_INITOS_REMOTE_CAS"}
+            no_rcas_env["MOCK_SKIP_PUSH_COPY"] = "1"
+            # Point ssh mock out so install-cfs doesn't require real /nix/var/cfs; inspect push line only.
+            default_ssh = work / "bin/ssh"
+            orig_ssh = default_ssh.read_text()
+            default_ssh.write_text("#!/usr/bin/env bash\nprintf 'ssh-default-cas %s\\n' \"$*\" >> \"$MOCK_TRACE\"\nexit 0\n")
+            subprocess.run(["sh", str(script), "push", "host6", "demo"], cwd=work, env=no_rcas_env, check=True)
+            default_ssh.write_text(orig_ssh)
+            d_lines = trace.read_text().splitlines()
+            self.assertTrue(
+                any(" cfs push " in l and "CFS_CAS=/nix/var/cfs" in l for l in d_lines),
+                d_lines,
+            )
 
             # Test rollback transports: ssh-ng (setup-initos-host fallback) and ssh (explicit remote bin)
             no_remote_bin_env = {k: v for k, v in env.items() if k != "NIX_INITOS_REMOTE_BIN"}
@@ -596,7 +669,7 @@ exit 0
                     self.assertIn(f"nix build --store local --offline -o {opt_dir}/demo {app}", t_lines)
                 else:
                     self.assertIn(f"setup-initos-host install demo {app}", t_lines)
-                self.assertFalse(any(l.startswith("composefs-sync") for l in t_lines), t_lines)
+                self.assertFalse(any(" cfs " in l or "cfs-sync" in l or "composefs-sync" in l for l in t_lines), t_lines)
 
             # Invalid transport and install modes exit 2.
             for key, bad in (("NIX_INITOS_TRANSPORT", "bogus"), ("NIX_INITOS_INSTALL", "bogus")):
@@ -668,14 +741,16 @@ exit 0
             }
             subprocess.run(["sh", str(script), "push", "host6", "app"], cwd=work, env=mount_env, check=True)
             lines = trace.read_text().splitlines()
-            sync_line = [l for l in lines if l.startswith("composefs-sync push ")][0]
-            self.assertIn("--verify-db --require-verity", sync_line)
+            self.assertTrue(any(" cfs sign " in l for l in lines), lines)
+            sync_line = [l for l in lines if " cfs push " in l][0]
+            self.assertIn("--require-verity", sync_line)
+            self.assertNotIn("--verify-db", sync_line)
             self.assertTrue(any(l.startswith("initos verify ") for l in lines), lines)
-            mnt_line = [l for l in lines if l.startswith("mount.composefs ")][0]
-            self.assertIn(f"basedir={remote_cas}/objects,verity,digest={d1}", mnt_line)
+            mnt_line = [l for l in lines if " cfs mount " in l][0]
+            self.assertIn(f"CFS_CAS={remote_cas} cfs mount profiles/app.cfs", mnt_line)
             v1_dir = mount_base / f"app-{d1[:12]}"
             self.assertEqual((opt_dir / "app").readlink(), v1_dir / pkg1.name)
-            sigs = list((remote_cas / "images/refs/profiles").glob("app.composefs.*.db.sig"))
+            sigs = list((remote_cas / "images/refs/profiles").glob("app.cfs.*.sig"))
             self.assertEqual(len(sigs), 1)
 
             # Upgrade to v2 with NIX_INITOS_INSECURE=1 + existing directory bind target.
@@ -692,11 +767,11 @@ exit 0
                 check=True,
             )
             b_lines = trace.read_text().splitlines()
-            b_sync = [l for l in b_lines if l.startswith("composefs-sync push ")][0]
-            self.assertIn("--insecure", b_sync)
+            b_sync = [l for l in b_lines if " cfs push " in l][0]
+            self.assertIn("--unverified", b_sync)
             self.assertNotIn("--verify-db", b_sync)
-            b_mnt = [l for l in b_lines if l.startswith("mount.composefs ")][0]
-            self.assertIn(f"-o basedir={remote_cas}/objects ", b_mnt)
+            b_mnt = [l for l in b_lines if " cfs mount " in l][0]
+            self.assertIn(f"CFS_CAS={remote_cas} cfs mount --unverified profiles/bindapp.cfs", b_mnt)
             self.assertTrue(any(l.startswith("mount --bind ") for l in b_lines), b_lines)
 
             # Upgrade `app` from v1 to v2: unmounts and removes idle v1 dir.
@@ -707,7 +782,7 @@ exit 0
             next_digest.write_text(d2)
             subprocess.run(["sh", str(script), "push", "host6", "app"], cwd=work, env=mount_env, check=True)
             u_lines = trace.read_text().splitlines()
-            self.assertTrue(any(l == f"umount {v1_dir}" for l in u_lines), u_lines)
+            self.assertTrue(any(l.endswith(f"cfs umount {v1_dir}") for l in u_lines), u_lines)
             self.assertFalse(v1_dir.exists())
             v2_dir = mount_base / f"app-{d2[:12]}"
             self.assertEqual((opt_dir / "app").readlink(), v2_dir / pkg2.name)

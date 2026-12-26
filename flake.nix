@@ -118,10 +118,6 @@
       ];
 
       signRuntimePath = pkgs.lib.makeBinPath signRuntimeDeps;
-      linuxFlake = (import ./linux/flake.nix).outputs {
-        self = ./linux;
-        inherit nixpkgs;
-      };
       vmFlake = (import ./vm/flake.nix).outputs {
         self = ./vm;
         inherit nixpkgs flake-utils;
@@ -146,12 +142,10 @@
           done
         '';
       });
-      nixComposefs = nix-composefs.packages.${system}.nixComposefs.overrideAttrs (old: {
-        patches = (old.patches or []) ++ [
-          ./patches/composefs-sync-workspace.patch
-          ./patches/composefs-sync-seal-before-chmod.patch
-        ];
-      });
+      nixComposefs = nix-composefs.packages.${system}.nixComposefs.overrideAttrs {
+        # Upstream 8b60bca1 mount_cli test assumes host /sys/firmware/efi/efivars in the Nix sandbox.
+        doCheck = false;
+      };
       # cfsctl - the composefs-rs CLI, managing the repository format that
       # nix-composefs emits (--cas: objects/ + images/refs roots + gc).
       # composefs-rs ships no flake and is not in nixpkgs yet, so build
@@ -325,53 +319,20 @@
         find "$out/staging" -type d -exec chmod u+w {} +
         rm -rf "$out/artifacts" "$out/staging"
 
-        # Wrap sign.sh so it finds all runtime tools when invoked from a nix profile
-        wrapProgram $out/bin/sign.sh \
-          --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.bash ]}:${signRuntimePath}"
-        wrapProgram $out/bin/initos-oci \
-          --prefix PATH : "$out/bin:${signRuntimePath}"
+        # Wrap sign.sh and initos-oci portably so they work in a Nix profile or mounted at /mnt/initos-signer/bin
+        for script in sign.sh initos-oci; do
+          mv "$out/bin/$script" "$out/bin/.$script-wrapped"
+          cat > "$out/bin/$script" <<EOF
+        #!/bin/sh
+        case "\$0" in */*) _dir=\''${0%/*} ;; *) _dir=. ;; esac
+        _dir=\$(CDPATH= cd -- "\$_dir" && pwd)
+        PATH="${signRuntimePath}:${pkgs.lib.makeBinPath [ pkgs.bash ]}:\$PATH:\$_dir"
+        export PATH
+        exec bash "\$_dir/.$script-wrapped" "\$@"
+        EOF
+          chmod 755 "$out/bin/$script"
+        done
       '';
-
-      directBootInitrd = pkgs.runCommand "initos-direct-boot-initrd" {
-        src = sidecarSrc;
-        nativeBuildInputs = with pkgs; [
-          cpio gzip erofs-utils mtools makeWrapper
-        ] ++ [ initos efi ];
-      } ''
-        finalOut="$out"
-        buildOut="$TMPDIR/initos-direct-boot-initrd-build"
-        export out="$buildOut"
-        export USE_BUSYBOX="${pkgs.pkgsStatic.busybox}/bin/busybox"
-        export INITOS_BIN="${initos}/bin/initos"
-        export INITOS_INITRD_BIN="${initos}/bin/initos-initrd"
-        export EFI_BIN="${efi}/bin/efi.efi"
-        export KERNEL_DIR="${linuxFlake.packages.${system}.kernel-host}/opt/kernel-image"
-
-        bash $src/scripts/build.sh build_initrd
-
-        mkdir -p "$finalOut"
-        # Production initrd (no BusyBox): direct-boot kernels embed it as
-        # CONFIG_INITRAMFS_SOURCE; there is no dev emergency shell by design.
-        cp "$buildOut/artifacts/boot/EFI/BOOT/initrd.img" "$finalOut/initrd.cpio.gz"
-      '';
-
-      directBootCmdline =
-        "rdinit=/init console=tty1 console=ttyS0,115200 console=hvc0 loglevel=6 net.ifnames=0 panic=5";
-
-      linux-direct-efi =
-        linuxFlake.packages.${system}.kernel-host.passthru.mkKernelHostWithExtraConfig {
-          packageName = "initos-linux-direct-efi";
-          outputDir = "linux-direct-efi";
-          extraConfigText = ''
-            CONFIG_INITRAMFS_SOURCE="${directBootInitrd}/initrd.cpio.gz"
-            CONFIG_INITRAMFS_COMPRESSION_NONE=y
-            # CONFIG_INITRAMFS_COMPRESSION_GZIP is not set
-            CONFIG_CMDLINE_BOOL=y
-            CONFIG_CMDLINE="${directBootCmdline}"
-            CONFIG_CMDLINE_OVERRIDE=y
-          '';
-        };
-      kernel-host-direct-efi = linux-direct-efi;
 
       usrBinEnv = pkgs.runCommand "usr-bin-env" {} ''
         mkdir -p $out/usr/bin
@@ -386,11 +347,10 @@
       # ── Docker images ───────────────────────────────────────────────────
 
       # Shared signer-image scaffolding: contents without the kernel payload,
-      # portable /opt/initos tree, and container config. Used by both the
-      # tools-only image (published as initos-signer:latest) and the optional
-      # combined docker-image. /opt/initos/bin carries the portable busybox
-      # plus regctl/umoci/crane/jq, so a tools-only container can pull and
-      # mount the kernel payload separately (docs/1-sign.md).
+      # portable /opt/initos tree, and container config. Used by the tools-only
+      # image (published as initos-signer:latest). /opt/initos/bin carries the
+      # portable busybox plus regctl/umoci/crane/jq, so the signer container can
+      # pull and mount the kernel payload separately (docs/1-sign.md).
       signerCommonContents = with pkgs; [
         coreutils e2fsprogs oras efibootmgr gptfdisk parted systemdMinimal
         openssh rsync procps cacert usrBinEnv bash tmpDir
@@ -408,8 +368,10 @@
         # Fetchable as one file with regctl; use the portable runtime only.
         tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
           -cf - -C opt/initos bin share | gzip -n > initos-installer.tar.gz
-        cp ${nixComposefs}/bin/{nix-composefs,composefs-sync} ${cfsctl}/bin/cfsctl opt/initos/bin/
-        ln -s cfsctl opt/initos/bin/mkcomposefs
+        cp -L ${nixComposefs}/bin/{nix-cfs,cfs-sync,cfs-oci} ${cfsctl}/bin/cfsctl opt/initos/bin/
+        ln -sf nix-cfs opt/initos/bin/nix-composefs
+        ln -sf cfs-sync opt/initos/bin/composefs-sync
+        ln -sf cfsctl opt/initos/bin/mkcomposefs
       '';
       signerImageConfig = {
         Entrypoint = [ "/bin/sign.sh" ];
@@ -436,122 +398,15 @@
         config = signerImageConfig;
       };
 
-      # Opaque kernel payload, reused by every image that carries kernel
-      # artifacts (kernel-only images and the optional combined image).
-      # Module debug strings mention the kernel development output, which
-      # contains the build's autogenerated signing key. They are data, not
-      # runtime dependencies. Preserve payload bytes without exporting that
-      # development closure. Root sign-file separately so its actual ELF
-      # interpreter/OpenSSL dependencies remain available.
-      kernelPayloadFor = kernel: pkgs.runCommand "initos-container-kernel" {
-        __structuredAttrs = true;
-        unsafeDiscardReferences.out = true;
-      } ''
-        mkdir -p "$out/opt/kernel-image"
-        cp -a ${kernel}/opt/kernel-image/. "$out/opt/kernel-image/"
-      '';
-      kernelSignToolFor = kernel: pkgs.runCommand "initos-kernel-sign-tool" {} ''
-        mkdir -p "$out/bin"
-        cp ${kernel}/opt/kernel-image/sign-file "$out/bin/sign-file"
-      '';
-
-      # Kernel-only image: the /opt/kernel-image payload (bzImage, .config,
-      # modules-*.erofs, firmware CAS, sign-file) with no signer scripts and
-      # no development-key closure. CPU payload is published as
-      # ghcr.io/<owner>/initos-kernel-artifacts:latest, the GPU
-      # kernel-host-nvidia payload as ...:latest-gpu.
-      mkKernelArtifactsImage = { kernel, tag, name ? "initos-kernel-artifacts" }:
-        pkgs.dockerTools.buildLayeredImage {
-          inherit name tag;
-          contents = [
-            (kernelSignToolFor kernel)
-            pkgs.coreutils usrBinEnv tmpDir
-          ];
-          # An image mount relocates the root. Avoid absolute store links in
-          # the public payload; the dedicated sign-file closure stays bundled.
-          extraCommands = ''
-            mkdir -p opt/kernel-image
-            cp -aL ${kernelPayloadFor kernel}/opt/kernel-image/. opt/kernel-image/
-          '';
-          config = {
-            WorkingDir = "/";
-          };
-        };
-      docker-kernel-artifacts-image = mkKernelArtifactsImage {
-        kernel = linuxFlake.packages.${system}.kernel-host;
-        tag = "latest";
-      };
-      docker-kernel-artifacts-gpu-image = mkKernelArtifactsImage {
-        kernel = linuxFlake.packages.${system}.kernel-host-nvidia;
-        tag = "latest-gpu";
-      };
-
-      # Compatibility image for workflows that still need both halves.
-      # Same opaque kernel payload rule as the other images: never expose the
-      # kernel development output / autogenerated signing key.
-      docker-signer-kernel-image = pkgs.dockerTools.buildLayeredImage {
-        name = "initos-signer";
-        tag = "latest";
-        contents = [
-          initos-signer
-          (kernelPayloadFor linuxFlake.packages.${system}.kernel-host)
-          (kernelSignToolFor linuxFlake.packages.${system}.kernel-host)
-        ] ++ signerCommonContents;
-        extraCommands = signerExtraCommands;
-        config = signerImageConfig;
-      };
-
       deps = pkgs.symlinkJoin {
         name = "initos-deps";
         paths = signRuntimeDeps;
       };
 
-      rust-sdk = rustToolchain;
-      ssh-mesh-runtime-deps = ssh-mesh.packages.${system}.runtime-deps;
-
       # Portable activation helper binaries copied into QEMU guest tmpfs.
       qemu-activation-tools = pkgs.symlinkJoin {
         name = "qemu-activation-tools";
         paths = [ pkgs.efibootmgr pkgs.pkgsStatic.rsync ];
-      };
-
-      # Developer & test toolchain (Rust musl+UEFI, composefs, OCI, disk/QEMU tools).
-      # Keep busybox out of bin/ so GNU timeout/find/sed/tar are never shadowed.
-      dev-deps = pkgs.symlinkJoin {
-        name = "initos-dev-deps";
-        paths = [
-          rustToolchain
-          ssh-mesh.packages.${system}.musl-toolchain
-          (pkgs.lib.hiPrio cfsMkcomposefs)
-          (pkgs.lib.lowPrio composefsTools)
-          cfsctl
-          nixComposefs
-          ociCrane
-          ociRegctl
-          ociUmoci
-        ] ++ signRuntimeDeps ++ (with pkgs; [
-          gptfdisk
-          dosfstools
-          e2fsprogs
-          efibootmgr
-          swtpm
-          qemu_kvm
-          (pkgs.lib.lowPrio systemdMinimal)
-          (python3.withPackages (ps: [ ps.pyyaml ]))
-          python3Packages.virt-firmware
-          cpio
-          gzip
-          zstd
-          binutils
-          bash
-          curl
-          openssh
-          age
-          bubblewrap
-          jq
-          oras
-          pkg-config
-        ]);
       };
 
       # Package-directory inputs expected by scripts/build.sh and tests/qemu/lib/build-fixture.sh.
@@ -665,37 +520,6 @@
         };
       };
 
-      # Legacy combined signer image (kept as an optional local output; see
-      # below). The host-runtime /result closure is deliberately NOT here: it
-      # served only the experimental init_nix/copy_nix subcommands, and
-      # bundling a whole Nix distribution into the trusted core image made
-      # it heavier without making the slot any more verified. That flow now
-      # lives in docker-nix-sync-image (initos-nix-syncer).
-      # Allow publication to reuse explicitly selected, already built unsigned
-      # inputs without accidentally rebuilding a kernel through another lock.
-      # Optional combined image (tools + kernel payload in one): local
-      # convenience for consumers that want both halves. NOT the default
-      # published output any more: CI publishes the tools-only
-      # initos-signer:latest and the separate initos-kernel-artifacts
-      # image instead. Override { kernel = ...; } for a different payload
-      # (e.g. kernel-host-nvidia).
-      docker-image = pkgs.lib.makeOverridable ({
-        kernel ? linuxFlake.packages.${system}.kernel-host,
-        signer ? initos-signer
-      }:
-        pkgs.dockerTools.buildLayeredImage {
-          # Keep this tag aligned with the published GHCR workflow.
-          name = "initos-signer";
-          tag = "latest";
-          contents = [
-            signer
-            (kernelPayloadFor kernel)
-            (kernelSignToolFor kernel)
-          ] ++ signerCommonContents;
-          extraCommands = signerExtraCommands;
-          config = signerImageConfig;
-        }) {};
-
       # Local-only experiment: distribute Nix packages through an OCI
       # registry instead of the usual nix mirrors. Carries the host-runtime
       # closure as data (/result, /result-closure, /result-path) and drives
@@ -704,7 +528,7 @@
       # Deliberately NOT published to GHCR: build and load it locally
       #   nix build .#docker-nix-sync-image -o /tmp/syncer.tar.gz
       #   gzip -dc /tmp/syncer.tar.gz | docker load
-      # The core docker-image stays the trusted slot producer with no Nix
+      # The core docker-signer-tools-image stays the trusted slot producer with no Nix
       # runtime inside.
       docker-nix-sync-image = pkgs.dockerTools.buildLayeredImage {
         name = "initos-nix-syncer";
@@ -728,13 +552,7 @@
       packages.${system} = {
         inherit initos-bwrap;
         inherit (vmFlake.packages.${system}) vm-image;
-        inherit (linuxFlake.packages.${system})
-          opengl-driver
-          opengl-driver-intel
-          opengl-driver-intel-legacy
-          opengl-driver-nvidia
-          opengl-driver-gpu;
-        inherit initos efi sshMesh initos-signer initos-install-tools initos-host-tools initos-registry-tools initos-registry-service docker-host-tools-image directBootInitrd linux-direct-efi kernel-host-direct-efi docker-image docker-nix-sync-image docker-signer-tools-image docker-kernel-artifacts-image docker-kernel-artifacts-gpu-image docker-signer-kernel-image docker-host-runtime-image deps dev-deps dev-inputs qemu-activation-tools rust-sdk ssh-mesh-runtime-deps initos-host vm nixComposefs cfsctl cfsMkcomposefs composefsTools ociCrane ociRegctl ociUmoci dmeshPkg;
+        inherit initos efi sshMesh initos-signer initos-install-tools initos-host-tools initos-registry-tools initos-registry-service docker-host-tools-image docker-nix-sync-image docker-signer-tools-image docker-host-runtime-image deps dev-inputs qemu-activation-tools initos-host vm nixComposefs cfsctl cfsMkcomposefs composefsTools ociCrane ociRegctl ociUmoci dmeshPkg;
         default = initos-signer;
       };
     };

@@ -52,11 +52,11 @@ not the independently pinned UI profile.
 ## Select a service binary
 
 The root mesh-init supervisor can run units as root. Anyone who can edit
-`/home/system/etc/mesh-init` can therefore configure root execution, even
+`/home/admin/etc/mesh-init` can therefore configure root execution, even
 without sudo. A same-name TOML file there replaces the entire signed default
-unit. Set `Service.ExecStart` to the desired binary under
-`/home/system/.local/state/initos-system/bin` (or the profile's `bin`) and
-carry over the unit's user, arguments and environment as appropriate.
+unit. Use `/home/system/.local/state/initos-system/bin` only for unprivileged
+`User = "system"` units. Privileged services must use trusted executables
+and configuration outside the desktop's control.
 
 Installing the bundle changes no units. Services without an override keep
 the signed defaults; boot and Recovery remain independent of the bundle.

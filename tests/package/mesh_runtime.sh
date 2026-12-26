@@ -90,10 +90,10 @@ if [[ "$mode" = nested* ]]; then
     prefix=/mnt/initos
 fi
 "$busybox" chroot "$image" "$prefix/opt/busybox/bin/env" \
-    HOME=/home/system \
+    HOME=/home/admin \
     PATH="$prefix/opt/ssh-mesh/bin:$prefix/opt/initos/bin:$prefix/opt/dmesh/bin:$prefix/opt/busybox/bin" \
     MESH_SCHEMA_DIR="$prefix/opt/dmesh/etc/schemas" \
-    MESH_INIT_DIR=/home/system/etc/mesh-init \
+    MESH_INIT_DIR=/home/admin/etc/mesh-init \
     MESH_INIT_FALLBACK_DIR="$prefix/opt/initos/share/mesh-init/defaults" \
     MESH_INIT_SEED=0 MESH_LOG_DIR=/home/test-logs RUST_LOG=info \
     "$prefix/opt/ssh-mesh/bin/mesh-init" "$prefix/opt/busybox/bin/sleep" 2
@@ -123,14 +123,14 @@ PY
         grep -q '/z/initos/c.age not found: STATE setup incomplete' "$work/$1.console"
     }
     run_mesh empty
-    test ! -e "$image/home/system/etc/mesh-init"
+    test ! -e "$image/home/admin/etc/mesh-init"
     assert_console_selected empty
     rm -rf "$image/home/test-logs"
     run_mesh nested
-    test ! -e "$image/home/system/etc/mesh-init"
+    test ! -e "$image/home/admin/etc/mesh-init"
     assert_console_selected nested
-    mkdir -p "$image/home/system/etc/mesh-init"
-    cat > "$image/home/system/etc/mesh-init/init-console.toml" <<'TOML'
+    mkdir -p "$image/home/admin/etc/mesh-init"
+    cat > "$image/home/admin/etc/mesh-init/init-console.toml" <<'TOML'
 [Service]
 Type = "oneshot"
 ExecStart = "touch /home/console-override-ran"
@@ -138,7 +138,7 @@ ExecStart = "touch /home/console-override-ran"
 [Environment]
 PATH = "/mnt/initos/opt/initos/bin:/opt/initos/bin"
 TOML
-    cp "$image/home/system/etc/mesh-init/init-console.toml" "$work/operator-before"
+    cp "$image/home/admin/etc/mesh-init/init-console.toml" "$work/operator-before"
     run_mesh override
     test -f "$image/home/console-override-ran"
     test ! -s "$work/override.console"
@@ -146,8 +146,8 @@ TOML
     run_mesh nested-override
     test -f "$image/home/console-override-ran"
     test ! -s "$work/nested-override.console"
-    cmp "$work/operator-before" "$image/home/system/etc/mesh-init/init-console.toml"
-    test "$(find "$image/home/system/etc/mesh-init" -name '*.toml' | wc -l)" = 1
+    cmp "$work/operator-before" "$image/home/admin/etc/mesh-init/init-console.toml"
+    test "$(find "$image/home/admin/etc/mesh-init" -name '*.toml' | wc -l)" = 1
 }
 
 init_install_copy() {

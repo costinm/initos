@@ -562,14 +562,14 @@ ratio() {
 
 install_object() {
     # Install one verified object into the boot store. Bridge first: if the
-    # OS store (/z/composefs, override INITOS_OS_CAS=) already holds the
+    # OS store (/nix/var/cfs, override INITOS_OS_CAS=) already holds the
     # same content-addressed inode, HARDLINK it - bytes are shared, the two
     # stores stay independent (unlinking either path never orphans the
     # other), and the boot lookup path never changes. The bridge name IS
     # the claimed digest: re-check content before linking, then guarantee
     # fs-verity on the shared inode.
     local src="$1" target="$2" relative="$3"
-    local bridge="${INITOS_OS_CAS:-/z/composefs}/objects/${relative}"
+    local bridge="${INITOS_OS_CAS:-/nix/var/cfs}/objects/${relative}"
     install -d -m 0755 "$(dirname "${target}")"
     if [ -e "${bridge}" ]; then
         local want=${relative/\//}

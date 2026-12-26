@@ -35,12 +35,31 @@ export SECRETS
 SIGNER=$(readlink -f target/nix/signer)
 KERNEL=$(readlink -f target/nix/kernel)/opt/kernel-image
 "$SIGNER/bin/sign.sh" sign-boot target/signed "$KERNEL" "$SIGNER"
+```
+
+### Import into CFS
+
+Import the flat signed boot slot (`initos-boot`) and firmware object closure
+(`initos-boot-firmware`) into the local CFS (`/nix/var/cfs` or `CFS_CAS`; `sign.sh` also accepts `--cas DIR`) for
+[InitOS boot upgrades](2-boot-upgrade.md):
+
+```sh
+"$SIGNER/bin/sign.sh" import-cfs target/signed "$KERNEL"
+"$SIGNER/bin/sign.sh" import-signer "$SIGNER"
+```
+
+`import-cfs` uses `initos-boot-gpu` / `initos-boot-gpu-firmware` automatically
+when `nvidia-compute.erofs` is present.
+
+### Pack for offline copy or legacy OCI
+
+```sh
 "$SIGNER/bin/initos-oci" pack target/signed "$KERNEL/composefs-objects" target/packed
 ```
 
 Copy the packed release for [installation](2-boot-install.md#install-from-a-copied-release)
-or an [upgrade](2-boot-upgrade.md#upgrade-from-a-copied-release). To
-distribute it through a registry, see [OCI publication](oci-images.md#publish-the-exported-release).
+or [upgrade](2-boot-upgrade.md). To distribute it through an OCI registry, see
+[OCI publication](oci-images.md#publish-the-exported-release).
 
 ## Pull the unsigned images
 

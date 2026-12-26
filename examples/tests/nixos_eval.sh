@@ -12,9 +12,10 @@ from pathlib import Path
 import sys
 
 data = json.loads(Path(sys.argv[1]).read_text())
-assert set(data.keys()) == {"system", "ui", "build", "net", "llama", "browser", "dev"}, data
+assert set(data.keys()) == {"system", "shell", "admin", "build", "net", "llama", "browser", "dev"}, data
 assert data["system"] == [1000, 1000]
-assert data["ui"] == [1001, 1001]
+assert data["shell"] == [2000, 2000]
+assert data["admin"] == [2900, 2900]
 assert data["browser"] == [1008, 1008]
 assert data["dev"] == [1009, 1009]
 PY

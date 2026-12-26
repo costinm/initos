@@ -49,7 +49,7 @@ jobs:
       - name: Publish unsigned kernel image
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/initos-kernel-artifacts"
-          archive=$(nix build .#docker-kernel-artifacts-image --no-link --print-out-paths)
+          archive=$(nix build ./linux#docker-kernel-artifacts-image --no-link --print-out-paths)
           docker load -i "$archive"
           docker tag initos-kernel-artifacts:latest "$image:$GITHUB_SHA"
           docker push "$image:$GITHUB_SHA"

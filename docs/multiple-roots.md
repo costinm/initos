@@ -42,7 +42,7 @@ echo nixos-canary > /z/c/initos/etc/default-root
 ```
 
 The EFI slot is separate from the root selection. See
-[Boot the new slot once](2-boot-upgrade.md#boot-the-new-slot-once) to select a
+[Upgrade InitOS boot](2-boot-upgrade.md#upgrade) to select a
 slot for one boot.
 
 ## Shared tools

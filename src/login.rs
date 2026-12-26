@@ -97,14 +97,21 @@ const BUILTIN_ACCOUNTS: &[BuiltinAccount] = &[
         uid: 1000,
         gid: 1000,
         home: "/home/system",
-        extra_gids: &[1, 17, 26, 57, 100, 174, 303],
+        extra_gids: &[17, 26, 57, 100, 174, 303],
     },
     BuiltinAccount {
-        name: "ui",
-        uid: 1001,
-        gid: 1001,
-        home: "/home/ui",
-        extra_gids: &[17, 26, 174, 303],
+        name: "shell",
+        uid: 2000,
+        gid: 2000,
+        home: "/home/shell",
+        extra_gids: &[],
+    },
+    BuiltinAccount {
+        name: "admin",
+        uid: 2900,
+        gid: 2900,
+        home: "/home/admin",
+        extra_gids: &[],
     },
     BuiltinAccount {
         name: "build",
@@ -129,8 +136,8 @@ const BUILTIN_ACCOUNTS: &[BuiltinAccount] = &[
     },
     BuiltinAccount {
         name: "restic",
-        uid: 2000,
-        gid: 2000,
+        uid: 2901,
+        gid: 2901,
         home: "/home/backup",
         extra_gids: &[],
     },
@@ -700,7 +707,7 @@ mod tests {
             uid: 1000,
             gid: 1000,
             home: "/home/system".to_string(),
-            groups: vec![1, 17, 26, 57, 100, 174, 303, 1000],
+            groups: vec![17, 26, 57, 100, 174, 303, 1000],
         }
     }
 
@@ -782,14 +789,15 @@ mod tests {
             assert_eq!(rec.uid, 1000);
             assert_eq!(rec.gid, 1000);
             assert_eq!(rec.home, "/home/system");
-            assert_eq!(rec.groups, vec![1, 17, 26, 57, 100, 174, 303, 1000]);
+            assert_eq!(rec.groups, vec![17, 26, 57, 100, 174, 303, 1000]);
         }
 
-        let ui = resolve_user("ui").unwrap();
-        assert_eq!(ui.uid, 1001);
-        assert_eq!(ui.gid, 1001);
-        assert_eq!(ui.home, "/home/ui");
-        assert_eq!(ui.groups, vec![17, 26, 174, 303, 1001]);
+        for (name, id) in [("shell", 2000), ("admin", 2900), ("restic", 2901)] {
+            let account = resolve_user(name).unwrap();
+            assert_eq!((account.uid, account.gid), (id, id));
+            assert_eq!(account.groups, vec![id]);
+            assert_eq!(resolve_user(&id.to_string()).unwrap().name, name);
+        }
 
         let custom = resolve_user("2345").unwrap();
         assert_eq!(custom.name, "2345");
@@ -907,7 +915,7 @@ mod tests {
                 count
             );
             groups.sort_unstable();
-            assert_eq!(groups, vec![1, 17, 26, 57, 100, 174, 303, 1000]);
+            assert_eq!(groups, vec![17, 26, 57, 100, 174, 303, 1000]);
             return;
         }
         assert_eq!(unsafe { libc::geteuid() }, 0);

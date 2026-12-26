@@ -3,13 +3,19 @@
 //! Provides functions to verify that a file's fs-verity digest was signed
 //! by a trusted Ed25519 key (base64-encoded) or UEFI `db` RSA certificate.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use cfs_sig::verify::{
-    verify_ed25519_digest, verify_sidecar_db, verify_sidecar_ed25519, VerifyError,
-};
+use cfs_sig::verify::{verify_ed25519_digest, verify_rsa_digest_with_cert, VerifyError};
+
+/// Construct a detached signature path `<path><suffix>` without altering filename extensions.
+pub fn detached_sig_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(path.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
+}
 
 /// Verify an Ed25519 signature over a 32-byte fs-verity digest.
 ///
@@ -54,23 +60,9 @@ pub fn verify_image<P: AsRef<Path>>(img_path: P, pub_key_b64: &str) -> io::Resul
 /// so callers can hand the same verified descriptor directly to mount setup.
 pub fn verify_image_fd(file: &fs::File, img_path: &Path, pub_key_b64: &str) -> io::Result<bool> {
     let digest = crate::verity::measure_or_enable_verity_sha256(file)?;
-    match verify_sidecar_ed25519(&digest, img_path, pub_key_b64) {
-        Ok(()) => Ok(true),
-        Err(e)
-            if e.chain()
-                .any(|c| matches!(c.downcast_ref::<VerifyError>(), Some(VerifyError::InvalidSignature(_)))) =>
-        {
-            Ok(false)
-        }
-        Err(e) => {
-            let kind = e
-                .chain()
-                .find_map(|c| c.downcast_ref::<io::Error>())
-                .map(|io| io.kind())
-                .unwrap_or(io::ErrorKind::InvalidData);
-            Err(io::Error::new(kind, format!("{e:#}")))
-        }
-    }
+    let sig_path = detached_sig_path(img_path, ".sig");
+    let sig_bytes = fs::read(&sig_path)?;
+    verify_signature(&digest, &sig_bytes, pub_key_b64)
 }
 
 /// Verify a file's fs-verity digest signature against RSA X.509 certs in UEFI db.
@@ -92,29 +84,65 @@ pub fn verify_image_db_fd(
     efi_base_path: &str,
 ) -> io::Result<bool> {
     let digest = crate::verity::measure_or_enable_verity_sha256(file)?;
-    match verify_sidecar_db(&digest, img_path, Some(Path::new(efi_base_path))) {
-        Ok(cert) => {
-            eprintln!(
-                "initos: db signature verified with key_id={} CN={}",
-                cert.key_id, cert.cn
-            );
-            Ok(true)
-        }
-        Err(e)
-            if e.chain()
-                .any(|c| matches!(c.downcast_ref::<VerifyError>(), Some(VerifyError::InvalidSignature(_)))) =>
-        {
-            Ok(false)
-        }
-        Err(e) => {
-            let kind = e
-                .chain()
-                .find_map(|c| c.downcast_ref::<io::Error>())
-                .map(|io| io.kind())
-                .unwrap_or(io::ErrorKind::InvalidData);
-            Err(io::Error::new(kind, format!("{e:#}")))
+    let certs = crate::efi::read_db(efi_base_path)?;
+    let rsa_certs: Vec<_> = certs
+        .into_iter()
+        .filter(|c| !c.rsa_pkcs1_der.is_empty())
+        .collect();
+    if rsa_certs.is_empty() {
+        return Ok(false);
+    }
+
+    for cert in rsa_certs {
+        let sig_path = detached_sig_path(img_path, &format!(".{}.db.sig", cert.key_id));
+        let sig_bytes = match fs::read(&sig_path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        match verify_rsa_digest_with_cert(&digest, &sig_bytes, &cert) {
+            Ok(()) => {
+                eprintln!(
+                    "initos: db signature verified with key_id={} CN={}",
+                    cert.key_id, cert.cn
+                );
+                return Ok(true);
+            }
+            Err(VerifyError::InvalidSignature(_)) => continue,
+            Err(VerifyError::InvalidInput(msg)) => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
+            }
         }
     }
+    Ok(false)
+}
+
+/// Open `img_path` read-only and verify its fs-verity digest against `pub_key`
+/// (Ed25519 `.sig`) when `Some`, or UEFI `db` (`.<key-id>.db.sig`) when
+/// `require_verified` is `true`, returning the exact verified file descriptor.
+pub fn open_and_verify_boot_image(
+    img_path: &Path,
+    pub_key: Option<&str>,
+    require_verified: bool,
+    efi_base_path: &str,
+) -> Result<fs::File, Box<dyn std::error::Error>> {
+    let file = fs::File::open(img_path)?;
+    if let Some(key) = pub_key {
+        if !verify_image_fd(&file, img_path, key)? {
+            return Err(format!(
+                "Ed25519 signature verification failed for {}",
+                img_path.display()
+            )
+            .into());
+        }
+    } else if require_verified && !verify_image_db_fd(&file, img_path, efi_base_path)? {
+        return Err(format!(
+            "UEFI db signature verification failed for {}",
+            img_path.display()
+        )
+        .into());
+    }
+    Ok(file)
 }
 
 /// Verify a pre-computed digest against a signature file.

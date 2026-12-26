@@ -116,23 +116,8 @@ store_path() {
     printf '%s\n' "$path"
 }
 
-hex_to_bin() {
-    local hex="$1" out="$2" rest pair
-    if command -v xxd >/dev/null 2>&1; then
-        printf '%s' "$hex" | xxd -r -p > "$out"
-        return 0
-    fi
-    : > "$out"
-    rest=$hex
-    while [ -n "$rest" ]; do
-        pair=$(printf '%s' "$rest" | cut -c1-2)
-        rest=$(printf '%s' "$rest" | cut -c3-)
-        printf "\\$(printf '%03o' "$((0x$pair))")" >> "$out"
-    done
-}
-
 sign_erofs_ref() {
-    local sign_dir="$1" ref_path="$2" digest key_id digest_bin sig_path
+    local composefs_sync="$1" cas="$2" sign_dir="$3" image="$4" tmp_keys rc=0
     [ -s "$sign_dir/db.key" ] || {
         echo "Missing signing key: $sign_dir/db.key" >&2
         return 1
@@ -141,33 +126,13 @@ sign_erofs_ref() {
         echo "Missing signing certificate: $sign_dir/db.crt" >&2
         return 1
     }
-    digest=$(basename "$(readlink "$ref_path")")
-    check_digest_hex "$digest" || {
-        echo "Unexpected EROFS symlink target for $ref_path: $digest" >&2
-        return 1
-    }
-    key_id=$(
-        openssl x509 -in "$sign_dir/db.crt" -pubkey -noout 2>/dev/null | \
-            openssl pkey -pubin -pubout -outform DER 2>/dev/null | \
-            openssl dgst -sha256 | \
-            sed 's/.*= //' | \
-            cut -c 1-16
-    )
-    case "$key_id" in
-        *[!0-9a-f]*|'') echo "Failed to compute db key_id from $sign_dir/db.crt" >&2; return 1 ;;
-    esac
-    [ "${#key_id}" = 16 ] || {
-        echo "Unexpected db key_id length ($key_id) from $sign_dir/db.crt" >&2
-        return 1
-    }
-    digest_bin=$(mktemp)
-    sig_path="${ref_path}.${key_id}.db.sig"
-    hex_to_bin "$digest" "$digest_bin"
-    if ! openssl dgst -sha256 -sign "$sign_dir/db.key" -out "$sig_path" "$digest_bin"; then
-        rm -f "$digest_bin"
-        return 1
-    fi
-    rm -f "$digest_bin"
+    tmp_keys=$(mktemp -d) || return 1
+    chmod 0700 "$tmp_keys"
+    ln -sfn "$sign_dir/db.key" "$tmp_keys/rsa.key"
+    ln -sfn "$sign_dir/db.crt" "$tmp_keys/rsa.crt"
+    CFS_CAS="$cas" "$composefs_sync" sign --keys "$tmp_keys" "$image" || rc=$?
+    rm -rf -- "$tmp_keys"
+    return "$rc"
 }
 
 run_remote_install_legacy() {
@@ -193,26 +158,26 @@ run_remote_install_legacy() {
 push_composefs() {
     local host="$1" name="$2" path="$3"
     local cas remote_cas image sign_dir verify insecure install_mode
-    local nix_composefs composefs_sync remote_sync_bin remote_bin
+    local nix_cfs cfs_bin remote_sync_bin remote_bin
     local mount_base opt_dir store_dir closure_tmp ref_path remote_serve_cmd
 
-    nix_composefs="${NIX_COMPOSEFS:-nix-composefs}"
-    composefs_sync="${COMPOSEFS_SYNC:-composefs-sync}"
-    check_bin NIX_COMPOSEFS "$nix_composefs"
-    check_bin COMPOSEFS_SYNC "$composefs_sync"
+    nix_cfs="${NIX_CFS:-nix-cfs}"
+    cfs_bin="${CFS_BIN:-cfs}"
+    check_bin NIX_CFS "$nix_cfs"
+    check_bin CFS_BIN "$cfs_bin"
 
-    if ! command -v "$nix_composefs" >/dev/null 2>&1; then
-        echo "Missing $nix_composefs in PATH (set NIX_INITOS_TRANSPORT=ssh-ng or ssh to fall back)" >&2
+    if ! command -v "$nix_cfs" >/dev/null 2>&1; then
+        echo "Missing $nix_cfs in PATH (set NIX_INITOS_TRANSPORT=ssh-ng or ssh to fall back)" >&2
         return 1
     fi
-    if ! command -v "$composefs_sync" >/dev/null 2>&1; then
-        echo "Missing $composefs_sync in PATH (set NIX_INITOS_TRANSPORT=ssh-ng or ssh to fall back)" >&2
+    if ! command -v "$cfs_bin" >/dev/null 2>&1; then
+        echo "Missing $cfs_bin in PATH (set NIX_INITOS_TRANSPORT=ssh-ng or ssh to fall back)" >&2
         return 1
     fi
 
     cas=$(default_builder_cas)
-    remote_cas="${NIX_INITOS_REMOTE_CAS:-/z/composefs}"
-    image="${NIX_INITOS_IMAGE:-profiles/$name.composefs}"
+    remote_cas="${NIX_INITOS_REMOTE_CAS:-/nix/var/cfs}"
+    image="${NIX_INITOS_IMAGE:-profiles/$name.cfs}"
     sign_dir="${NIX_INITOS_SIGN_DIR:-}"
     if [ -n "${NIX_INITOS_VERIFY+x}" ] && [ -n "${NIX_INITOS_VERIFY}" ]; then
         verify="$NIX_INITOS_VERIFY"
@@ -223,7 +188,7 @@ push_composefs() {
     fi
     insecure="${NIX_INITOS_INSECURE:-0}"
     install_mode="${NIX_INITOS_INSTALL:-nix}"
-    remote_sync_bin="${NIX_INITOS_REMOTE_SYNC_BIN:-composefs-sync}"
+    remote_sync_bin="${NIX_INITOS_REMOTE_SYNC_BIN:-cfs}"
     remote_bin="${NIX_INITOS_REMOTE_BIN:-}"
     mount_base="${NIX_INITOS_MOUNT_BASE:-/mnt/profiles}"
     opt_dir="${NIX_INITOS_OPT_DIR:-/opt}"
@@ -249,26 +214,24 @@ push_composefs() {
     nix path-info -r "$path" > "$closure_tmp"
 
     ref_path="$cas/images/refs/$image"
-    rm -f "${ref_path}".*.db.sig "${ref_path}.db.sig" "${ref_path}.sig"
-    "$nix_composefs" build --cas "$cas" --store "$store_dir" --image "$image" --paths "$closure_tmp"
+    CFS_CAS="$cas" "$nix_cfs" build --store "$store_dir" --image "$image" \
+        --no-copy --no-sign --paths "$closure_tmp"
 
     if [ -n "$sign_dir" ]; then
-        sign_erofs_ref "$sign_dir" "$ref_path"
+        sign_erofs_ref "$cfs_bin" "$cas" "$sign_dir" "$image"
+    else
+        rm -f "${ref_path}".*.sig "${ref_path}".*.db.sig "${ref_path}.db.sig" "${ref_path}.sig"
     fi
 
-    remote_serve_cmd="$remote_sync_bin serve --stdio --cas $remote_cas"
+    remote_serve_cmd="CFS_CAS=$remote_cas $remote_sync_bin serve --allow-push"
     if [ "$insecure" = 1 ]; then
-        remote_serve_cmd="$remote_serve_cmd --insecure"
-    fi
-    if [ "$verify" = 1 ]; then
-        remote_serve_cmd="$remote_serve_cmd --verify-db"
-        if [ "$insecure" != 1 ]; then
-            remote_serve_cmd="$remote_serve_cmd --require-verity"
-        fi
+        remote_serve_cmd="$remote_serve_cmd --unverified"
+    elif [ "$verify" = 1 ]; then
+        remote_serve_cmd="$remote_serve_cmd --require-verity"
     fi
 
-    "$composefs_sync" push --cas "$cas" --image "$image" \
-        --remote-cmd "$remote_serve_cmd" "$host"
+    CFS_CAS="$cas" "$cfs_bin" push --remote "$host" \
+        --remote-cmd "$remote_serve_cmd" "$image"
 
     ssh -o BatchMode=yes "$host" "
         export NIX_INITOS_INSTALL='$install_mode' \
@@ -284,7 +247,7 @@ push_composefs() {
             exec \"\$HOME/bin/nix-initos\" install-cfs '$name' '$path' '$image'
         fi
         exec nix-initos install-cfs '$name' '$path' '$image'
-    " < "$closure_tmp"
+    "
 
     rm -f "$closure_tmp"
     trap - EXIT
@@ -369,63 +332,23 @@ install_profile() {
 
 checkout_into_nix() {
     local name="$1" path="$2" image="$3" remote_cas="$4" verify="$5" insecure="$6" store_dir="$7"
-    local nix_composefs reg_tmp saw_paths p p_entry verity_opt=""
-    nix_composefs="${NIX_COMPOSEFS:-nix-composefs}"
-    check_bin NIX_COMPOSEFS "$nix_composefs"
+    local nix_cfs="${NIX_CFS:-nix-cfs}"
+    check_bin NIX_CFS "$nix_cfs"
 
     if [ "$verify" = 1 ] && [ "$insecure" != 1 ]; then
-        verity_opt="--require-verity"
+        CFS_CAS="$remote_cas" "$nix_cfs" checkout --store "$store_dir" --require-verity "$image"
+    else
+        CFS_CAS="$remote_cas" "$nix_cfs" checkout --store "$store_dir" "$image"
     fi
-
-    reg_tmp=$(mktemp)
-    trap 'rm -f "$reg_tmp"' EXIT
-
-    saw_paths=0
-    if [ ! -t 0 ]; then
-        while IFS= read -r p || [ -n "$p" ]; do
-            [ -n "$p" ] || continue
-            saw_paths=1
-            p_entry=$(validate_store_entry_syntax "$p" "$store_dir") || {
-                echo "Invalid closure store path: $p" >&2
-                return 1
-            }
-            if nix path-info --store local "$p" >/dev/null 2>&1 && [ -d "$p" ]; then
-                continue
-            fi
-            if [ -n "$verity_opt" ]; then
-                "$nix_composefs" checkout --cas "$remote_cas" --image "$image" \
-                    --subpath "$p_entry" --print-db --store "$store_dir" \
-                    "$verity_opt" "$store_dir/$p_entry" >> "$reg_tmp"
-            else
-                "$nix_composefs" checkout --cas "$remote_cas" --image "$image" \
-                    --subpath "$p_entry" --print-db --store "$store_dir" \
-                    "$store_dir/$p_entry" >> "$reg_tmp"
-            fi
-        done
-    fi
-
-    if [ "$saw_paths" = 0 ]; then
-        if [ -n "$verity_opt" ]; then
-            "$nix_composefs" checkout --cas "$remote_cas" --image "$image" \
-                --print-db --store "$store_dir" "$verity_opt" "$store_dir" > "$reg_tmp"
-        else
-            "$nix_composefs" checkout --cas "$remote_cas" --image "$image" \
-                --print-db --store "$store_dir" "$store_dir" > "$reg_tmp"
-        fi
-    fi
-
-    if [ -s "$reg_tmp" ]; then
-        nix-store --load-db < "$reg_tmp"
-    fi
-
-    rm -f "$reg_tmp"
-    trap - EXIT
     install_profile "$name" "$path"
 }
 
 mount_profile() {
-    local name="$1" entry="$2" img="$3" remote_cas="$4" insecure="$5" opt_dir="$6" mount_base="$7"
-    local digest ver_dir mount_opts mounted_pkg link tmp_link old
+    local name="$1" entry="$2" img="$3" image="$4" remote_cas="$5" verify="$6" insecure="$7" opt_dir="$8" mount_base="$9"
+    local digest ver_dir mounted_pkg link tmp_link old cfs_bin
+
+    cfs_bin="${CFS_BIN:-cfs}"
+    check_bin CFS_BIN "$cfs_bin"
 
     digest=$(basename "$(readlink "$img" 2>/dev/null || true)")
     check_digest_hex "$digest" || {
@@ -436,15 +359,18 @@ mount_profile() {
     ver_dir="$mount_base/$name-$(printf '%s' "$digest" | cut -c1-12)"
     if ! mountpoint -q "$ver_dir" 2>/dev/null; then
         mkdir -p "$ver_dir"
-        if [ "$insecure" = 1 ]; then
-            mount_opts="basedir=$remote_cas/objects"
+        if [ "$verify" = 1 ] && [ "$insecure" != 1 ]; then
+            CFS_CAS="$remote_cas" "$cfs_bin" mount "$image" "$ver_dir"
         else
-            mount_opts="basedir=$remote_cas/objects,verity,digest=$digest"
+            CFS_CAS="$remote_cas" "$cfs_bin" mount --unverified "$image" "$ver_dir"
         fi
-        mount.composefs -o "$mount_opts" "$img" "$ver_dir"
     fi
 
-    mounted_pkg="$ver_dir/$entry"
+    if [ -d "$ver_dir/nix/store/$entry" ]; then
+        mounted_pkg="$ver_dir/nix/store/$entry"
+    else
+        mounted_pkg="$ver_dir/$entry"
+    fi
     [ -d "$mounted_pkg" ] || {
         echo "Mounted profile path missing in EROFS image: $mounted_pkg" >&2
         return 1
@@ -470,7 +396,7 @@ mount_profile() {
         [ -e "$old" ] || [ -L "$old" ] || continue
         [ "$old" != "$ver_dir" ] || continue
         if mountpoint -q "$old" 2>/dev/null; then
-            if umount "$old" 2>/dev/null; then
+            if "$cfs_bin" umount "$old" 2>/dev/null || umount "$old" 2>/dev/null; then
                 rmdir "$old" 2>/dev/null || true
             fi
         else
@@ -489,7 +415,7 @@ install_cfs() {
     check_image_ref image "$image"
     [ "$(id -u)" = 0 ] || { echo "Install as root." >&2; return 1; }
 
-    remote_cas="${NIX_INITOS_REMOTE_CAS:-/z/composefs}"
+    remote_cas="${NIX_INITOS_REMOTE_CAS:-/nix/var/cfs}"
     if [ -n "${NIX_INITOS_VERIFY+x}" ] && [ -n "${NIX_INITOS_VERIFY}" ]; then
         verify="$NIX_INITOS_VERIFY"
     else
@@ -530,7 +456,7 @@ install_cfs() {
             checkout_into_nix "$name" "$path" "$image" "$remote_cas" "$verify" "$insecure" "$store_dir"
             ;;
         mount)
-            mount_profile "$name" "$entry" "$img" "$remote_cas" "$insecure" "$opt_dir" "$mount_base"
+            mount_profile "$name" "$entry" "$img" "$image" "$remote_cas" "$verify" "$insecure" "$opt_dir" "$mount_base"
             ;;
     esac
 }

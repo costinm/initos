@@ -40,8 +40,8 @@ Other example bundles (from a local checkout):
 | `system` | `nix build 'path:./examples/profiles/system#initos-system-user' --override-input initos "path:$PWD" --no-write-lock-file -o target/profile/system` |
 | `root` | `nix build 'path:./examples#root-tools' -o target/profile/root` |
 | `opengl-driver` (Intel/Mesa) | `nix build 'path:../remote-unlock#opengl-driver' -o target/profile/opengl-driver` |
-| `opengl-driver` (Intel Gen8/9/11) | `nix build 'path:.#opengl-driver-intel-legacy' -o target/profile/opengl-driver` |
-| `opengl-driver` (NVIDIA) | `nix build 'path:.#opengl-driver-nvidia' -o target/profile/opengl-driver` |
+| `opengl-driver` (Intel Gen8/9/11) | `nix build 'path:./linux#opengl-driver-intel-legacy' -o target/profile/opengl-driver` |
+| `opengl-driver` (NVIDIA) | `nix build 'path:./linux#opengl-driver-nvidia' -o target/profile/opengl-driver` |
 
 ## Push to one or more hosts
 
@@ -56,22 +56,24 @@ nix-initos push host22 ui
 The helper looks for `target/profile/NAME`, `$HOME/opt/NAME`, then
 `/opt/NAME` on the builder and installs onto `/opt/NAME` (or `/z/c/opt/NAME`).
 By default (`NIX_INITOS_TRANSPORT=composefs`, `NIX_INITOS_INSTALL=nix`), it
-packs the closure in a shared builder CAS (`NIX_INITOS_CAS`, defaulting to
-`/ws/CACHE/cfs` when `/ws/CACHE` exists or `/ws` is writable), syncs missing
-objects with `composefs-sync`, hardlinks missing store paths into `/nix/store`
-with `nix-store --load-db` so dynamically linked closures resolve libraries
-under `/nix/store`, and updates the profile:
+indexes the closure in a shared builder CAS (`NIX_INITOS_CAS`, defaulting to
+`/ws/CACHE/cfs` when `/ws/CACHE` exists or `/ws` is writable) with `--no-copy`,
+syncs missing objects into `NIX_INITOS_REMOTE_CAS` (default `/nix/var/cfs`)
+with `cfs push` (`serve --allow-push`), hardlinks missing store paths into
+`/nix/store` and registers them via single-arg `nix-cfs checkout <IMAGE>`
+so dynamically linked closures resolve libraries under `/nix/store`, and updates
+the profile:
 
 - Roll back transport to Nix store copy if needed with
   `NIX_INITOS_TRANSPORT=ssh-ng` or `NIX_INITOS_TRANSPORT=ssh`.
 - Sign and verify with UEFI `db` keys by setting `NIX_INITOS_SIGN_DIR` (which
-  defaults `NIX_INITOS_VERIFY=1` for `composefs-sync --verify-db --require-verity`
-  and `initos verify`), or pass `NIX_INITOS_INSECURE=1` in dev to skip kernel
-  fs-verity.
+  uses `cfs sign` and defaults `NIX_INITOS_VERIFY=1` for `cfs`
+  `--require-verity` and `initos verify`), or pass
+  `NIX_INITOS_INSECURE=1` in dev (`--unverified`) to skip kernel fs-verity.
 - Set `NIX_INITOS_INSTALL=mount` to mount versioned images under
-  `/mnt/profiles/NAME-<digest>` and swap symlinks (or bind-mount directories)
-  directly — intended for static/self-contained profiles whose runtime
-  libraries do not need to reside under `/nix/store`.
+  `/mnt/profiles/NAME-<digest>` via `cfs mount` and swap symlinks (or
+  bind-mount directories) directly — intended for static/self-contained profiles
+  whose runtime libraries do not need to reside under `/nix/store`.
 - On older boot slots, install `sidecar/bin/nix-initos` in `$HOME/bin` on the
   builder and in the target root user's `$HOME/bin` first.
 

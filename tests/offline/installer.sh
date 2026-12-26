@@ -308,7 +308,7 @@ busybox() {
 config() {
     local root=${INITOS_ROOT}
     local work=${WORK}
-    mkdir -p "$work/bin" "$work/state/c/home/system/etc" "$work/defaults" "$work/outside"
+    mkdir -p "$work/bin" "$work/state/c/home/admin/etc" "$work/defaults" "$work/outside"
     cat > "$work/bin/findmnt" <<'SH'
 #!/bin/sh
 [ "${MOUNTED:-1}" = 1 ] || exit 1
@@ -332,7 +332,7 @@ SH
     printf 'hook\n' > "$work/defaults/init-host-hook.toml"
     printf 'normal console\n' > "$work/defaults/init-console.toml"
     printf 'privileged rescue\n' > "$work/defaults/initos-console.toml"
-    local dest="$work/state/c/home/system/etc/mesh-init"
+    local dest="$work/state/c/home/admin/etc/mesh-init"
     reject
     MOUNTED=0 reject --yes
     OPTIONS=ro reject --yes
@@ -349,12 +349,12 @@ SH
     reject --yes
     [[ ! -e "$work/state/c" ]]
     mv "$work/saved-c" "$work/state/c"
-    mv "$work/state/c/home/system" "$work/saved-system"
+    mv "$work/state/c/home/admin" "$work/saved-system"
     reject --yes
-    [[ ! -e "$work/state/c/home/system" ]]
-    mv "$work/saved-system" "$work/state/c/home/system"
+    [[ ! -e "$work/state/c/home/admin" ]]
+    mv "$work/saved-system" "$work/state/c/home/admin"
     # Refuse every directory link, including one whose target remains on STATE.
-    for relative in c c/home c/home/system c/home/system/etc; do
+    for relative in c c/home c/home/admin c/home/admin/etc; do
         mv "$work/state/$relative" "$work/saved"
         ln -s "$work/saved" "$work/state/$relative"
         reject --yes

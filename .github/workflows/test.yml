@@ -48,7 +48,7 @@ jobs:
       - name: Check shell syntax
         run: |
           bash -n \
-            env.sh scripts/*.sh sidecar/bin/* \
+            scripts/*.sh sidecar/bin/* \
             tests/run.sh tests/lib/*.sh tests/offline/*.sh tests/package/*.sh \
             tests/qemu/*.sh tests/qemu/lib/*.sh
 

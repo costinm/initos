@@ -491,6 +491,7 @@ def _prepare_minimal_initrd_fixture(ctx: Context) -> Path:
 set -eu
 export PATH=/mnt/initos/opt/initos/bin:/mnt/initos/opt/busybox/bin:/opt/initos/bin:/opt/busybox/bin:/bin:/sbin
 [ ! -e /z/initos/next ] && [ ! -L /z/initos/next ]
+[ ! -e /run/initos/next ] && [ ! -L /run/initos/next ]
 [ "$(readlink /mnt/initos/opt/busybox/bin/sh)" = busybox ]
 [ "$(readlink /opt/busybox/bin/sh)" = busybox ]
 for tool in initos cfsctl nix-composefs regctl crane umoci composefs-info mount.composefs; do

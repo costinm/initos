@@ -63,26 +63,29 @@ use `nix copy --to "ssh://$HOST?remote-store=local" "$SYSTEM"`.
 
 If the builder is also the target, skip `nix copy`.
 
-### Pull from OCI
+### Push with `cfs` or pull from OCI
 
-On the target as root, set `METADATA_REF`, `OBJECTS_REF`, and `SYSTEM` to
-the publisher's two OCI refs and the exact NixOS toplevel store path.
-The signed `nixos.composefs` must contain a **Nix store closure** (as
-produced by `nix-composefs build`), not an expanded `/` tree.
+`/nix/var/cfs` auto-initializes on first use so it shares the filesystem and `fscrypt` policy with `/nix/store`.
+
+From a builder/signer with `rsa.key`/`rsa.crt` (under `~/.config/cfs/keys` or `--keys`):
+
+```sh
+nix-cfs build target/nix/nixos-root --no-copy --no-sign --image nixos-cfs
+cfs sign nixos-cfs --keys "$SECRETS"
+cfs push "$HOST/nixos-cfs" \
+  --remote-cmd 'CFS_CAS=/nix/var/cfs /mnt/initos/opt/initos/bin/cfs serve --allow-push --require-verity'
+```
+
+Or on the target from OCI (`setup-initos-host pull_root`): set `METADATA_REF` and `OBJECTS_REF`. In both cases, check out and register the NixOS closure (already-valid store paths are skipped automatically unless `--force` is passed):
 
 ```sh
 TOOLS=/mnt/initos/opt/initos/bin
-"$TOOLS/setup-initos-host" pull_root "$METADATA_REF" "$OBJECTS_REF" nixos.composefs
-NIX_REMOTE=local "$TOOLS/nix-composefs" checkout --cas /z/composefs \
-  --image nixos.composefs --require-verity --import /nix/store
+CFS_CAS=/nix/var/cfs "$TOOLS/cfs" verify nixos-cfs
+"$TOOLS/nix-cfs" checkout --require-verity nixos-cfs
 nix path-info --store local "$SYSTEM"
 ```
 
-Checkout uses hardlinks: the CAS and target store must be on the same
-filesystem with compatible encryption policies. Otherwise use `nix copy`.
-OCI import verifies the image and objects and registers the closure; it
-does not create a writable root or select it at boot. Continue below
-with either delivery method.
+Checkout uses hardlinks: `/nix/var/cfs` and `/nix/store` must be on the same filesystem with matching `fscrypt` policy. Otherwise use `nix copy`. Import verifies the image and objects and registers the closure; it does not create a writable root or select it at boot. Continue below with either delivery method.
 
 ## Create a writable root once
 
@@ -129,11 +132,13 @@ For example, for a fresh root with matching `root` and `system` account IDs:
 ROOT=/z/c/roots/nixos2
 install -m 0644 /etc/hostname "$ROOT/etc/hostname"
 for file in passwd group; do
-  grep -E '^(root|system):' "/etc/$file" > "$ROOT/etc/$file"
+  grep -E '^(root|system|ui):' "/etc/$file" > "$ROOT/etc/$file"
 done
-(umask 077; grep -E '^(root|system):' /etc/shadow > "$ROOT/etc/shadow")
+(umask 077; grep -E '^(root|system|ui):' /etc/shadow > "$ROOT/etc/shadow")
 mkdir -p "$ROOT/etc/ssh"
 cp -a /etc/ssh/ssh_host_* "$ROOT/etc/ssh/"
+ln -s /z/c/opt/ui "$ROOT/opt/ui"
+ln -s /z/c/opt/remote-unlock "$ROOT/opt/remote-unlock"
 ```
 
 Use these account commands only before first activation. To set a new
@@ -152,7 +157,11 @@ mkdir -p "$LOCAL_UNITS"
 ln -s /dev/null "$LOCAL_UNITS/dhcpcd.service"
 ```
 
-The example root reads operator manifests from `/home/system/etc/mesh-init`
+`system` (1000) owns the desktop. `shell` (2000) can launch application
+compartments. InitOS reserves UID/GID 2900 for `admin` from Android's OEM
+range. Keep these identities distinct from app allocations.
+
+The example root reads operator manifests from `/home/admin/etc/mesh-init`
 and the signed slot defaults. Those operator manifests are shared across roots
 through STATE. Put the Wi-Fi unit there, alongside the other host-local
 mesh-init units. If `resolvconf` manages DNS, have the Wi-Fi setup register

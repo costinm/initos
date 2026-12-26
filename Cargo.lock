@@ -154,7 +154,7 @@ checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
 [[package]]
 name = "cfs-sig"
 version = "0.1.0"
-source = "git+https://github.com/costinm/nix-composefs#8b60bca1aa644e8926a11a20fc60d374b72cf6a6"
+source = "git+https://github.com/costinm/nix-composefs#6098dc445203e428e769ec85d1453995e697c171"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -445,7 +445,7 @@ checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 [[package]]
 name = "fs-verity"
 version = "0.1.0"
-source = "git+https://github.com/costinm/nix-composefs#8b60bca1aa644e8926a11a20fc60d374b72cf6a6"
+source = "git+https://github.com/costinm/nix-composefs#6098dc445203e428e769ec85d1453995e697c171"
 dependencies = [
  "anyhow",
  "composefs-ioctls",
@@ -832,7 +832,7 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 [[package]]
 name = "mnt-rt"
 version = "0.1.0"
-source = "git+https://github.com/costinm/nix-composefs#8b60bca1aa644e8926a11a20fc60d374b72cf6a6"
+source = "git+https://github.com/costinm/nix-composefs#6098dc445203e428e769ec85d1453995e697c171"
 dependencies = [
  "rustix",
 ]

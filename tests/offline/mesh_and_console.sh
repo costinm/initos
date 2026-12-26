@@ -25,16 +25,31 @@ PY
 
 mesh_boot() {
     local work=${WORK} root=${INITOS_ROOT} script unit image executable target service
-    for script in initos-init initos-boot-hook setup-initos-host; do
+    for script in initos-init initos-boot-hook setup-initos-host net-start.sh; do
         bash -n "$root/sidecar/bin/$script"
     done
+    sh -n "$root/sidecar/bin/net-start.sh"
     bash -n "$root/scripts/build.sh"
+    python3 - "$root/sidecar/share/mesh-init/defaults/lmesh.toml" <<'PY'
+from pathlib import Path
+import sys
+import tomllib
+
+data = tomllib.loads(Path(sys.argv[1]).read_text())
+svc = data["Service"]
+env = data["Environment"]
+assert svc["WorkingDirectory"] == "/home/net", svc
+assert svc["User"] == "1006" and svc["Group"] == "1006", svc
+assert "CAP_NET_ADMIN" in svc["AmbientCapabilities"], svc
+assert "CAP_NET_ADMIN" in svc["CapabilityBoundingSet"], svc
+assert env["HOME"] == "/home/net", env
+PY
     unit="$root/sidecar/lib/systemd/system/mesh-init.service"
     grep -q '^ExecStart=/mnt/initos/opt/ssh-mesh/bin/mesh-init$' "$unit"
-    grep -q '^AssertPathExists=!/home/system/etc/mesh-init/initos-console.toml$' "$unit"
+    ! grep -q '/home/system/' "$unit"
     ! grep -Eq '^(ExecStartPre=|Environment=(MESH_INIT_SEED|MESH_INIT_DIR|MESH_RUN_BASE|MESH_INIT_SOCK)=)' "$unit"
     test "$(find "$root/sidecar/lib/systemd/system" -name '*.service' | wc -l)" = 1
-    grep -q '^Environment=HOME=/home/system$' "$unit"
+    grep -q '^Environment=HOME=/home/admin$' "$unit"
     grep -q '^Environment=MESH_INIT_FALLBACK_DIR=/mnt/initos/opt/initos/share/mesh-init/defaults$' "$unit"
 
     image="$work/image"
@@ -118,7 +133,7 @@ SH
         "$work/image/opt/ssh-mesh/share/mesh-init/fallback/ssh-mesh.toml"
     grep -q '^ExecStart = "/upstream/unchanged"$' \
         "$work/image/opt/ssh-mesh/share/mesh-init/defaults/ssh-mesh.toml"
-    [[ ! -e "$work/image/home/system/etc/mesh-init" ]]
+    [[ ! -e "$work/image/home/admin/etc/mesh-init" ]]
 }
 
 SUITE_ARGS=("$@")

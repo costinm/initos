@@ -47,9 +47,9 @@ link_opengl_driver() {
 rc=0
 link_opengl_driver || rc=1
 [ ! -d /mnt/modules ] || mount_gpu || rc=1
-if [ -f /z/c/home/system/etc/rc.local ]; then
+if [ -f /z/c/home/root/etc/rc.local ]; then
     # best-effort host hook (classic rc.local semantics): failures are
     # logged but never mask the slot-shadow result.
-    sh /z/c/home/system/etc/rc.local || echo "initos-boot-hook: rc.local reported failure" >&2
+    sh /z/c/home/root/etc/rc.local || echo "initos-boot-hook: rc.local reported failure" >&2
 fi
 exit "$rc"

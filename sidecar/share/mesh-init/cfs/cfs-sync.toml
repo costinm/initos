@@ -1,0 +1,27 @@
+# Optional read-only composefs CAS sync server (socket-activated over UDS via mesh-init).
+# For remote access over ssh-mesh (port 15022), prefer cfs.toml + ssh.exec triggers instead.
+[Service]
+ExecStart = "/opt/cfs/bin/cfs serve"
+WorkingDirectory = "/nix/var/cfs"
+User = "cfs"
+Group = "cfs"
+Restart = "no"
+NoNewPrivileges = true
+CapabilityBoundingSet = []
+ProtectSystem = "strict"
+ProtectHome = "true"
+PrivateTmp = true
+PrivateDevices = true
+PrivateNetwork = true
+
+[Resources]
+MemoryMax = "128M"
+
+[Socket]
+Accept = true
+SocketMode = 0o666
+
+[[Socket.Listen]]
+Type = "stream"
+Address = "/run/mesh/cfs-sync/sync.sock"
+Name = "cfs-sync-uds"

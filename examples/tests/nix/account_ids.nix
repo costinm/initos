@@ -10,17 +10,15 @@ let
   };
   users = evaluated.config.users.users;
   groups = evaluated.config.users.groups;
-  names = [ "system" "ui" "build" "net" "llama" "browser" "dev" ];
+  names = [ "system" "shell" "admin" "build" "net" "llama" "browser" "dev" ];
   ids = map (name: users.${name}.uid) names;
 in
 assert builtins.length ids == builtins.length (evaluated.lib.unique ids);
 assert users.system.uid == 1000 && users.system.group == "system";
-assert users.ui.uid == 1001 && users.ui.group == "ui";
-assert groups.ui.gid == 1001 && users.ui.home == "/home/ui" && users.ui.createHome;
-assert builtins.all (group: builtins.elem group users.ui.extraGroups
-  && builtins.elem group users.system.extraGroups) [ "video" "audio" "input" "render" ];
-assert !(builtins.elem "wheel" users.ui.extraGroups);
-assert !(builtins.elem "networkmanager" users.ui.extraGroups);
+assert users.admin.uid == 2900 && groups.admin.gid == 2900;
+assert users.shell.uid == 2000 && groups.shell.gid == 2000;
+assert builtins.all (group: builtins.elem group users.system.extraGroups) [ "video" "audio" "input" "render" ];
+assert builtins.all (user: !(builtins.elem "wheel" user.extraGroups)) [ users.system users.admin users.shell ];
 assert users.build.uid == 1005 && users.build.group == "build";
 assert users.net.uid == 1006 && users.net.group == "net";
 assert users.llama.uid == 1007 && users.llama.group == "llama";

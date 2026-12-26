@@ -78,7 +78,7 @@ jobs:
       - name: Push GPU kernel artifacts image
         run: |
           owner_lc=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          kernel_image=$(nix build .#docker-kernel-artifacts-gpu-image --no-link --print-out-paths)
+          kernel_image=$(nix build ./linux#docker-kernel-artifacts-gpu-image --no-link --print-out-paths)
           docker load < "$kernel_image"
           docker tag initos-kernel-artifacts:latest-gpu \
             "ghcr.io/${owner_lc}/initos-kernel-artifacts:latest-gpu"

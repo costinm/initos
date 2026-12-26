@@ -13,14 +13,14 @@ fn under(root: &Path, path: &str) -> PathBuf {
 }
 
 pub(super) fn prepare(root: &Path) -> io::Result<()> {
-    prepare_with(root, |path| {
-        std::os::unix::fs::chown(path, Some(150), Some(150))
+    prepare_with(root, |path, id| {
+        std::os::unix::fs::chown(path, Some(id), Some(id))
     })
 }
 
-fn prepare_with(root: &Path, own_logs: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
-    reject_console_collision(&under(root, "/home/system/etc/mesh-init"))?;
-    env::set_var("HOME", "/home/system");
+fn prepare_with(root: &Path, own: impl Fn(&Path, u32) -> io::Result<()>) -> io::Result<()> {
+    reject_console_collision(&under(root, "/home/admin/etc/mesh-init"))?;
+    env::set_var("HOME", "/home/admin");
     env::set_var("PATH", "/opt/ssh-mesh/bin:/opt/initos/bin:/opt/dmesh/bin:/opt/busybox/bin:/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
     env::set_var(
         "MESH_SCHEMA_DIR",
@@ -41,11 +41,21 @@ fn prepare_with(root: &Path, own_logs: impl FnOnce(&Path) -> io::Result<()>) -> 
     for path in [
         &under(root, LOGS),
         &under(root, "/run/mesh"),
-        &under(root, "/home/lmesh/log"),
     ] {
         fs::create_dir_all(path)?;
     }
-    own_logs(&under(root, LOGS))?;
+    own(&under(root, LOGS), 150)?;
+    // Do not chown existing service-controlled entries or follow a symlink.
+    for relative in ["/home/net", "/home/net/log"] {
+        use std::os::unix::fs::DirBuilderExt;
+        let path = under(root, relative);
+        match fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => own(&path, 1006)?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists
+                && path.symlink_metadata()?.is_dir() => {}
+            Err(e) => return Err(e),
+        }
+    }
     for name in ["ssh-mesh.toml", "lmesh.toml", "init-host-hook.toml"] {
         if !under(root, DEFAULTS).join(name).is_file() {
             return Err(io::Error::new(
@@ -115,7 +125,7 @@ mod tests {
         for name in ["ssh-mesh.toml", "lmesh.toml", "init-host-hook.toml"] {
             fs::write(defaults.join(name), "signed").unwrap();
         }
-        let config = under(dir.path(), "/home/system/etc/mesh-init");
+        let config = under(dir.path(), "/home/admin/etc/mesh-init");
         fs::create_dir_all(&config).unwrap();
         fs::write(config.join("ssh-mesh.toml"), "operator").unwrap();
         std::os::unix::fs::symlink("/missing", config.join("lmesh.toml")).unwrap();
@@ -125,11 +135,12 @@ mod tests {
         env::set_var("MESH_INIT_DEFAULTS_DIR", "/wrong-defaults-dir");
         env::set_var("MESH_LOG_DIR", "/wrong-log-dir");
         env::set_var("MESH_INIT_FALLBACK_DIR", "/wrong-defaults");
-        prepare_with(dir.path(), |path| {
-            assert_eq!(path, under(dir.path(), LOGS));
+        prepare_with(dir.path(), |path, id| {
+            assert_eq!(id, if path == under(dir.path(), LOGS) { 150 } else { 1006 });
             Ok(())
         }).unwrap();
-        assert_eq!(env::var("HOME").unwrap(), "/home/system");
+        assert!(under(dir.path(), "/home/net/log").is_dir());
+        assert_eq!(env::var("HOME").unwrap(), "/home/admin");
         assert!(env::var_os("MESH_INIT_DIR").is_none());
         assert!(env::var_os("MESH_HOME").is_none());
         assert!(env::var_os("MESH_HOME_BASE").is_none());
@@ -140,7 +151,7 @@ mod tests {
         assert_eq!(fs::read_link(config.join("lmesh.toml")).unwrap(), Path::new("/missing"));
         assert_eq!(fs::read_dir(&config).unwrap().count(), 2);
         fs::remove_dir_all(&config).unwrap();
-        prepare_with(dir.path(), |_| Ok(())).unwrap();
+        prepare_with(dir.path(), |_, _| Ok(())).unwrap();
         assert!(!config.exists());
     }
 }

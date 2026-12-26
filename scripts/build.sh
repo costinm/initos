@@ -144,8 +144,8 @@ _stage_composefs_tools() {
     ln -sf cfsctl "${dest}/mkcomposefs"
 }
 
-# The pinned input builds OpenSSL-free static musl binaries (nix-cfs, cfs-sync,
-# and optional cfs-oci; or legacy nix-composefs + composefs-sync).
+# The pinned input builds OpenSSL-free static musl binaries (cfs, nix-cfs,
+# and optional cfs-oci; or older nix-cfs + cfs-sync / legacy nix-composefs + composefs-sync).
 # Explicit paths let the Nix or local signer stage them without nested nix builds.
 _stage_nix_composefs() {
     local dest="${1:?Usage: _stage_nix_composefs <bin-dir>}"
@@ -156,7 +156,12 @@ _stage_nix_composefs() {
         echo "ERROR: set NIX_COMPOSEFS_PKG" >&2
         return 1
     fi
-    if [ -x "${output}/bin/nix-cfs" ] && [ -x "${output}/bin/cfs-sync" ]; then
+    if [ -x "${output}/bin/cfs" ] && [ -x "${output}/bin/nix-cfs" ]; then
+        tools=(cfs nix-cfs)
+        if [ -x "${output}/bin/cfs-oci" ]; then
+            tools+=(cfs-oci)
+        fi
+    elif [ -x "${output}/bin/nix-cfs" ] && [ -x "${output}/bin/cfs-sync" ]; then
         tools=(nix-cfs cfs-sync)
         if [ -x "${output}/bin/cfs-oci" ]; then
             tools+=(cfs-oci)
@@ -372,7 +377,8 @@ build_bin() {
 }
 
 deps() {
-    bash "${src}/scripts/setup-dev.sh" "$@"
+    echo "Activate initos-dev (nix build path:devenv#initos-dev -o ~/opt/initos-dev && . ~/opt/initos-dev/bin/activate)" >&2
+    exit 2
 }
 
 # Remove incremental packaging outputs only; retain signed releases and caches.

@@ -1,6 +1,6 @@
 # Shared InitOS NixOS root; provision hostname and SSH keys per host.
 # Edit accounts here; install desktop/apps from remote-unlock (#hostui).
-# Local init/rc.local hooks: /z/c/home/system/etc.
+# Local init/rc.local hooks: /z/c/home/root/etc.
 
 { config, lib, pkgs, ... }:
 
@@ -44,7 +44,7 @@ in
   # Bound Nix memory use on small, swapless hosts.
   systemd.services.nix-daemon.serviceConfig.MemoryMax = "1G";
   nixpkgs.config.allowUnfree = true;
-  nix.settings.trusted-users = [ "root" "system" ];
+  nix.settings.trusted-users = [ "root" ];
 
   # This is a host root, not a NixOS container.
   boot.isContainer = false;
@@ -159,7 +159,8 @@ in
   users.groups = {
     ssh-mesh.gid = 150;
     system.gid = 1000;
-    ui.gid = 1001;
+    shell.gid = 2000;
+    admin.gid = 2900;
     build.gid = 1005;
     net.gid = 1006;
     llama.gid = 1007;
@@ -185,21 +186,14 @@ in
         # Keep the early runtime mount available across SSH/console logouts.
         linger = true;
         # Unprivileged labwc uses direct DRM/input access, not seatd.
-        extraGroups = [ "wheel" "networkmanager" ] ++ desktopGroups;
+        extraGroups = [ "networkmanager" ] ++ desktopGroups;
 
         packages = with pkgs; [
           tree
         ];
       };
-      # Optional desktop identity; system remains the main/console account.
-      ui = {
-        isNormalUser = true;
-        uid = 1001;
-        group = "ui";
-        home = "/home/ui";
-        createHome = true;
-        extraGroups = desktopGroups;
-      };
+      shell = { isNormalUser = true; uid = 2000; group = "shell"; };
+      admin = { isNormalUser = true; uid = 2900; group = "admin"; };
       # These homes come from STATE; activation must not take ownership of them.
       build = { isNormalUser = true; uid = 1005; group = "build"; createHome = false; };
       net = { isNormalUser = true; uid = 1006; group = "net"; createHome = false; };

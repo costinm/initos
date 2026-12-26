@@ -80,7 +80,8 @@ dbpath.write_text(json.dumps(db))
 
             fresh = {"passwd": {}, "group": {}}
             generated, operations = run(fresh, True)
-            for name, number in (("system", 1000), ("build", 1005), ("restic", 2000)):
+            for name, number in (("system", 1000), ("build", 1005), ("shell", 2000),
+                                 ("admin", 2900), ("restic", 2901)):
                 self.assertEqual(generated["passwd"][name].split(":")[2:4], [str(number)] * 2)
                 self.assertEqual(generated["group"][name].split(":")[2], str(number))
             self.assertEqual(generated["group"]["users"].split(":")[2], "100")
@@ -88,7 +89,7 @@ dbpath.write_text(json.dumps(db))
             self.assertNotIn("chown", operations)
             _, operations = run(generated, True)
             self.assertEqual(operations, "")
-            self.assertEqual(sudoers.read_text().count("system ALL=NOPASSWD: ALL"), 1)
+            self.assertEqual(sudoers.read_text(), "")
             for kind, name, record in (
                 ("passwd", "other", "other:x:1000:1000::/:/bin/sh"),
                 ("passwd", "build", "build:x:109999:109999::/:/bin/sh"),

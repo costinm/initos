@@ -65,14 +65,14 @@ manual use from the dev shell only.
 ### 2. STATE (`/z`)
 
 - Mount STATE at `/z`; warn (do not repair) if `encrypt`/`verity` are missing.
-- Publish the boot slot: write `/z/initos/.current`, `/z/initos/.next`, and the
-  `/z/initos/next` symlink from the firmware slot id.
+- Ensure `/z/initos/<next>` exists from the firmware slot id (`101` or `102`),
+  without writing ephemeral state files or symlinks under `/z/initos`.
 - Prepare the boot CAS: enable fs-verity on new objects under
   `/z/initos/boot-cfs/objects`, tracked by `/z/initos/boot-cfs/.verity-ready`.
 - Unlock `/z/c` (fscrypt): TPM2 unseal first, then console password
   (30 s budget, 3 attempts) decrypting `/z/initos/c.age`; fresh provisioning
   writes `c.age` and seals the TPM. Unlock creates
-  `/z/c/home/root`, `/z/c/home/system/etc`, `/z/c/mnt`.
+  `/z/c/home/root/etc`, `/z/c/home/admin/etc/mesh-init`, `/z/c/home/system/etc`, `/z/c/mnt`.
 - Unlock failure with `/z/initos/c.age` present enters verified locked-state
   rescue (sidecar recovery); without it, boot fails — the verified initrd
   retries provisioning on reboot.
@@ -114,9 +114,9 @@ signature fails closed under Secure Boot.
 | `initos.erofs` (sidecar) | `/mnt/initos`; each `/mnt/initos/opt/<pkg>` bound to `/opt/<pkg>` when the distro lacks it (NixOS roots skip) |
 | `INITOS_IMG` when a distro root won | staged read-only at `/mnt/<stem>` |
 
-`/z/composefs/images/refs/*.composefs` (+ `/z/composefs/objects`) are mounted
-best-effort at `/mnt/<stem>`. `/z/c/opt` binds at `/opt` only when the root's
-`/opt` is a real empty directory. Firmware/modules binds to rootfs
+`/z/c/opt` binds at `/opt` only when the root's `/opt` is a real empty directory.
+Additional CAS images under `/nix/var/cfs/images/refs/` are mounted post-boot in
+userspace (`cfs mount` / `cfs-mount@.service`). Firmware/modules binds to rootfs
 `/lib/firmware`, `/lib/modules` only when those exist.
 
 ### 6. Binds, system filesystems, handoff prep
@@ -126,7 +126,9 @@ best-effort at `/mnt/<stem>`. `/z/c/opt` binds at `/opt` only when the root's
   `/z/c/nix`->`/nix` (missing target mountpoints created).
 - Mounted in the new root: `proc`, `sys`, `efivars` (best-effort), `dev`,
   `dev/pts`, `dev/shm`, `run`, `sys/fs/cgroup`, `tmp`.
-- `/sysroot/run/initos/boot_key` written (recovery key for `initos-login`).
+- `/sysroot/run/initos/boot_key` written (recovery key for `initos-login`), plus
+  `/sysroot/run/initos/{current,next,current-esp,next-esp,current-bootnum,next-bootnum}`
+  and `/sysroot/run/initos/verified` (when Secure Boot is enforced).
 - `/sysroot/run/current-system` and `booted-system` symlinked to
   `/nix/var/nix/profiles/system` when it resolves inside the root (no NixOS
   activation runs).
@@ -146,7 +148,7 @@ to `/`, frees the old initramfs, then execs with the stripped environment.
   becomes `/`; execs `/opt/initos/bin/initos-login` (from the sidecar, which
   reads `/z/initos/c.age`), `--recovery-shell` when booted with `r`.
 - **mesh-init**: execs `/opt/ssh-mesh/bin/mesh-init` from the sidecar; refuses
-  a legacy `/home/system/etc/mesh-init/initos-console.toml`, requires signed
+  a legacy `/home/admin/etc/mesh-init/initos-console.toml`, requires signed
   defaults `/opt/initos/share/mesh-init/defaults/{ssh-mesh,lmesh,init-host-hook}.toml`.
 - **Development emergency shell** (Secure Boot disabled only, on boot
   failure): `/opt/busybox/bin/sh` (dev-initrd BusyBox) ->

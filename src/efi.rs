@@ -11,7 +11,15 @@ use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::Path;
 
-pub use cfs_sig::verify::DbCert;
+pub use cfs_sig::verify::X509Cert as DbCert;
+
+/// UEFI `db` variable GUID (`EFI_IMAGE_SECURITY_DATABASE_GUID`).
+pub const EFI_IMAGE_SECURITY_DB_GUID: &str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f";
+/// UEFI `EFI_CERT_X509_GUID` identifying X.509 DER certificates inside ESL lists.
+pub const EFI_CERT_X509_GUID: [u8; 16] = [
+    0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a, 0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b, 0xf0,
+    0x72,
+];
 
 /// EFI global variable GUID.
 const EFI_GLOBAL_GUID: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
@@ -246,16 +254,6 @@ pub fn extract_boot_device_info(base_path: &str) -> io::Result<Option<BootDevice
     Ok(None)
 }
 
-fn log_skipped_esl_certs(report: cfs_sig::verify::EslParseReport) -> Vec<DbCert> {
-    for skipped in &report.skipped {
-        eprintln!(
-            "initos: efi: skipping unparseable X.509 cert in ESL at offset {}: {}",
-            skipped.offset, skipped.error
-        );
-    }
-    report.certs
-}
-
 /// Parse an EFI Signature List and extract X.509 certificates.
 ///
 /// ESL binary format:
@@ -270,23 +268,94 @@ fn log_skipped_esl_certs(report: cfs_sig::verify::EslParseReport) -> Vec<DbCert>
 ///   [SignatureSize - 16 bytes] DER X.509 certificate
 /// ```
 pub fn parse_esl(data: &[u8]) -> io::Result<Vec<DbCert>> {
-    cfs_sig::verify::parse_esl_certs_with_diagnostics(data)
-        .map(log_skipped_esl_certs)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    let mut certs = Vec::new();
+    let mut offset = 0usize;
+
+    while offset + 28 <= data.len() {
+        let sig_type = &data[offset..offset + 16];
+        let list_size =
+            u32::from_le_bytes(data[offset + 16..offset + 20].try_into().unwrap()) as usize;
+        let header_size =
+            u32::from_le_bytes(data[offset + 20..offset + 24].try_into().unwrap()) as usize;
+        let sig_size =
+            u32::from_le_bytes(data[offset + 24..offset + 28].try_into().unwrap()) as usize;
+
+        if list_size == 0 {
+            break;
+        }
+        if list_size < 28 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "malformed ESL: signature list at offset {offset} smaller than 28-byte header (size={list_size})"
+                ),
+            ));
+        }
+        let sigs_end = offset.checked_add(list_size).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed ESL: signature list size overflow",
+            )
+        })?;
+        if sigs_end > data.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "malformed ESL: signature list at offset {offset} extends past buffer size {}",
+                    data.len()
+                ),
+            ));
+        }
+
+        if sig_type != EFI_CERT_X509_GUID {
+            offset = sigs_end;
+            continue;
+        }
+
+        let sigs_start = offset
+            .checked_add(28)
+            .and_then(|v| v.checked_add(header_size))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "malformed ESL: signature header size overflow",
+                )
+            })?;
+        if sig_size < 16 || sigs_start > sigs_end {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "malformed ESL: invalid X.509 list at offset {offset} header_size={header_size} sig_size={sig_size}"
+                ),
+            ));
+        }
+
+        let mut sig_off = sigs_start;
+        while let Some(next_off) = sig_off.checked_add(sig_size) {
+            if next_off > sigs_end {
+                break;
+            }
+            let der = &data[sig_off + 16..next_off];
+            match cfs_sig::verify::parse_x509_der(der) {
+                Ok(cert) => certs.push(cert),
+                Err(e) => eprintln!(
+                    "initos: efi: skipping unparseable X.509 cert in ESL at offset {}: {}",
+                    sig_off, e
+                ),
+            }
+            sig_off = next_off;
+        }
+        offset = sigs_end;
+    }
+
+    Ok(certs)
 }
 
 /// Read db (Signature Database) EFI variable. Returns parsed certificates.
 pub fn read_db(base_path: &str) -> io::Result<Vec<DbCert>> {
-    cfs_sig::verify::read_efi_db_with_diagnostics(Some(Path::new(base_path)))
-        .map(log_skipped_esl_certs)
-        .map_err(|e| {
-            let kind = e
-                .chain()
-                .find_map(|c| c.downcast_ref::<io::Error>())
-                .map(|io| io.kind())
-                .unwrap_or(io::ErrorKind::InvalidData);
-            io::Error::new(kind, format!("{e:#}"))
-        })
+    let db_path = Path::new(base_path).join(format!("db-{EFI_IMAGE_SECURITY_DB_GUID}"));
+    let payload = read_efi_var_file(&db_path)?;
+    parse_esl(&payload)
 }
 
 /// Read and display all EFI info. Returns formatted output string.
@@ -321,7 +390,6 @@ pub fn read_efi_info(base_path: &str) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cfs_sig::verify::EFI_CERT_X509_GUID;
     use std::path::PathBuf;
 
     fn test_data_dir() -> PathBuf {

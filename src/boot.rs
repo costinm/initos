@@ -5,7 +5,7 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::thread;
@@ -27,51 +27,83 @@ mod boot_mesh;
 #[path = "boot_handoff.rs"]
 pub(crate) mod boot_handoff;
 
-/// Firmware's detected partition is authoritative; STATE paths are not.
-fn publish_next_slot(state: &Path, partition: Option<u32>) -> io::Result<()> {
+/// Ensure `/z/initos/<next>` exists without writing ephemeral links to `/z/initos`.
+fn ensure_next_slot_dir(state: &Path, partition: Option<u32>) -> io::Result<()> {
     let base = state.join("initos");
-    let (current, next) = match partition {
-        Some(101) => ("101", "102"),
-        Some(102) => ("102", "101"),
+    let next = match partition {
+        Some(101) => "102",
+        Some(102) => "101",
         _ => return Ok(()),
     };
-    for (name, value) in [(".current", current), (".next", next)] {
-        let destination = base.join(name);
-        if fs::symlink_metadata(&destination).is_ok_and(|metadata| metadata.is_file())
-            && fs::read(&destination).ok().as_deref() == Some(value.as_bytes())
-        {
-            continue;
-        }
-        let temporary = base.join(format!("{}.boot", name));
-        match fs::remove_file(&temporary) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?
-            .write_all(value.as_bytes())?;
-        fs::rename(temporary, destination)?;
-    }
-    if fs::read_link(base.join("next")).ok().as_deref() == Some(Path::new(next)) {
+    if !base.is_dir() {
         return Ok(());
     }
-    let temporary = base.join(".next-boot");
-    // Never remove a directory or recursively clean STATE.
-    match fs::remove_file(&temporary) {
+    let next_dir = base.join(next);
+    if fs::symlink_metadata(&next_dir).is_err() {
+        fs::create_dir(&next_dir)?;
+    }
+    Ok(())
+}
+
+fn publish_runtime_symlink(dir: &Path, name: &str, target: &Path) {
+    let link = dir.join(name);
+    match fs::remove_file(&link) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+        Err(e) => {
+            eprintln!("initos: could not clear {}: {e}", link.display());
+            return;
+        }
     }
-    std::os::unix::fs::symlink(next, &temporary)?;
-    fs::rename(&temporary, base.join("next"))
+    if let Err(err) = std::os::unix::fs::symlink(target, &link) {
+        eprintln!("initos: could not link {} -> {}: {err}", link.display(), target.display());
+    }
+}
+
+fn publish_boot_links(
+    root: &Path,
+    partition: Option<u32>,
+    boot_partition: Option<&Path>,
+    verified: bool,
+) {
+    let dir = root.join("run/initos");
+    if let Err(err) = fs::create_dir_all(&dir) {
+        eprintln!("initos: could not create {}: {err}", dir.display());
+        return;
+    }
+    if verified {
+        if let Err(err) = fs::write(dir.join("verified"), b"1\n") {
+            eprintln!("initos: could not write verified: {err}");
+        }
+    }
+    let Some((cur, next)) = (match partition {
+        Some(101) => Some((101u32, 102u32)),
+        Some(102) => Some((102u32, 101u32)),
+        _ => None,
+    }) else {
+        return;
+    };
+    publish_runtime_symlink(&dir, "current", Path::new(&format!("/z/initos/{cur}")));
+    publish_runtime_symlink(&dir, "next", Path::new(&format!("/z/initos/{next}")));
+    for (name, val) in [
+        ("current-bootnum", format!("0{cur}\n")),
+        ("next-bootnum", format!("0{next}\n")),
+    ] {
+        if let Err(err) = fs::write(dir.join(name), val.as_bytes()) {
+            eprintln!("initos: could not write {name}: {err}");
+        }
+    }
+    if let Some(esp) = boot_partition {
+        if let Some(prefix) = esp.to_string_lossy().strip_suffix(&cur.to_string()) {
+            publish_runtime_symlink(&dir, "current-esp", esp);
+            publish_runtime_symlink(&dir, "next-esp", Path::new(&format!("{prefix}{next}")));
+        }
+    }
 }
 
 // Update hints must never make an otherwise bootable root unavailable.
-fn publish_next_slot_best_effort(state: &Path, partition: Option<u32>) {
-    if let Err(e) = publish_next_slot(state, partition) {
+fn ensure_next_slot_dir_best_effort(state: &Path, partition: Option<u32>) {
+    if let Err(e) = ensure_next_slot_dir(state, partition) {
         eprintln!("initos: {}", e);
     }
 }
@@ -257,78 +289,6 @@ fn stage_root_image(
     }
 }
 
-/// Best-effort: mount any signed composefs image from the OS store's refs
-/// (/z/composefs/images/refs/*.composefs) read-only at /mnt/<stem>. The OS
-/// store is provisioned and signed externally at image-staging time (for
-/// example by distro helpers); boot never mutates it. Non-fatal: a missing, unverified or
-/// unmountable image only warns. Images already exposed by stage_root_image
-/// (same stem) are skipped.
-fn mount_os_store_images(
-    state_mount: &str,
-    root_mount: &str,
-    verified_boot: bool,
-    pub_key: &str,
-) {
-    let refs = Path::new(state_mount).join("composefs/images/refs");
-    let Ok(entries) = fs::read_dir(&refs) else {
-        return; // no OS store on this host - nothing to mount
-    };
-    let objects = Path::new(state_mount).join("composefs/objects");
-    if !objects.is_dir() {
-        eprintln!(
-            "initos: OS store has no objects dir ({}) - skipping image mounts",
-            objects.display()
-        );
-        return;
-    }
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let Some(stem) = name.strip_suffix(".composefs") else {
-            continue; // signature sidecars live next to the images
-        };
-        if !valid_mnt_stem(stem) {
-            eprintln!(
-                "initos: OS store image {} has invalid stem {:?} - skipping",
-                name, stem
-            );
-            continue;
-        }
-        let image = entry.path();
-        let image_str = match image.to_str() {
-            Some(s) => s.to_string(),
-            None => continue,
-        };
-        let target = format!("{}/mnt/{}", root_mount, stem);
-        if Path::new(&target).symlink_metadata().is_ok() {
-            continue; // already staged under this name
-        }
-        let res = (|| -> Result<(), Box<dyn std::error::Error>> {
-            let image_file = verify_image_trusted_open(&image_str, pub_key, verified_boot)
-                .map_err(|e| format!("not verified: {}", e))?;
-            crate::mount::mount_composefs_file(
-                image_file,
-                stem,
-                &objects,
-                &target,
-                verified_boot,
-                true,
-                None,
-            )?;
-            Ok(())
-        })();
-        match res {
-            Ok(()) => eprintln!(
-                "initos: mounted OS store image {} at {} (best effort)",
-                name, target
-            ),
-            Err(e) => eprintln!(
-                "initos: OS store image {} not mounted ({}): {}",
-                name, target, e
-            ),
-        }
-    }
-}
-
 /// Mount verified images, preserve host images under /mnt, and switch_root.
 pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
     boot_log::enable();
@@ -463,7 +423,7 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("initos: cannot pin mounted STATE for failure diagnostics: {e}");
         }
         eprintln!("initos: mounted data device at {}", state_mount);
-        publish_next_slot_best_effort(Path::new(state_mount), boot_partition_id);
+        ensure_next_slot_dir_best_effort(Path::new(state_mount), boot_partition_id);
         // Copy-installed CAS objects need preparation before the first
         // verity=require mount, not a later OS oneshot.
         // A failed auxiliary-store preparation warns; mounts still enforce
@@ -498,7 +458,13 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 // Only this failure admits rescue. Never turn a later signature
                 // failure into execution of the image that failed verification.
-                return boot_locked_state_rescue(state_mount, boot_partition_id, &pub_key, boot_key);
+                return boot_locked_state_rescue(
+                    state_mount,
+                    boot_partition_id,
+                    boot_partition.as_deref(),
+                    &pub_key,
+                    boot_key,
+                );
             }
             return Err(format!(
                 "STATE unlock failed ({}) with no /z/initos/c.age: fresh provisioning did not complete; the rescue console only authenticates with the published recovery key, so rebooting is the only path and the verified initrd retries provisioning",
@@ -534,6 +500,7 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
             return boot_signed_sidecar(
                 state_mount,
                 boot_partition_id,
+                boot_partition.as_deref(),
                 selected_root == Some(root_menu::Selection::Recovery),
                 verified_boot,
                 &pub_key,
@@ -612,10 +579,15 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
             boot_partition_id,
             &pub_key,
         );
-        mount_os_store_images(state_mount, root_mount, verified_boot, &pub_key);
         bind_encrypted_state_paths(state_mount, root_mount);
         mount_system_filesystems(root_mount).map_err(|e| format!("system filesystems: {}", e))?;
         save_boot_key(root_mount, boot_key);
+        publish_boot_links(
+            Path::new(root_mount),
+            boot_partition_id,
+            boot_partition.as_deref(),
+            verified_boot,
+        );
         if let Err(e) = boot_handoff::shared_nix_links(Path::new(root_mount)) {
             eprintln!("initos: shared Nix runtime links incomplete (continuing): {e}");
         }
@@ -716,15 +688,25 @@ fn save_boot_key(root: &str, key: Option<u8>) {
 fn boot_locked_state_rescue(
     state_mount: &str,
     boot_partition_id: Option<u32>,
+    boot_partition: Option<&Path>,
     pub_key: &str,
     boot_key: Option<u8>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    boot_signed_sidecar(state_mount, boot_partition_id, true, true, pub_key, boot_key)
+    boot_signed_sidecar(
+        state_mount,
+        boot_partition_id,
+        boot_partition,
+        true,
+        true,
+        pub_key,
+        boot_key,
+    )
 }
 
 fn boot_signed_sidecar(
     state_mount: &str,
     boot_partition_id: Option<u32>,
+    boot_partition: Option<&Path>,
     recovery: bool,
     verified_boot: bool,
     pub_key: &str,
@@ -733,6 +715,7 @@ fn boot_signed_sidecar(
     boot_signed_sidecar_at(
         state_mount,
         boot_partition_id,
+        boot_partition,
         recovery,
         verified_boot,
         "/sysroot",
@@ -741,9 +724,11 @@ fn boot_signed_sidecar(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn boot_signed_sidecar_at(
     state_mount: &str,
     boot_partition_id: Option<u32>,
+    boot_partition: Option<&Path>,
     recovery: bool,
     verified_boot: bool,
     root: &str,
@@ -758,6 +743,7 @@ fn boot_signed_sidecar_at(
     crate::mount::bind_mount(state_mount, &format!("{root}/z"))?;
     mount_system_filesystems(root)?;
     save_boot_key(root, boot_key);
+    publish_boot_links(Path::new(root), boot_partition_id, boot_partition, verified_boot);
     // Recovery never depends on persistent home, even when STATE unlocked.
     if recovery || !crate::state::c_is_unlocked(&Path::new(state_mount).join("c")) {
         mount_fs_in_root(root, "tmpfs", "home", "tmpfs")?;
@@ -1361,7 +1347,7 @@ fn select_init(
     for relative in slot_init
         .as_deref()
         .into_iter()
-        .chain(std::iter::once("c/home/system/etc/init"))
+        .chain(std::iter::once("c/home/root/etc/init"))
     {
         let encrypted_init = Path::new(state_mount).join(relative);
         if encrypted_init.is_file() {
@@ -1972,7 +1958,7 @@ fn check_partitioned_image(
     if let Some(part_path) = partitioned_image_path(orig_path, part_id) {
         let mut sig_exists = false;
 
-        let sig_path1 = cfs_sig::verify::sidecar_path_for(&part_path, ".sig");
+        let sig_path1 = crate::verify::detached_sig_path(&part_path, ".sig");
         if sig_path1.exists() {
             sig_exists = true;
         } else if let Some(parent) = part_path.parent() {
@@ -2069,14 +2055,12 @@ pub fn verify_image_trusted_open(
     } else if verified_boot {
         eprintln!("initos: verifying image {} with UEFI db", img);
     }
-    let file = cfs_sig::verify::open_and_verify(
+    let file = crate::verify::open_and_verify_boot_image(
         Path::new(img),
         key,
         verified_boot,
-        Some(Path::new(&efi_base_path)),
-        |f| crate::verity::measure_or_enable_verity_sha256(f),
-    )
-    .map_err(|e| -> Box<dyn std::error::Error> { format!("{e:#}").into() })?;
+        &efi_base_path,
+    )?;
     if key.is_some() {
         eprintln!("initos: image signature verified OK");
     } else if verified_boot {
@@ -2118,46 +2102,52 @@ mod tests {
     }
 
     #[test]
-    fn missing_next_slot_is_nonfatal() {
+    fn ensure_next_slot_dir_creates_inactive_slot_only() {
         let dir = tempdir().unwrap();
-        publish_next_slot(dir.path(), None).unwrap();
-        publish_next_slot(dir.path(), Some(103)).unwrap();
+        ensure_next_slot_dir(dir.path(), Some(101)).unwrap();
         assert!(!dir.path().join("initos").exists());
-        publish_next_slot_best_effort(dir.path(), Some(101));
-        let next = dir.path().join("initos/next");
-        fs::create_dir_all(&next).unwrap();
-        publish_next_slot_best_effort(dir.path(), Some(102));
-        assert!(next.is_dir());
-    }
 
-    #[test]
-    fn next_slot_tracks_firmware_partition_and_unchanged_is_noop() {
-        use std::os::unix::fs::MetadataExt;
-        let dir = tempdir().unwrap();
         let base = dir.path().join("initos");
         fs::create_dir(&base).unwrap();
         for (active, next) in [(101, "102"), (102, "101")] {
-            publish_next_slot(dir.path(), Some(active)).unwrap();
-            assert_eq!(
-                fs::read_to_string(base.join(".current")).unwrap(),
-                active.to_string()
-            );
-            assert_eq!(fs::read_to_string(base.join(".next")).unwrap(), next);
-            assert_eq!(fs::read_link(base.join("next")).unwrap(), Path::new(next));
-            for name in [".current", ".next", "next"] {
-                let before = fs::symlink_metadata(base.join(name)).unwrap();
-                for partition in [Some(active), None, Some(0), Some(103)] {
-                    publish_next_slot(dir.path(), partition).unwrap();
-                }
-                let after = fs::symlink_metadata(base.join(name)).unwrap();
-                assert_eq!(before.ino(), after.ino());
-                assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+            ensure_next_slot_dir(dir.path(), Some(active)).unwrap();
+            ensure_next_slot_dir(dir.path(), Some(active)).unwrap();
+            assert!(base.join(next).is_dir());
+            for name in [".current", ".next", "current", "next"] {
+                assert!(!base.join(name).exists());
             }
         }
-        fs::remove_file(base.join("next")).unwrap();
-        fs::create_dir(base.join("next")).unwrap();
-        assert!(publish_next_slot(dir.path(), Some(101)).is_err());
-        assert!(base.join("next").is_dir());
+        ensure_next_slot_dir(dir.path(), None).unwrap();
+        ensure_next_slot_dir(dir.path(), Some(103)).unwrap();
+    }
+
+    #[test]
+    fn publish_boot_links_writes_run_initos_state() {
+        let dir = tempdir().unwrap();
+        publish_boot_links(
+            dir.path(),
+            Some(101),
+            Some(Path::new("/dev/nvme0n1p101")),
+            true,
+        );
+        let run_dir = dir.path().join("run/initos");
+        assert_eq!(fs::read_to_string(run_dir.join("verified")).unwrap(), "1\n");
+        assert_eq!(fs::read_link(run_dir.join("current")).unwrap(), Path::new("/z/initos/101"));
+        assert_eq!(fs::read_link(run_dir.join("next")).unwrap(), Path::new("/z/initos/102"));
+        assert_eq!(fs::read_to_string(run_dir.join("current-bootnum")).unwrap(), "0101\n");
+        assert_eq!(fs::read_to_string(run_dir.join("next-bootnum")).unwrap(), "0102\n");
+        assert_eq!(fs::read_link(run_dir.join("current-esp")).unwrap(), Path::new("/dev/nvme0n1p101"));
+        assert_eq!(fs::read_link(run_dir.join("next-esp")).unwrap(), Path::new("/dev/nvme0n1p102"));
+
+        let unverified = tempdir().unwrap();
+        publish_boot_links(unverified.path(), Some(102), None, false);
+        let u_dir = unverified.path().join("run/initos");
+        assert!(!u_dir.join("verified").exists());
+        assert_eq!(fs::read_link(u_dir.join("current")).unwrap(), Path::new("/z/initos/102"));
+        assert_eq!(fs::read_link(u_dir.join("next")).unwrap(), Path::new("/z/initos/101"));
+        assert_eq!(fs::read_to_string(u_dir.join("current-bootnum")).unwrap(), "0102\n");
+        assert_eq!(fs::read_to_string(u_dir.join("next-bootnum")).unwrap(), "0101\n");
+        assert!(!u_dir.join("next-esp").exists());
     }
 
     #[test]
@@ -2257,7 +2247,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempdir().unwrap();
         let state = dir.path().to_str().unwrap();
-        let current = dir.path().join("c/home/system/etc/init");
+        let current = dir.path().join("c/home/root/etc/init");
         let legacy = dir.path().join("c/initos/init");
         let slot101 = dir.path().join("c/initos/init-101");
         let slot102 = dir.path().join("c/initos/init-102");
@@ -2288,7 +2278,7 @@ mod tests {
         for slot in [None, Some(0), Some(103)] {
             assert_eq!(
                 select_init(state, state, slot).unwrap().path,
-                "/z/c/home/system/etc/init"
+                "/z/c/home/root/etc/init"
             );
         }
         // A non-executable or directory override cannot hide the shared hook,
@@ -2296,13 +2286,13 @@ mod tests {
         fs::set_permissions(&slot101, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(
             select_init(state, state, Some(101)).unwrap().path,
-            "/z/c/home/system/etc/init"
+            "/z/c/home/root/etc/init"
         );
         fs::remove_file(&slot101).unwrap();
         fs::create_dir(&slot101).unwrap();
         assert_eq!(
             select_init(state, state, Some(101)).unwrap().path,
-            "/z/c/home/system/etc/init"
+            "/z/c/home/root/etc/init"
         );
         fs::remove_dir(&slot101).unwrap();
         fs::remove_file(&slot102).unwrap();
@@ -2310,14 +2300,14 @@ mod tests {
         fs::set_permissions(&slot101, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
             select_init(state, state, Some(102)).unwrap().path,
-            "/z/c/home/system/etc/init"
+            "/z/c/home/root/etc/init"
         );
         fs::remove_file(&slot101).unwrap();
         // Missing matching hooks retain the canonical shared override.
         for slot in [Some(101), Some(102)] {
             assert_eq!(
                 select_init(state, state, slot).unwrap().path,
-                "/z/c/home/system/etc/init"
+                "/z/c/home/root/etc/init"
             );
         }
         fs::set_permissions(&current, fs::Permissions::from_mode(0o644)).unwrap();
@@ -2504,7 +2494,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempdir().unwrap();
         let state = dir.path().join("state");
-        fs::create_dir_all(state.join("c/home/system/etc/init")).unwrap();
+        fs::create_dir_all(state.join("c/home/root/etc/init")).unwrap();
         let root = dir.path().join("root");
         // A directory (exec bits set, as directories are) is never an init.
         fs::create_dir_all(root.join("sbin/init")).unwrap();

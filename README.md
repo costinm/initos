@@ -4,11 +4,11 @@
 
 0. [Build unsigned inputs from source](docs/0-build.md)
 1. [Sign a boot release](docs/1-sign.md)
-2. [Install InitOS boot](docs/2-boot-install.md), [pull an OCI upgrade](docs/2-boot-upgrade-oci.md), or [push an upgrade over SSH](docs/2-boot-upgrade.md)
+2. [Install InitOS boot](docs/2-boot-install.md), [upgrade via CFS or OCI](docs/2-boot-upgrade.md), or [use legacy OCI publish](docs/2-boot-upgrade-oci.md)
 3. [Install or upgrade native NixOS](docs/3-root-nixos.md) *(optional example)*
 4. [Install user profiles](docs/4-user-profiles.md) *(optional example)*
 
-Reference: [Distro boot contract](docs/distro-contract.md) · [Initrd boot behavior](docs/initrd.md) · [OCI images and publication](docs/oci-images.md) · [Key rotation](docs/key-rotation.md)
+Reference: [Distro boot contract](docs/distro-contract.md) · [Initrd boot behavior](docs/initrd.md) · [OCI images and publication](docs/oci-images.md) · [Key rotation](docs/key-rotation.md) · [CFS services & upgrades](docs/cfs-services.md)
 
 "Owner Verified" boot means the kernel, modules and initial rootfs are signed by keys owned or trusted
 by the machine or mesh owner - and the EFI is locked to only allow those keys, instead of keys
@@ -66,9 +66,7 @@ The boot chain establishes a secure path from the UEFI firmware up to the execut
 └──────────────────────────────────────────────────────────┘
 ```
 
-Direct-EFI booting (`linux-direct-efi` with an embedded initrd and fixed command line) is also supported alongside the standalone EFI stub (`src/bin/efi.rs`).
-
-Initrd uses partition labels and `fs-verity` signatures verified against UEFI `db` to validate all host images.
+InitOS uses partition labels and `fs-verity` signatures verified against UEFI `db` to validate all host images.
 
 ---
 

@@ -22,14 +22,14 @@ Verified sidecar menu modes (`Recovery` and `mesh-init`) bypass distro roots and
 | --- | --- | --- |
 | `/proc`, `/sys`, `/sys/fs/cgroup` | `proc`, `sysfs`, `cgroup2` | Mounted with `nosuid,nodev,noexec`; `/sys/firmware/efi/efivars` mounted best-effort |
 | `/dev`, `/dev/pts`, `/dev/shm` | `devtmpfs`, `devpts` (`gid=5,mode=620,ptmxmode=0666`), `tmpfs` (`1777`) | Kernel device nodes only |
-| `/run`, `/tmp`, `/mnt` | `tmpfs` (`0755`, `1777`, `0755`) | `/tmp` chmod `1777`; `/mnt` holds host payloads |
+| `/run`, `/tmp`, `/var/tmp`, `/mnt` | `tmpfs` (`0755`, `1777`, `1777`, `0755`) | `/tmp` and `/var/tmp` are volatile writable scratch (`1777`); `/mnt` holds host payloads |
 | `/z` | `STATE` ext4 partition | Host storage root |
-| `/home`, `/root`, `/nix` | `/z/c/home`, `/z/c/home/root`, `/z/c/nix` | Bound when source dirs exist; missing target mountpoints are created |
+| `/home`, `/root`, `/nix` | `/z/c/home`, `/z/c/home/root`, `/z/c/nix` | Bound when source dirs exist; per-app `mesh-init` roots bind `$APP_HOME` at `/home/<service>` and preserve image `/nix/store` when present |
 | `/var/lib/bluetooth` | `/z/c/home/bluetooth` | Bound when source dirs exist; missing target mountpoints are created |
 | `/opt` | `/z/c/opt` | Shared when the source exists and the distro provides an empty mountpoint |
 | `/lib/modules`, `/lib/firmware` | `/mnt/modules/<uname -r>`, `/mnt/firmware` | Bound **only if** `/lib/modules` and `/lib/firmware` already exist in the rootfs |
 | `/mnt/initos` (and `/opt/*`) | Verified `initos.erofs` (non-fatal if absent) | On non-NixOS roots, missing/empty `/opt/<pkg>` dirs bind `/mnt/initos/opt/<pkg>`; NixOS roots skip `/opt` binds |
-| `/mnt/<stem>` | Signed `/z/composefs/images/refs/*.composefs` | Best-effort read-only mounts |
+| `/mnt/<stem>` | Signed `INITOS_IMG` or post-boot `cfs mount` | Boot stages `INITOS_IMG`; post-boot units (`cfs-mount@.service`) mount `/nix/var/cfs/images/refs/*.cfs` |
 
 If `/nix/var/nix/profiles/system` resolves to a directory inside the rootfs, initrd links `/run/current-system` and `/run/booted-system` to it without running NixOS activation.
 
@@ -37,7 +37,7 @@ If `/nix/var/nix/profiles/system` resolves to a directory inside the rootfs, ini
 
 Init resolution stops at the first executable in order and fails closed if none match. The resolved program is `execve`d after `switch_root`, replacing `initos-initrd` as PID 1:
 
-1. `INITOS_INIT` (override) -> `/z/c/initos/init-<slot>` (only when the firmware boot partition is `101`/`102`; the legacy `/z/c/initos/init` is ignored) -> `/z/c/home/system/etc/init`
+1. `INITOS_INIT` (override) -> `/z/c/initos/init-<slot>` (only when the firmware boot partition is `101`/`102`; the legacy `/z/c/initos/init` is ignored) -> `/z/c/home/root/etc/init`
 2. `/sbin/init` -> `/usr/lib/systemd/systemd` -> `/lib/systemd/systemd`
 
 When the resolved init is `systemd`:
@@ -46,7 +46,7 @@ When the resolved init is `systemd`:
 - Environment sets `HOME=/root`, `PATH=/mnt/initos/opt/busybox/bin:/mnt/initos/opt/initos/bin:/opt/busybox/bin:/opt/initos/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, `SYSTEMD_MASK="local-fs.target remote-fs.target"`, and `SYSTEMD_FSTAB=/dev/null`.
 - Initrd **never** modifies `/etc/systemd/system`, leaving read-only composefs images untouched.
 
-Boot secrets and initrd-internal variables are stripped before `execve`: `KEY`, `FSCRYPT_KEY`, `INITOS_SECRET`, `ID`, `KEY_FILE`, `INITOS_PUB_KEY`, `ENV`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `INITOS_TEST_PROVISION`, `INITOS_TEST_PROVISION_VERITY`, `INITOS_TEST_PASSWORD_BUDGET_SECS`, `INITOS_EFI_PATH`, `INITOS_STATELESS`, and `INITOS_INIT`. `INITOS_BOOT_DISK` and `INITOS_BOOT_PARTITION` remain set when detected.
+Boot secrets and initrd-internal variables are stripped before `execve`: `KEY`, `FSCRYPT_KEY`, `INITOS_SECRET`, `ID`, `KEY_FILE`, `INITOS_PUB_KEY`, `ENV`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `INITOS_TEST_PROVISION`, `INITOS_TEST_PROVISION_VERITY`, `INITOS_TEST_PASSWORD_BUDGET_SECS`, `INITOS_EFI_PATH`, `INITOS_STATELESS`, and `INITOS_INIT`. `INITOS_BOOT_DISK` and `INITOS_BOOT_PARTITION` remain set when detected, and `/run/initos/` exposes `{current,next,current-esp,next-esp,current-bootnum,next-bootnum}` (plus `verified` when Secure Boot is enforced).
 
 ### Boot without `initos.erofs`
 
@@ -81,8 +81,8 @@ to the pivot control socket limited to trusted administrators.
 
 Stock container images (e.g., `debian:trixie-slim` or a NixOS `toplevel` closure) require light post-download preparation:
 
-- **Deployment layout**: either keep the expanded tree under `/z/c/roots/<NAME>` with edits in place, or import into composefs CAS, build and sign `<NAME>.composefs` (`.db.sig`), and stage `/z/c/roots/<NAME>/rw` for overlay persistence.
-- **Required mountpoints** (especially on read-only composefs roots): `/z`, `/mnt`, `/home`, `/root`, `/nix`, `/lib/modules`, `/lib/firmware`.
+- **Deployment layout**: either keep the expanded tree under `/z/c/roots/<NAME>` with edits in place, or import into composefs CAS, build and sign `<NAME>.cfs` (`.db.sig`), and stage `/z/c/roots/<NAME>/rw` for overlay persistence. Nix flake images built by `nix-cfs build` emit a `dockerTools`-aligned container layout (`/nix/store`, `/nix/var/nix/profiles/default`, `/opt/<stem>`, `/bin`, `/etc/{passwd,group,nsswitch.conf,hosts,resolv.conf,machine-id}`, `/home/<stem>`, `/tmp`, `/var/tmp`, `/run`, `/dev`, `/proc`, `/sys`, `/mnt`).
+- **Required mountpoints** (especially on read-only composefs roots): `/z`, `/mnt`, `/home` (or `/home/<stem>` for `mesh-init` app containers), `/root`, `/nix`, `/tmp`, `/var/tmp`, `/run`, `/lib/modules`, `/lib/firmware`.
 - **Optional image preparation**: `/etc/machine-id`, UID/GID entries, UTF-8 locale, init entrypoint (`/sbin/init`), or opt-in `mesh-init.service` enablement.
 
 Operators choose per image whether distro systemd or InitOS/`mesh-init` + BusyBox owns hardware and login policy:
@@ -92,9 +92,10 @@ Operators choose per image whether distro systemd or InitOS/`mesh-init` + BusyBo
 - **Networking**: use `mesh-init` + `lmesh` (including IPv6 / Wi-Fi mesh discovery) **or** distro-native networking (`NetworkManager`, `systemd-networkd`, `ifupdown`). Detailed networking remains a separate design topic.
 - **Wayland & Desktop UI**: primary UI targets are lightweight Wayland compositors (`labwc`, `sway`) requiring DRM/input modules, seat access (`seatd` or `systemd-logind`), and Mesa/PipeWire. Full GNOME works when the image retains `systemd`, `systemd-logind`, `systemd-udevd` (for `libudev` seat/input/`uaccess` tags), and `dbus`.
 
-## 6. Shared `/nix` & Cross-Distro Flakes
+## 6. Shared `/nix`, Per-App `/nix`, & Cross-Distro Flakes
 
-Every rootfs receives `/z/c/nix` bound at `/nix`. Nix flakes for compositors (`labwc`, `sway`), user tools, and UI stacks can be built and installed via Nix profiles uniformly across Debian, NixOS, and minimal OCI roots without bundling desktop software into the base image. Note that `docker.io/nixos/nix` only ships the Nix CLI/store (pairable with `mesh-init`); a full NixOS root comes from a NixOS `toplevel` closure (see the optional [NixOS root example](3-root-nixos.md) and [user profiles](4-user-profiles.md)).
+- **Rootfs images**: receive `/z/c/nix` bound at `/nix` when the rootfs lacks `/nix/store`. Nix flakes for compositors (`labwc`, `sway`), user tools, and UI stacks can be built and installed via Nix profiles uniformly across Debian, NixOS, and minimal OCI roots without bundling desktop software into the base image.
+- **Per-app `.cfs` containers (`mesh-init`)**: services launched with `RootDirectory = "/mnt/<app>"` against a `nix-cfs build` image preserve the image's verified `/nix/store` instead of binding host `/z/c/nix`, use `/home/<service>` (`$APP_HOME`) for persistent data and `/tmp` + `/var/tmp` + `/run` (`tmpfs`) for volatile state, and receive host sockets/devices explicitly via `BindPaths` / `BindReadOnlyPaths`. Note that `docker.io/nixos/nix` only ships the Nix CLI/store (pairable with `mesh-init`); a full NixOS root comes from a NixOS `toplevel` closure (see the optional [NixOS root example](3-root-nixos.md) and [user profiles](4-user-profiles.md)).
 
 ## 7. Host Config (`/z/c/initos/host.conf` — Planned)
 

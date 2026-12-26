@@ -31,8 +31,7 @@ out=${out:-${src}/target}
 [[ "$out" == /* ]] || out="$(pwd)/$out"
 export src out
 
-# Preserve INITOS_NIX_PROFILE (from env.sh) ahead of host dirs; legacy target/nix
-# profiles remain fallback-only so GNU timeout/coreutils are never shadowed.
+# Preserve INITOS_DEV ahead of host dirs; legacy target/nix profiles remain fallback-only so GNU timeout/coreutils are never shadowed.
 PATH="${src}/prebuilt/bin:${src}/sidecar/bin:${PATH}:/sbin:/usr/sbin"
 if [ -n "${INITOS_NIX_PROFILE:-}" ] && [ -d "${INITOS_NIX_PROFILE}/bin" ]; then
     PATH="${INITOS_NIX_PROFILE}/bin:${PATH}"
@@ -208,7 +207,7 @@ seed_installer_boot_entry() {
         vars_tool=$(command -v virt-fw-vars || true)
     fi
     if [[ -z "$vars_tool" ]]; then
-        package=$(command nix build "path:${src}#dev-deps" --no-link --print-out-paths)
+        package=$(command nix build "path:${src}/devenv#initos-dev" --no-link --print-out-paths)
         vars_tool="$package/bin/virt-fw-vars"
     fi
     OVMF_VARS="${OVMF_VARS:-${out}/qemu/OVMF_VARS.fd}"
@@ -477,11 +476,12 @@ echo "BOOT-SMOKE-PASS firmware modules layout pid1"
 boot_current_file=/sys/firmware/efi/efivars/BootCurrent-8be4df61-93ca-11d2-aa0d-00e098032b8c
 current=$(dd if="$boot_current_file" bs=1 skip=4 count=2 status=none | od -An -tu2 | tr -d '[:space:]')
 [ "$current" -eq 257 ]
-[ "$(readlink /z/initos/next)" = 102 ]
+[ "$(readlink /run/initos/next)" = /z/initos/102 ]
+[ ! -e /z/initos/next ] && [ ! -L /z/initos/next ]
 echo retained-encrypted-state > /z/c/firstboot-proof
 sha256sum /z/initos/c.age > /z/c/recovery.sha256
-[ "$(cat /z/initos/.current)" = 101 ]
-[ "$(cat /z/initos/.next)" = 102 ]
+[ "$(cat /run/initos/current-bootnum)" = 0101 ]
+[ "$(cat /run/initos/next-bootnum)" = 0102 ]
 echo "FIRSTBOOT-PRODUCTION-PASS bootcurrent=257"
 
 # Host disk tools are acquired separately; mount only a disposable guest tmpfs.
@@ -495,7 +495,7 @@ ip addr add 10.0.2.15/24 dev eth0
 ip route add default via 10.0.2.2
 export OCI_INSECURE=1 UPDATE_DIR=/z/initos
 S=/opt/initos/bin/setup-initos-host
-[ "$(readlink /z/initos/next)" = 102 ] || fail next-slot
+[ "$(readlink /run/initos/next)" = /z/initos/102 ] || fail next-slot
 efibootmgr -v
 echo "OCI-INITIAL-BOOT-PASS slot=101 next=102"
 active_before=$(sha256sum /dev/nvme0n1p101)
@@ -562,13 +562,14 @@ exec 2>&1
 set -eu
 [ "$(cat /z/c/firstboot-proof)" = retained-encrypted-state ]
 sha256sum -c /z/c/recovery.sha256
-[ "$(readlink /z/initos/next)" = 101 ]
+[ "$(readlink /run/initos/next)" = /z/initos/101 ]
+[ ! -e /z/initos/next ] && [ ! -L /z/initos/next ]
 boot_current_file=/sys/firmware/efi/efivars/BootCurrent-8be4df61-93ca-11d2-aa0d-00e098032b8c
 boot_current=$(dd if="$boot_current_file" bs=1 skip=4 count=2 status=none | od -An -tu2 | tr -d '[:space:]')
 [ "$boot_current" -eq 258 ]
 echo "OCI-BOOTCURRENT-PASS decimal=$boot_current entry=0102"
-[ "$(cat /z/initos/.current)" = 102 ]
-[ "$(cat /z/initos/.next)" = 101 ]
+[ "$(cat /run/initos/current-bootnum)" = 0102 ]
+[ "$(cat /run/initos/next-bootnum)" = 0101 ]
 [ -s /z/initos/102/initos.erofs ]
 [ -s /z/initos/boot-cfs/images/refs/slot-102.composefs ]
 [ -s /z/initos/boot-cfs/images/refs/firmware-light-102.composefs ]

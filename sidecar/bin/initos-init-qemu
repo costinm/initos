@@ -247,9 +247,9 @@ run_tests() {
 
     # Optional test-only supervised mesh run (not a PID1 takeover).
     if [ "${INITOS_MESH:-0}" = 1 ] && [ -x /opt/ssh-mesh/bin/mesh-init ]; then
-        mkdir -p /home/system/logs /home/system/etc/mesh-init
-        export HOME=/home/system
-        export MESH_INIT_DIR=/home/system/etc/mesh-init
+        mkdir -p /home/admin/logs /home/admin/etc/mesh-init
+        export HOME=/home/admin
+        export MESH_INIT_DIR=/home/admin/etc/mesh-init
         export MESH_INIT_DEFAULTS_DIR=/opt/ssh-mesh/share/mesh-init/defaults
         echo "MESH-BOOT: starting test supervisor (PID1 remains the QEMU harness)"
         # Test-mode: start supervised so the console can show the daemon's
@@ -258,7 +258,7 @@ run_tests() {
         mi=$!
         sleep 8
         kill -0 $mi 2>/dev/null && echo "MESH-BOOT: mesh-init pid=$mi alive=yes" || echo "MESH-BOOT: mesh-init died"
-        head -12 /home/system/logs/mesh-init.log 2>/dev/null
+        head -12 /home/admin/logs/mesh-init.log 2>/dev/null
         ls /system 2>/dev/null >/dev/null
         wait $mi
     fi

@@ -1,0 +1,8 @@
+[Service]
+ExecStart = "cfs ctl --"
+Restart = "no"
+NoNewPrivileges = true
+CapabilityBoundingSet = ["CAP_SYS_ADMIN", "CAP_DAC_OVERRIDE", "CAP_FOWNER"]
+
+[Environment]
+PATH = "/opt/cfs/bin:/mnt/initos/opt/initos/bin:/opt/initos/bin:/usr/bin:/bin"

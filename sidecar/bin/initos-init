@@ -406,8 +406,8 @@ end_init() {
   mount --bind /z/c/nix /nix
 
   # Match Rust override eligibility and precedence; the override owns PID 1.
-  if [ -f /z/c/home/system/etc/init ] && [ -x /z/c/home/system/etc/init ]; then
-      exec /z/c/home/system/etc/init
+  if [ -f /z/c/home/root/etc/init ] && [ -x /z/c/home/root/etc/init ]; then
+      exec /z/c/home/root/etc/init
   fi
   if [ -f /z/c/start ] && [ -x /z/c/start ]; then
       exec /z/c/start

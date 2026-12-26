@@ -73,7 +73,7 @@ if [[ "$LIST_ONLY" = 1 ]]; then
     echo "=== unit ==="
     echo "cargo: check-uefi check-all test(-p initos)"
     echo "=== offline (NO QEMU, NO Nix builds) ==="
-    echo "bash-n: env.sh scripts/*.sh sidecar/bin/* tests/run.sh tests/lib/*.sh tests/offline/*.sh tests/package/*.sh tests/qemu/*.sh tests/qemu/lib/*.sh"
+    echo "bash-n: scripts/*.sh sidecar/bin/* tests/run.sh tests/lib/*.sh tests/offline/*.sh tests/package/*.sh tests/qemu/*.sh tests/qemu/lib/*.sh"
     for f in tests/offline/*.sh; do
         bash "$f" --list
     done
@@ -115,7 +115,7 @@ run_step() {
 
 run_bash_syntax() {
     bash -n \
-        env.sh scripts/*.sh sidecar/bin/* \
+        scripts/*.sh sidecar/bin/* \
         tests/run.sh tests/lib/*.sh tests/offline/*.sh tests/package/*.sh \
         tests/qemu/*.sh tests/qemu/lib/*.sh
 }
@@ -132,6 +132,7 @@ run_offline_tier() {
     for s in \
         tests/offline/installer.sh \
         tests/offline/host_updater.sh \
+        tests/offline/boot_upgrade.sh \
         tests/offline/oci_packaging.sh \
         tests/offline/signing_and_images.sh \
         tests/offline/mesh_and_console.sh \

@@ -32,7 +32,7 @@ jobs:
           nix build .#initos-signer    -o result-signer
           nix build ./linux#kernel-host -o result-kernel-host
           nix build .#docker-signer-tools-image  -o result-docker-signer-tools
-          nix build .#docker-kernel-artifacts-image -o result-docker-kernel-artifacts
+          nix build ./linux#docker-kernel-artifacts-image -o result-docker-kernel-artifacts
 
       - name: Show refreshed locks
         if: always()

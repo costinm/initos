@@ -910,6 +910,180 @@ build_boot_initos_signed() (
     _build_fat_image "${boot_path}" "${output_dir}/img/boot-initos-signed.vfat" "INITOSB"
 )
 
+_resolve_signing_keys_dir() {
+    if [[ "$signing_secrets_explicit" = 1 ]]; then
+        [[ -s "${SECRETS}/db.key" && -s "${SECRETS}/db.crt" ]] && { printf '%s\n' "${SECRETS}"; return 0; }
+        echo "ERROR: missing db.key or db.crt in SECRETS=${SECRETS}" >&2; return 1
+    fi
+    local d
+    for d in "${XDG_CONFIG_HOME:+${XDG_CONFIG_HOME}/initos/signing}" "${HOME:+${HOME}/.config/initos/signing}" "/var/run/secrets/uefi-keys"; do
+        [[ -n "$d" && -s "$d/db.key" && -s "$d/db.crt" ]] && { printf '%s\n' "$d"; return 0; }
+    done
+    echo "ERROR: signing keys (db.key/db.crt) not found; set SECRETS or ~/.config/initos/signing" >&2
+    return 1
+}
+
+_resolve_fw_objects_dir() {
+    local arg="${1:?kernel_dir required}"
+    if [[ -d "$arg/composefs-objects" ]]; then
+        readlink -f "$arg/composefs-objects"
+    elif [[ -d "$arg" ]]; then
+        readlink -f "$arg"
+    else
+        echo "ERROR: kernel_dir not found: $arg" >&2; return 1
+    fi
+}
+
+_stage_cfs_rsa_keys_dir() {
+    local sec_dir="$1" out_dir="$2" sub base
+    mkdir -p "$out_dir" && chmod 0700 "$out_dir"
+    ln -sfn "$sec_dir/db.key" "$out_dir/rsa.key"
+    ln -sfn "$sec_dir/db.crt" "$out_dir/rsa.crt"
+    shopt -s nullglob
+    for sub in "$sec_dir"/*/; do
+        [[ -s "$sub/db.key" && -s "$sub/db.crt" ]] || continue
+        base=$(basename "$sub")
+        mkdir -p "$out_dir/$base" && chmod 0700 "$out_dir/$base"
+        ln -sfn "$sub/db.key" "$out_dir/$base/rsa.key"
+        ln -sfn "$sub/db.crt" "$out_dir/$base/rsa.crt"
+    done
+    shopt -u nullglob
+}
+
+import-cfs() (
+    local cas_dir="" pos=()
+    while (( $# )); do
+        case "$1" in
+            --cas) (( $# >= 2 )) || return 2; cas_dir=$2; shift 2 ;;
+            --cas=*) cas_dir=${1#--cas=}; shift ;;
+            --) shift; while (( $# )); do pos+=("$1"); shift; done ;;
+            -*) echo "ERROR: unknown option for import-cfs: $1" >&2; return 2 ;;
+            *) pos+=("$1"); shift ;;
+        esac
+    done
+    (( ${#pos[@]} >= 1 && ${#pos[@]} <= 3 )) || {
+        echo "Usage: sign.sh import-cfs [--cas DIR] <signed_dir> [kernel_dir] [image_name]" >&2; return 2
+    }
+    local signed_dir="${pos[0]}" kernel_arg="${pos[1]:-}" image_name="${pos[2]:-}"
+    command -v cfs >/dev/null 2>&1 || { echo "ERROR: cfs not found" >&2; return 1; }
+    local cfs_info="composefs-info"
+    command -v "$cfs_info" >/dev/null 2>&1 || cfs_info="cfsctl composefs-info"
+    command -v "${cfs_info%% *}" >/dev/null 2>&1 || { echo "ERROR: composefs-info or cfsctl not found" >&2; return 1; }
+
+    [[ -d "$signed_dir/img" ]] || { echo "ERROR: signed_dir/img not found: $signed_dir" >&2; return 1; }
+    signed_dir=$(readlink -f "$signed_dir")
+
+    local fw_objects=""
+    if [[ -d "$signed_dir/img/composefs/objects" && ( ${#pos[@]} -eq 1 || ( ${#pos[@]} -eq 2 && ! -d "$kernel_arg" && "$kernel_arg" != */* ) ) ]]; then
+        image_name="${kernel_arg:-}"
+        fw_objects="$signed_dir/img/composefs/objects"
+    else
+        [[ -n "$kernel_arg" ]] || { echo "ERROR: kernel_dir is required" >&2; return 1; }
+        fw_objects=$(_resolve_fw_objects_dir "$kernel_arg") || return 1
+    fi
+
+    local req f mods=0
+    for req in boot-initos-signed.vfat initos.erofs firmware-light.composefs; do
+        [[ -f "$signed_dir/img/$req" ]] && compgen -G "$signed_dir/img/$req.*.db.sig" >/dev/null || {
+            echo "ERROR: missing signed $req or .db.sig in $signed_dir/img" >&2; return 1
+        }
+    done
+    shopt -s nullglob
+    for f in "$signed_dir/img"/modules-*.erofs; do
+        mods=1
+        compgen -G "$f.*.db.sig" >/dev/null || { echo "ERROR: missing .db.sig for ${f##*/}" >&2; return 1; }
+    done
+    if [[ -f "$signed_dir/img/nvidia-compute.erofs" ]]; then
+        compgen -G "$signed_dir/img/nvidia-compute.erofs.*.db.sig" >/dev/null || {
+            echo "ERROR: missing .db.sig for nvidia-compute.erofs" >&2; return 1
+        }
+    fi
+    shopt -u nullglob
+    [[ "$mods" -eq 1 ]] || { echo "ERROR: no modules-*.erofs in $signed_dir/img" >&2; return 1; }
+
+    [[ -n "$image_name" ]] || {
+        [[ -f "$signed_dir/img/nvidia-compute.erofs" ]] && image_name="initos-boot-gpu" || image_name="initos-boot"
+    }
+    local sec_dir stage tmp_keys resolved_cas="${cas_dir:-${CFS_CAS:-/nix/var/cfs}}"
+    sec_dir=$(_resolve_signing_keys_dir) || return 1
+
+    stage=$(mktemp -d)
+    tmp_keys=$(mktemp -d)
+    trap 'chmod -R u+w "$stage" "$tmp_keys" 2>/dev/null || true; rm -rf -- "$stage" "$tmp_keys"' EXIT
+    _stage_cfs_rsa_keys_dir "$sec_dir" "$tmp_keys"
+    shopt -s nullglob
+    for f in "$signed_dir/img"/*; do
+        [[ -f "$f" ]] || continue
+        case "${f##*/}" in slot.composefs|slot.composefs.*|slot.links) continue ;; esac
+        cp -L "$f" "$stage/${f##*/}"
+    done
+    shopt -u nullglob
+
+    CFS_CAS="$resolved_cas" cfs import --no-sign --image "$image_name" "$stage"
+    CFS_CAS="$resolved_cas" cfs sign --keys "$tmp_keys" "$image_name"
+
+    local obj tmp_obj fw_name="${image_name%.cfs}-firmware" fw_digest
+    while IFS= read -r obj; do
+        [[ -z "$obj" ]] && continue
+        [[ "$obj" =~ ^[0-9a-f]{2}/[0-9a-f]{62}$ ]] || { echo "ERROR: invalid object path: $obj" >&2; return 1; }
+        [[ -f "$fw_objects/$obj" ]] || { echo "ERROR: missing firmware object $obj in $fw_objects" >&2; return 1; }
+        if [[ ! -f "$resolved_cas/objects/$obj" ]]; then
+            mkdir -p "$resolved_cas/objects/${obj%/*}"
+            tmp_obj=$(mktemp "$resolved_cas/objects/${obj%/*}/.tmp.XXXXXX")
+            cp -L "$fw_objects/$obj" "$tmp_obj" && chmod 0444 "$tmp_obj"
+            mv -n "$tmp_obj" "$resolved_cas/objects/$obj" 2>/dev/null || rm -f "$tmp_obj"
+        fi
+    done < <($cfs_info objects "$stage/firmware-light.composefs")
+
+    fw_digest=$(CFS_CAS="$resolved_cas" cfs info "$stage/firmware-light.composefs" | awk '$1 == "digest:" { print $2; exit }')
+    [[ "$fw_digest" =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: bad firmware digest: $fw_digest" >&2; return 1; }
+    if [[ ! -f "$resolved_cas/objects/${fw_digest:0:2}/${fw_digest:2}" ]]; then
+        mkdir -p "$resolved_cas/objects/${fw_digest:0:2}"
+        tmp_obj=$(mktemp "$resolved_cas/objects/${fw_digest:0:2}/.tmp.XXXXXX")
+        cp -L "$stage/firmware-light.composefs" "$tmp_obj" && chmod 0444 "$tmp_obj"
+        mv -n "$tmp_obj" "$resolved_cas/objects/${fw_digest:0:2}/${fw_digest:2}" 2>/dev/null || rm -f "$tmp_obj"
+    fi
+    mkdir -p "$resolved_cas/images/refs"
+    ln -sfn "../objects/${fw_digest:0:2}/${fw_digest:2}" "$resolved_cas/images/$fw_digest"
+    ln -sfn "../$fw_digest" "$resolved_cas/images/refs/${fw_name}.cfs"
+    CFS_CAS="$resolved_cas" cfs sign --keys "$tmp_keys" "$fw_name"
+    CFS_CAS="$resolved_cas" cfs info "$fw_name" | grep -q 'missing=0' || {
+        echo "ERROR: $fw_name is missing firmware objects in $resolved_cas" >&2; return 1
+    }
+    echo "Imported and signed ${image_name%.cfs}.cfs and ${fw_name}.cfs in ${resolved_cas}/images/refs"
+)
+
+import-signer() (
+    local cas_dir="" pos=()
+    while (( $# )); do
+        case "$1" in
+            --cas) (( $# >= 2 )) || return 2; cas_dir=$2; shift 2 ;;
+            --cas=*) cas_dir=${1#--cas=}; shift ;;
+            --) shift; while (( $# )); do pos+=("$1"); shift; done ;;
+            -*) echo "ERROR: unknown option for import-signer: $1" >&2; return 2 ;;
+            *) pos+=("$1"); shift ;;
+        esac
+    done
+    (( ${#pos[@]} >= 1 && ${#pos[@]} <= 2 )) || {
+        echo "Usage: sign.sh import-signer [--cas DIR] <signer_dir> [image_name]" >&2; return 2
+    }
+    local signer_dir image_name="${pos[1]:-initos-signer}" sec_dir tmp_keys
+    local resolved_cas="${cas_dir:-${CFS_CAS:-/nix/var/cfs}}"
+    command -v cfs >/dev/null 2>&1 || { echo "ERROR: cfs not found" >&2; return 1; }
+    signer_dir=$(readlink -f "${pos[0]}")
+    [[ -d "$signer_dir" && -x "$signer_dir/bin/initos" && -x "$signer_dir/bin/setup-initos-host" && -x "$signer_dir/bin/sign.sh" ]] || {
+        echo "ERROR: signer_dir must contain bin/initos, bin/setup-initos-host, and bin/sign.sh: $signer_dir" >&2
+        return 1
+    }
+    sec_dir=$(_resolve_signing_keys_dir) || return 1
+    tmp_keys=$(mktemp -d)
+    trap 'rm -rf -- "$tmp_keys"' EXIT
+    _stage_cfs_rsa_keys_dir "$sec_dir" "$tmp_keys"
+    CFS_CAS="$resolved_cas" cfs import --no-sign --image "$image_name" "$signer_dir"
+    CFS_CAS="$resolved_cas" cfs sign --keys "$tmp_keys" "$image_name"
+    echo "Imported and signed ${image_name%.cfs}.cfs in ${resolved_cas}/images/refs"
+)
+
 show_help() {
     echo "sign.sh — Initos signing and image generation tool"
     echo ""
@@ -923,6 +1097,10 @@ show_help() {
     echo "  sign-boot <out_dir> [kernel_dir] [artifact_dir]"
     echo "                                         Sign a Nix artifact tree"
     echo "                                         Requires explicit SECRETS; forces SIGNING_KEYS_REQUIRED=1"
+    echo "  import-cfs [--cas DIR] <signed_dir> [kernel_dir] [image_name]"
+    echo "                                         Import signed boot slot + firmware closure into CFS"
+    echo "  import-signer [--cas DIR] <signer_dir> [image_name]"
+    echo "                                         Import static initos-signer tree into CFS"
     echo "  copy_nix [daemon-socket]               Copy /result to an existing Nix daemon (needs docker-nix-sync-image, built locally)"
     echo "  init_nix [host-store-parent]           Initialize mounted host /nix from /result (needs docker-nix-sync-image, built locally)"
     echo "  build_boot_initos_signed <artifact_dir> <output_dir> [keys]"

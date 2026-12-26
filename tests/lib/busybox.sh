@@ -23,6 +23,6 @@ initos_busybox() {
         printf '%s\n' "$candidate"
         return 0
     fi
-    echo "busybox not found; source ./env.sh or set BUSYBOX/USE_BUSYBOX" >&2
+    echo "busybox not found; activate initos-dev (. ~/opt/initos-dev/bin/activate) or set BUSYBOX/USE_BUSYBOX" >&2
     return 1
 }

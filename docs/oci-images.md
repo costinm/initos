@@ -25,7 +25,7 @@ for both:
 SOURCE=path:.
 mkdir -p target/nix
 nix build "$SOURCE#docker-signer-tools-image" -o target/nix/signer-image
-nix build "$SOURCE#docker-kernel-artifacts-image" -o target/nix/kernel-image
+nix build "$SOURCE/linux#docker-kernel-artifacts-image" -o target/nix/kernel-image
 gzip -dc target/nix/signer-image | podman load
 gzip -dc target/nix/kernel-image | podman load
 ```
