@@ -983,7 +983,7 @@ fn mount_rootfs(
         .ok_or_else(|| format!("path is not valid UTF-8: {}", img_path.display()))?;
 
     // Composefs-backed root (e.g. a Debian/NixOS tree packed by
-    // mkcomposefs/cfsctl): the metadata image + the shared digest store
+    // cfs): the metadata image + the shared digest store
     // under /z/initos/boot-cfs/objects form a read-only composefs view; a
     // writable via overlay upper - persistent under
     // /z/c/roots/<image-stem>/rw when state is unlocked, volatile tmpfs

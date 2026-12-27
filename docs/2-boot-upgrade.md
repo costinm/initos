@@ -18,10 +18,10 @@ Install the signer public key (e.g. `db.crt`) under `/z/initos/boot-cfs/trust/<k
 
 ## Upgrade
 
-Pull the latest standalone `initos-signer` (mounted at `/mnt/initos-signer`), upgrade the inactive slot in one command, verify every image against UEFI `db`, write `/run/initos/next-esp`, and arm `BootNext`:
+Upgrade the inactive slot in one command using the tools inside the booted `initos.erofs` sidecar (`/mnt/initos/opt/initos/bin`), verify every image against UEFI `db`, write `/run/initos/next-esp`, and arm `BootNext`:
 
 ```sh
-/mnt/initos/opt/initos/bin/initos-upgrade --signer
+/mnt/initos/opt/initos/bin/initos-upgrade
 ```
 
 Useful options:
@@ -29,19 +29,12 @@ Useful options:
 - `--no-arm` — stage the slot and write `/run/initos/next-esp` without changing `BootNext`
 - `[TARGET]` — pull a specific ref or OCI URL instead of `/z/c/initos/cfs.conf`
 
-`initos-upgrade` pulls `initos-boot` into `/z/initos/boot-cfs`, checks out the flat slot tree directly into `/run/initos/next`, pulls `initos-boot-firmware` only when `firmware-light.composefs` has missing objects, verifies every payload with `initos verify`, writes `/run/initos/next-esp`, and arms `BootNext` from `/run/initos/next-bootnum`. It exits cleanly without rewriting the ESP when already running or staged.
-
-To pull `initos-signer` standalone (e.g., updated `sign.sh`, `initos-installer`, and CFS tools) without upgrading the boot slot:
-
-```sh
-CFS_CONFIG=/z/c/initos/cfs.conf /mnt/initos/opt/initos/bin/cfs pull initos-signer
-/mnt/initos/opt/initos/bin/cfs mount initos-signer
-```
+`initos-upgrade` pulls `initos-boot` into `/z/initos/boot-cfs`, checks out the flat slot tree directly into `/run/initos/next`, pulls `initos-boot-firmware` only when `firmware-light.composefs` has missing objects, verifies every payload with `initos verify`, writes `/run/initos/next-esp`, and arms `BootNext` from `/run/initos/next-bootnum`. It exits cleanly without rewriting the ESP when already running or staged. Upgrade binaries and scripts ship inside `initos.erofs` and update with each boot slot.
 
 ## Unattended cron
 
 ```cron
-0 4 * * * /mnt/initos/opt/initos/bin/initos-upgrade --signer --promote
+0 4 * * * /mnt/initos/opt/initos/bin/initos-upgrade --promote
 ```
 
 `--promote` moves `/run/initos/current-bootnum` to the front of `BootOrder` before overwriting the other slot; without `--promote`, `initos-upgrade` refuses to overwrite a slot that is still first in `BootOrder`.
@@ -56,11 +49,10 @@ efibootmgr -o "$(cat /run/initos/current-bootnum),$(cat /run/initos/next-bootnum
 
 ## Signer quick reference
 
-On the signer, import signed boot images and `initos-signer` into CFS (see [Sign a boot release](1-sign.md)):
+On the signer, import signed boot images into CFS (see [Sign a boot release](1-sign.md)):
 
 ```sh
-"$SIGNER/bin/sign.sh" import-cfs target/signed "$KERNEL"
-"$SIGNER/bin/sign.sh" import-signer "$SIGNER"
+"$SIGNER/bin/sign.sh" import-cfs target/signed
 ```
 
 Serve over SSH (`cfs serve`, automatic for `cfs pull`) or HTTP (`cfs-oci serve --listen 0.0.0.0:15031`).

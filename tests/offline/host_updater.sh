@@ -175,8 +175,8 @@ host_boot_update() {
     busybox_bin=$(initos_busybox)
     export SCRIPT="$INITOS_ROOT/sidecar/bin/setup-initos-host" UPDATE_DIR="$WORK"
     mkdir -p "$WORK/tools"
-    printf '#!/bin/sh\nexit 0\n' > "$WORK/tools/composefs-info"
-    chmod +x "$WORK/tools/composefs-info"
+    printf '#!/bin/sh\nexit 0\n' > "$WORK/tools/cfs"
+    chmod +x "$WORK/tools/cfs"
     mkdir -p "$WORK/source/slot" "$WORK/dest"
     touch "$WORK/source/slot/"{boot-initos-signed.vfat,initos.erofs,modules-test.erofs,firmware-light.composefs,slot.composefs}
     tar -C "$WORK/source" -cf "$WORK/good.tar" slot
@@ -206,10 +206,10 @@ _slot_copy "$UPDATE_DIR/copy-source" "$UPDATE_DIR/copy-dest" || exit 1
 diff -r "$UPDATE_DIR/copy-source" "$UPDATE_DIR/copy-dest" || exit 1
 [ ! -e "$UPDATE_DIR/copy-dest/obsolete" ] || exit 1
 INITOS_TRUSTED_RECOVERY=1
-[ "$(_composefs_info)" = "$UPDATE_DIR/tools/composefs-info" ] || exit 1
+[ "$(_cfs_bin)" = "$UPDATE_DIR/tools/cfs" ] || exit 1
 INITOS_TRUSTED_RECOVERY=0
-helper=$(_composefs_info) || helper=""
-[ "$helper" != "$UPDATE_DIR/tools/composefs-info" ] || exit 1
+helper=$(_cfs_bin) || helper=""
+[ "$helper" != "$UPDATE_DIR/tools/cfs" ] || exit 1
 _archive_extract "$UPDATE_DIR/good.tar" "$UPDATE_DIR/dest" slot || exit 1
 host_info() { printf '%s\n' disk=/dev/test active=102 inactive=101 esp=/dev/test101; }
 _initos_bin() { echo false; }

@@ -25,9 +25,11 @@ podman run --rm --network=none -e SECRETS=/keys \
 
 ## Build and sign locally for development
 
-Use the [unsigned Nix outputs](0-build.md), either built here or copied
-to the signer. Set `SIGNER` to the signer output and `KERNEL` to the
-kernel output’s `opt/kernel-image` directory.
+Use the [unsigned Nix outputs](0-build.md): on a separate signer host, pull
+`signer` and `kernel` from the builder’s CFS (or copy them with `nix copy`);
+when signing in place, use local `target/nix/signer` and `target/nix/kernel`
+directly. Set `SIGNER` to the signer output and `KERNEL` to the kernel output’s
+`opt/kernel-image` directory.
 Use fresh output directories; `target/release` belongs to Cargo.
 
 ```sh
@@ -39,14 +41,20 @@ KERNEL=$(readlink -f target/nix/kernel)/opt/kernel-image
 
 ### Import into CFS
 
-Import the flat signed boot slot (`initos-boot`) and firmware object closure
-(`initos-boot-firmware`) into the local CFS (`/nix/var/cfs` or `CFS_CAS`; `sign.sh` also accepts `--cas DIR`) for
-[InitOS boot upgrades](2-boot-upgrade.md):
+Import the UEFI-`db`-signed flat boot slot (`initos-boot`) and firmware object
+closure (`initos-boot-firmware`) into the local CFS (`/nix/var/cfs` or
+`CFS_CAS`; `sign.sh` also accepts `--cas DIR`) for
+[InitOS boot upgrades](2-boot-upgrade.md). Targets only trust UEFI `db` when
+pulling those refs into `/z/initos/boot-cfs`, so the builder’s unsigned
+closures and signed boot releases can share one builder CFS:
 
 ```sh
-"$SIGNER/bin/sign.sh" import-cfs target/signed "$KERNEL"
-"$SIGNER/bin/sign.sh" import-signer "$SIGNER"
+"$SIGNER/bin/sign.sh" import-cfs target/signed
 ```
+
+Distributing the signer itself via CFS uses `nix-cfs build target/nix/signer`
+(full Nix closure, for a separate signer host or container). Boot upgrades run
+from the booted `initos.erofs` sidecar and do not pull the signer.
 
 `import-cfs` uses `initos-boot-gpu` / `initos-boot-gpu-firmware` automatically
 when `nvidia-compute.erofs` is present.
@@ -54,7 +62,7 @@ when `nvidia-compute.erofs` is present.
 ### Pack for offline copy or legacy OCI
 
 ```sh
-"$SIGNER/bin/initos-oci" pack target/signed "$KERNEL/composefs-objects" target/packed
+"$SIGNER/bin/initos-oci" pack target/signed target/signed/firmware-objects target/packed
 ```
 
 Copy the packed release for [installation](2-boot-install.md#install-from-a-copied-release)
@@ -85,8 +93,7 @@ podman run --rm --network=none -e SECRETS=/keys \
 
 podman run --rm --network=none --entrypoint /opt/initos/bin/initos-oci \
   -e SECRETS=/keys -v "$SECRETS:/keys:ro" -v "$PWD:/work" \
-  --mount "type=image,source=$KERNEL_IMAGE,target=/kernel,rw=false" \
-  "$SIGNER_IMAGE" pack /work/signed /kernel/opt/kernel-image/composefs-objects /work/release
+  "$SIGNER_IMAGE" pack /work/signed /work/signed/firmware-objects /work/release
 ```
 
 The result is `release/`. Copy it directly or

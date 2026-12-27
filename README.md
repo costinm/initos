@@ -74,7 +74,7 @@ InitOS uses partition labels and `fs-verity` signatures verified against UEFI `d
 
 - **Zero-Trust Boot Chain**: Validates everything from the UEFI Secure Boot DB keys all the way up to the filesystem blocks using fs-verity Merkle trees.
 - **Host Portability**: Replaces machine-specific ramdisks. The same static `initos` initrd binary works across all physical servers.
-- **Boot updates**: Stage a signed OCI release and activate it on the inactive EFI slot.
+- **Boot updates**: Pull a signed CFS release (or OCI via `cfs-oci`) with `initos-upgrade`, verify every image against UEFI `db`, write the inactive EFI slot, and arm `BootNext`.
 - **Encryption**: Out-of-the-box support for TPM2 sealing (locked to PCR 7 policies with automatic anti-replay extension lockout) or passphrase recovery, using fscrypt v2 directory encryption.
 - **Auditable & Small**: Written in Rust with minimal dependencies, replacing thousands of lines of shell scripting in standard initramfs generators.
 
@@ -85,7 +85,7 @@ InitOS uses partition labels and `fs-verity` signatures verified against UEFI `d
 1. **Firmware Stage**: The UEFI firmware executes `\EFI\BOOT\BOOTX64.EFI` from an active `64 MiB` VFAT slot (`InitOS 101` or `InitOS 102`, either the `src/bin/efi.rs` loader or a direct-EFI kernel), verifying the kernel and initrd against the Secure Boot `db` certificates.
 2. **Mounting Pseudo Filesystems**: Upon initrd start, `initos-initrd` (`/init`) runs as PID 1 and mounts `/proc`, `/sys`, and `/dev`.
 3. **Partition & State Discovery**: `initos-initrd` locates the ext4 `STATE` partition (`encrypt,verity`), mounts it at `/z`, and unlocks `/z/c` via TPM2 or recovery passphrase.
-4. **fs-verity Verification**: Using `/z/initos/boot-cfs/objects`, it verifies active-slot images under `/z/initos/<slot>/` (`initos.erofs`, `firmware-light.composefs`, `modules-<VER>.erofs`) against their `.db.sig` signatures using UEFI Secure Boot `db`.
+4. **fs-verity Verification**: Using `/z/initos/boot-cfs/objects`, it verifies active-slot images under `/z/initos/<slot>/` (`initos.erofs`, `firmware-light.composefs`, `modules-<VER>.erofs`) against their `.db.sig` signatures using UEFI Secure Boot `db`, mounts them via Linux >= 6.15 direct file-backed EROFS (`mnt-rt`, no loop devices), and exports vetted `db` certificates to `/run/trust/cfs/` for post-boot `cfs` verification.
 5. **Sidecar Mount & Switch Root**: The selected OS root is mounted at `/sysroot` with `STATE` bound at `/z` and the verified sidecar mounted at `/mnt/initos`; `initos-initrd` then hands off generically to an executable override, `/sbin/init`, or systemd (`INITOS_INIT` can override for testing).
 
 ---
@@ -103,8 +103,8 @@ A standard installation uses GPT partitions `101`, `102`, and `1`:
 ### Layout on `STATE` Partition (`/z`)
 
 - `/initos/<slot>/` & `/initos/boot-cfs/objects/` — Signed slot payloads (`boot-initos-signed.vfat`, `initos.erofs`, `firmware-light.composefs`, `modules-<VER>.erofs`) backed by `fs-verity`-sealed CAS objects.
-- `/c/` — `fscrypt` v2-encrypted directory for persistent state (`/c/home/`), machine config, and writable distro roots (`/c/roots/<NAME>`).
-- `/composefs/` — Signed distro/workload composefs metadata refs (`/composefs/images/refs/*.composefs`) and shared CAS objects.
+- `/c/` — `fscrypt` v2-encrypted directory for persistent state (`/c/home/`, `/c/nix/`, `/c/initos/`), machine config, and writable distro roots (`/c/roots/<NAME>`).
+- `/composefs/` — Signed distro/workload composefs metadata refs (`/composefs/images/refs/*.composefs`) and shared CAS objects (alongside post-boot CFS mounts under `/nix/var/cfs`).
 
 ---
 
@@ -115,7 +115,7 @@ The `initos` binary provides subcommands for images, verification, encryption, a
 ### Subcommands
 
 Run `initos help` to list all subcommands:
-- `initos verify <IMAGE>` / `mount_slot <IMG> <DIR>`: Verify `fs-verity` digest + `.sig` signature (using UEFI `db`, or `INITOS_PUB_KEY` in dev mode) and optionally loop-mount a slot image.
+- `initos verify <IMAGE>` / `mount_slot <IMG> <DIR>`: Verify `fs-verity` digest + `.sig` signature (using UEFI `db`, or `INITOS_PUB_KEY` in dev mode) and mount a slot image via Linux >= 6.15 direct file-backed EROFS (no loop devices).
 - `initos verity-enable [--full] <OBJECTS_DIR>` / `verity-provision <OBJECTS_DIR>`: Enable and audit `fs-verity` on digest-named CAS trees.
 - `initos init-c [STATE]`: Provision or resume `fscrypt`, age recovery, and TPM2 sealing on `STATE` (default `/z`).
 - `initos primary` / `seal` / `unseal` / `lock_tpm` / `tpm_clear`: TPM2 primary key creation, PCR SHA256:7 sealing/unsealing, PCR 7 locking, and reset.
@@ -127,15 +127,22 @@ Run `initos help` to list all subcommands:
 
 ## Build and Development Cycle
 
-The build uses two Nix flakes — the top-level flake for Rust binaries, sidecar, and OCI tools, and `linux/` for kernels with required built-in drivers and modules (plus `vm/` for the initrd-free VM kernel and hypervisors).
+The build uses the top-level flake (`initos-signer`), `linux/` (`kernel-host`), `vm/` (initrd-free VM kernel and hypervisors), and the standalone `devenv/` flake (`initos-dev`) paired with the shared `rust-dev` environment from `ssh-mesh/devenv`.
 
-For local development and test runs:
+One-time setup with `nix build`:
 
 ```sh
-./scripts/setup-dev.sh   # one-time toolchain & dev-inputs setup
-source ./env.sh          # load Rust, Nix tools, and test helpers into PATH
-./tests/run.sh           # run unit, offline, and package tests (use `all` for QEMU)
-vm/tests/vmrun_distro.sh /opt/vm  # smoke-test the single-export distro boot
+nix build github:costinm/ssh-mesh?dir=devenv#rust-dev -o ~/opt/rust-dev
+nix build path:devenv#initos-dev -o ~/opt/initos-dev
+```
+
+`scripts/build.sh` and `./tests/run.sh` automatically source `~/opt/rust-dev/bin/activate` and `~/opt/initos-dev/bin/activate` when tools are not already on `PATH` (or activate them directly with `. ~/opt/rust-dev/bin/activate` and `. ~/opt/initos-dev/bin/activate`, and `deactivate` to restore):
+
+```sh
+./scripts/build.sh                    # build static musl binaries
+./scripts/build.sh efi                # build x86_64-unknown-uefi loader
+./tests/run.sh                        # run unit, offline, and package tests (use `all` for QEMU)
+vm/tests/vmrun_distro.sh /opt/vm      # smoke-test the single-export distro boot
 ```
 
 ## Background

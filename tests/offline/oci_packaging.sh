@@ -29,7 +29,7 @@ pack_prerequisites() {
     local tools tool missing
     mkdir "$work/bin"
     cp "$INITOS_ROOT/sidecar/bin/initos-oci" "$work/bin/"
-    tools=(mkcomposefs composefs-info fsverity sign.sh flock)
+    tools=(cfs fsverity sign.sh flock)
     for missing in "${tools[@]}"; do
         for tool in "${tools[@]}"; do
             rm -f "$work/bin/$tool"

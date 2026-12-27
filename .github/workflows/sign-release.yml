@@ -86,8 +86,7 @@ jobs:
             "$SIGNER_IMAGE" sign-boot /work/signed /kernel/opt/kernel-image /
           podman run --rm --network=none --entrypoint /opt/initos/bin/initos-oci \
             -e SECRETS=/keys -v "$keys:/keys:ro" -v "$work:/work" \
-            --mount "type=image,source=$KERNEL_IMAGE,target=/kernel,rw=false" \
-            "$SIGNER_IMAGE" pack /work/signed /kernel/opt/kernel-image/composefs-objects /work/packed
+            "$SIGNER_IMAGE" pack /work/signed /work/signed/firmware-objects /work/packed
 
       - name: Publish signed OCI release
         run: |

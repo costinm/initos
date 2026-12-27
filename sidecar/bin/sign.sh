@@ -613,7 +613,19 @@ _artifacts_build() (
         done
     fi
     shopt -u nullglob
-    if [ -f "${kernel_dir}/firmware-light.composefs" ]; then
+    if [ -d "${kernel_dir}/firmware" ]; then
+        command -v cfs >/dev/null 2>&1 || {
+            echo "ERROR: cfs is required to pack ${kernel_dir}/firmware" >&2
+            exit 1
+        }
+        rm -f "${output_dir}/img/firmware-light.composefs" \
+              "${output_dir}/img/firmware-light.composefs."*.db.sig \
+              "${output_dir}/img/firmware-light.composefs.sig"
+        rm -rf "${output_dir}/firmware-objects"
+        cfs mkimage --mtime 0 --threads 1 \
+            --digest-store="${output_dir}/firmware-objects" \
+            "${kernel_dir}/firmware" "${output_dir}/img/firmware-light.composefs"
+    elif [ -f "${kernel_dir}/firmware-light.composefs" ]; then
         if [ -f "${output_dir}/img/firmware-light.composefs" ]; then
             chmod u+w "${output_dir}/img/firmware-light.composefs"
         fi
@@ -635,7 +647,7 @@ _artifacts_build() (
         # composefs-objects travels as loose digest-named files (per-digest
         # rsync delta into /z/initos/boot-cfs/objects) - packing it as a
         # monolithic erofs would defeat the point of the CAS.
-        case "${payload_name}" in modules-*|build|composefs-objects) continue ;; esac
+        case "${payload_name}" in modules-*|build|composefs-objects|firmware) continue ;; esac
         rm -f "${output_dir}/img/${payload_name}.erofs" \
               "${output_dir}/img/${payload_name}.erofs."*.db.sig \
               "${output_dir}/img/${payload_name}.erofs.sig"
@@ -966,15 +978,15 @@ import-cfs() (
     }
     local signed_dir="${pos[0]}" kernel_arg="${pos[1]:-}" image_name="${pos[2]:-}"
     command -v cfs >/dev/null 2>&1 || { echo "ERROR: cfs not found" >&2; return 1; }
-    local cfs_info="composefs-info"
-    command -v "$cfs_info" >/dev/null 2>&1 || cfs_info="cfsctl composefs-info"
-    command -v "${cfs_info%% *}" >/dev/null 2>&1 || { echo "ERROR: composefs-info or cfsctl not found" >&2; return 1; }
 
     [[ -d "$signed_dir/img" ]] || { echo "ERROR: signed_dir/img not found: $signed_dir" >&2; return 1; }
     signed_dir=$(readlink -f "$signed_dir")
 
     local fw_objects=""
-    if [[ -d "$signed_dir/img/composefs/objects" && ( ${#pos[@]} -eq 1 || ( ${#pos[@]} -eq 2 && ! -d "$kernel_arg" && "$kernel_arg" != */* ) ) ]]; then
+    if [[ -d "$signed_dir/firmware-objects" && ( ${#pos[@]} -eq 1 || ( ${#pos[@]} -eq 2 && ! -d "$kernel_arg" && "$kernel_arg" != */* ) ) ]]; then
+        image_name="${kernel_arg:-}"
+        fw_objects="$signed_dir/firmware-objects"
+    elif [[ -d "$signed_dir/img/composefs/objects" && ( ${#pos[@]} -eq 1 || ( ${#pos[@]} -eq 2 && ! -d "$kernel_arg" && "$kernel_arg" != */* ) ) ]]; then
         image_name="${kernel_arg:-}"
         fw_objects="$signed_dir/img/composefs/objects"
     else
@@ -1033,7 +1045,7 @@ import-cfs() (
             cp -L "$fw_objects/$obj" "$tmp_obj" && chmod 0444 "$tmp_obj"
             mv -n "$tmp_obj" "$resolved_cas/objects/$obj" 2>/dev/null || rm -f "$tmp_obj"
         fi
-    done < <($cfs_info objects "$stage/firmware-light.composefs")
+    done < <(cfs objects "$stage/firmware-light.composefs")
 
     fw_digest=$(CFS_CAS="$resolved_cas" cfs info "$stage/firmware-light.composefs" | awk '$1 == "digest:" { print $2; exit }')
     [[ "$fw_digest" =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: bad firmware digest: $fw_digest" >&2; return 1; }
@@ -1053,37 +1065,6 @@ import-cfs() (
     echo "Imported and signed ${image_name%.cfs}.cfs and ${fw_name}.cfs in ${resolved_cas}/images/refs"
 )
 
-import-signer() (
-    local cas_dir="" pos=()
-    while (( $# )); do
-        case "$1" in
-            --cas) (( $# >= 2 )) || return 2; cas_dir=$2; shift 2 ;;
-            --cas=*) cas_dir=${1#--cas=}; shift ;;
-            --) shift; while (( $# )); do pos+=("$1"); shift; done ;;
-            -*) echo "ERROR: unknown option for import-signer: $1" >&2; return 2 ;;
-            *) pos+=("$1"); shift ;;
-        esac
-    done
-    (( ${#pos[@]} >= 1 && ${#pos[@]} <= 2 )) || {
-        echo "Usage: sign.sh import-signer [--cas DIR] <signer_dir> [image_name]" >&2; return 2
-    }
-    local signer_dir image_name="${pos[1]:-initos-signer}" sec_dir tmp_keys
-    local resolved_cas="${cas_dir:-${CFS_CAS:-/nix/var/cfs}}"
-    command -v cfs >/dev/null 2>&1 || { echo "ERROR: cfs not found" >&2; return 1; }
-    signer_dir=$(readlink -f "${pos[0]}")
-    [[ -d "$signer_dir" && -x "$signer_dir/bin/initos" && -x "$signer_dir/bin/setup-initos-host" && -x "$signer_dir/bin/sign.sh" ]] || {
-        echo "ERROR: signer_dir must contain bin/initos, bin/setup-initos-host, and bin/sign.sh: $signer_dir" >&2
-        return 1
-    }
-    sec_dir=$(_resolve_signing_keys_dir) || return 1
-    tmp_keys=$(mktemp -d)
-    trap 'rm -rf -- "$tmp_keys"' EXIT
-    _stage_cfs_rsa_keys_dir "$sec_dir" "$tmp_keys"
-    CFS_CAS="$resolved_cas" cfs import --no-sign --image "$image_name" "$signer_dir"
-    CFS_CAS="$resolved_cas" cfs sign --keys "$tmp_keys" "$image_name"
-    echo "Imported and signed ${image_name%.cfs}.cfs in ${resolved_cas}/images/refs"
-)
-
 show_help() {
     echo "sign.sh — Initos signing and image generation tool"
     echo ""
@@ -1099,8 +1080,6 @@ show_help() {
     echo "                                         Requires explicit SECRETS; forces SIGNING_KEYS_REQUIRED=1"
     echo "  import-cfs [--cas DIR] <signed_dir> [kernel_dir] [image_name]"
     echo "                                         Import signed boot slot + firmware closure into CFS"
-    echo "  import-signer [--cas DIR] <signer_dir> [image_name]"
-    echo "                                         Import static initos-signer tree into CFS"
     echo "  copy_nix [daemon-socket]               Copy /result to an existing Nix daemon (needs docker-nix-sync-image, built locally)"
     echo "  init_nix [host-store-parent]           Initialize mounted host /nix from /result (needs docker-nix-sync-image, built locally)"
     echo "  build_boot_initos_signed <artifact_dir> <output_dir> [keys]"

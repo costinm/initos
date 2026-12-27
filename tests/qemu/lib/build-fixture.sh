@@ -121,23 +121,23 @@ build_qemu_mount_fixtures() {
     mkdir -p "${out}/qemu/composefs-source/test" "${out}/qemu/composefs-objects"
     printf 'initos qemu composefs fixture - padded past the inline threshold so a digest-store object exists aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' \
         > "${out}/qemu/composefs-source/test/fixture.txt"
-    if command -v mkcomposefs >/dev/null 2>&1; then
-        mkcomposefs --use-epoch --threads=1 \
+    if command -v cfs >/dev/null 2>&1; then
+        cfs mkimage --mtime 0 --threads 1 \
             --digest-store="${out}/qemu/composefs-objects" \
             "${out}/qemu/composefs-source" "${out}/qemu/composefs.erofs"
         rm -rf "${ARTIFACTS}/img/composefs" "${ARTIFACTS}/img/firmware-light.composefs"*
         mkdir -p "${ARTIFACTS}/img/composefs/objects"
-        mkcomposefs --use-epoch --threads=1 \
+        cfs mkimage --mtime 0 --threads 1 \
             --digest-store="${ARTIFACTS}/img/composefs/objects" \
             "${fixture_root}/firmware" "${ARTIFACTS}/img/firmware-light.composefs"
     else
         mkdir -p "${ARTIFACTS}/img/composefs/objects"
         nix shell "${src}/.#deps" --command \
-            mkcomposefs --use-epoch --threads=1 \
+            cfs mkimage --mtime 0 --threads 1 \
             --digest-store="${out}/qemu/composefs-objects" \
             "${out}/qemu/composefs-source" "${out}/qemu/composefs.erofs"
         nix shell "${src}/.#deps" --command \
-            mkcomposefs --use-epoch --threads=1 \
+            cfs mkimage --mtime 0 --threads 1 \
             --digest-store="${ARTIFACTS}/img/composefs/objects" \
             "${fixture_root}/firmware" "${ARTIFACTS}/img/firmware-light.composefs"
     fi
@@ -197,7 +197,8 @@ build_qemu_state() {
 }
 
 build_qemu_artifacts() {
-    build_rust
+    build
+    efi
     build_boot
     build_bin
     build_qemu_test

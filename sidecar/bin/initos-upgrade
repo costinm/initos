@@ -4,24 +4,20 @@ set -eu
 
 RUN=${INITOS_RUN_DIR:-/run/initos}
 CAS=${INITOS_BOOT_CAS:-/z/initos/boot-cfs}
-SIGNER_CAS=${CFS_CAS:-/nix/var/cfs}
-SIGNER_DIR=${INITOS_SIGNER_DIR:-/mnt/initos-signer}
 export CFS_CONFIG=${CFS_CONFIG:-/z/c/initos/cfs.conf}
-PATH="$PATH:$SIGNER_DIR/bin:/mnt/initos/opt/initos/bin:/opt/initos/bin"
-[ "${INITOS_SIGNER_REEXEC:-0}" != 1 ] || PATH="$SIGNER_DIR/bin:$PATH"
+PATH="$PATH:/mnt/initos/opt/initos/bin:/opt/initos/bin"
 export PATH
 
 die() { echo "initos-upgrade: $*" >&2; exit 1; }
 [ ! -L "$CFS_CONFIG" ] || die "refusing symlinked config: $CFS_CONFIG"
 
-signer=0 promote=0 reboot_now=0 arm=1 target=""
+promote=0 reboot_now=0 arm=1 target=""
 for arg in "$@"; do
   case "$arg" in
-    --signer) signer=1 ;;
     --promote) promote=1 ;;
     --reboot) reboot_now=1 ;;
     --no-arm) arm=0 ;;
-    -h|--help) echo "Usage: initos-upgrade [--signer] [--promote] [--reboot] [--no-arm] [TARGET]"; exit 0 ;;
+    -h|--help) echo "Usage: initos-upgrade [--promote] [--reboot] [--no-arm] [TARGET]"; exit 0 ;;
     -*) die "unknown option: $arg" ;;
     *) [ -z "$target" ] || die "unexpected argument: $arg"; target=$arg ;;
   esac
@@ -33,23 +29,6 @@ case "${target:-$remote}" in
   *) pull=cfs ;;
 esac
 verity=""; [ -f "$RUN/verified" ] && verity="--require-verity"
-
-if [ "$signer" -eq 1 ] && [ "${INITOS_SIGNER_REEXEC:-0}" != 1 ]; then
-  mkdir -p "$SIGNER_CAS"
-  before=$(readlink -f "$SIGNER_CAS/images/refs/initos-signer.cfs" 2>/dev/null || true)
-  "$pull" pull $verity initos-signer
-  after=$(readlink -f "$SIGNER_CAS/images/refs/initos-signer.cfs" 2>/dev/null || true)
-  if [ "$before" != "$after" ] || [ ! -x "$SIGNER_DIR/bin/initos" ]; then
-    cfs umount "$SIGNER_DIR" 2>/dev/null || true
-    CFS_CAS="$SIGNER_CAS" cfs mount initos-signer "$SIGNER_DIR"
-  fi
-  if [ -x "$SIGNER_DIR/bin/initos-upgrade" ] && ! cmp -s "$0" "$SIGNER_DIR/bin/initos-upgrade" 2>/dev/null; then
-    INITOS_SIGNER_REEXEC=1
-    PATH="$SIGNER_DIR/bin:$PATH"
-    export INITOS_SIGNER_REEXEC PATH
-    exec "$SIGNER_DIR/bin/initos-upgrade" "$@"
-  fi
-fi
 
 next_dir=$(readlink -f "$RUN/next" 2>/dev/null || true)
 cur_dir=$(readlink -f "$RUN/current" 2>/dev/null || true)

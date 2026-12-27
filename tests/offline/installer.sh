@@ -14,7 +14,7 @@ package = text.split('initos-install-tools = pkgs.runCommand', 1)[1].split("'';"
 assert '${initos}/bin/initos' in package
 assert '${./sidecar/bin/initos-installer}' in package
 assert package.count('\n        cp ') == 2
-assert not any(tool in package for tool in ('nix-composefs', 'composefs-info', 'cfsctl', 'regctl', 'crane', 'umoci'))
+assert not any(tool in package for tool in ('nix-composefs', 'nixComposefs', 'composefs-info', 'cfsctl', 'regctl', 'crane', 'umoci'))
 PY
     export FIXTURE="$work" CALLS="$work/calls"
     mkdir -p "$work/bin" "$work/sys/disk101" "$work/sys/disk102" \

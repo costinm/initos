@@ -29,7 +29,7 @@ Optional example tests (scripts, NixOS example eval, and flakes) live standalone
 - `installer.sh` — `sidecar/bin/initos-installer` CLI, BusyBox applet safety, `install-config`, raw GPT disk creation, mock STATE state machine (`cli`, `busybox`, `config`, `raw`, `state`)
 - `host_updater.sh` — `sidecar/bin/setup-initos-host` slot guards/paths, trial reboot guards, `rsync`/signature gates, OCI layer tar hardening & quarantine, scheduled/two-stage updates, pull verification boundaries
 - `oci_packaging.sh` — `sidecar/bin/initos-oci` offline CAS `slot.links`, `pack` prerequisites, retired GC check, signing key guards, `serve` args
-- `signing_and_images.sh` — `scripts/build.sh` staging (`initrd`, `composefs`, `nix-composefs`), C vs Rust `cfsctl` compatibility, `sign.sh` module cache/sigs, firmware Zstd/CAS, `initos encrypt` compat
+- `signing_and_images.sh` — `scripts/build.sh` staging (`initrd`, `nix-composefs`), `cfs mkimage`/`cfs objects` checks, `sign.sh` module cache/sigs, firmware Zstd/CAS, `initos encrypt` compat
 - `distro_setup.py` — `setup-initos-host` account-creation refusal (`HostAccountPolicyTest`), `initos-boot-hook` (`HostSetupTest`), `initos-init-nixos` thin launcher (`ThinLauncherTest`)
 - `mesh_and_console.sh` — `init-console.toml` / `init-host-hook.toml` policy, `systemd-analyze` verification of `mesh-init.service`, sidecar default staging
 - `qemu_harness.sh` — Host-side unit tests for `tests/qemu/e2e.sh` log smoke & fixture selection and `tests/qemu/lib/build-fixture.sh` STATE staging (**does not boot QEMU**)
@@ -37,7 +37,7 @@ Optional example tests (scripts, NixOS example eval, and flakes) live standalone
 ### `tests/package/` (NO QEMU; real Nix outputs / sandboxes)
 - `signer_artifacts.sh` — Static `/init` split (`binary_package`), signer vs packer key boundary (`signing_boundary`), signer EROFS vs `initos-host-tools` (`update_package`), `initos-bwrap` staging (`workload_tools`), pinned `ssh-mesh` defaults (`mesh_slot_default`)
 - `sign_sandbox.sh` — Real hermetic `bwrap` execution of `sign.sh sign_init` and `sign.sh sign-boot`
-- `oci_flow.sh` — Real loopback `crane` + `regctl` + `umoci` + `mkcomposefs` + `fsverity` + `initos-oci` release/delta/publish/prepare flow
+- `oci_flow.sh` — Real loopback `crane` + `regctl` + `umoci` + `cfs` + `fsverity` + `initos-oci` release/delta/publish/prepare flow
 - `oci_registry.py` — Real `regctl` two-stage OCI copy (`two_stage_oci`) and real `mesh-init` `initos-registry.service` lifecycle (`registry_service`)
 - `mesh_runtime.sh` — Real `unshare` + PTY console tests for packaged `mesh-init` in standalone & `/mnt/initos` nested roots (`layered_package`) and `bwrap` BusyBox `cp -a` behavior (`init_install_copy`)
 

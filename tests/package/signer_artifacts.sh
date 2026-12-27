@@ -70,7 +70,7 @@ signing_boundary() {
     done
     cp --remove-destination "$INITOS_ROOT/sidecar/bin/"{sign.sh,initos-oci} "$work/bin/"
     printf '%0200d\n' 7 > "$work/firmware/fixture"
-    PATH="$work/bin:$PATH" mkcomposefs --digest-store="$work/objects" "$work/firmware" "$work/kernel/firmware-light.composefs"
+    PATH="$work/bin:$PATH" cfs mkimage --digest-store="$work/objects" "$work/firmware" "$work/kernel/firmware-light.composefs"
     mv "$work/objects" "$work/immutable-objects"
     mkdir "$work/objects"
     local f object
@@ -96,8 +96,7 @@ signing_boundary() {
     done
     (
         export PATH="$work/sign-tools:/usr/bin:/bin"
-        ! command -v mkcomposefs
-        ! command -v composefs-info
+        ! command -v cfs
         SECRETS="$work/keys" SIGNING_KEYS_REQUIRED=0 \
             bash "$work/bin/sign.sh" sign-boot "$work/signed" "$work/kernel" "$work/input"
     )
@@ -110,10 +109,10 @@ signing_boundary() {
         [[ "$work/release/img/$name" -ef "$work/release/img/composefs/objects/$object" ]]
         [[ ! "$work/release/img/$name" -ef "$work/signed/img/$name" ]]
     done < "$work/release/img/slot.links"
-    PATH="$work/bin:$PATH" composefs-info --basedir="$work/release/img/composefs/objects" objects \
+    PATH="$work/bin:$PATH" cfs objects \
         "$work/release/img/slot.composefs" > "$work/slot.objects"
     while read -r object; do [[ -f "$work/release/img/composefs/objects/$object" ]]; done < "$work/slot.objects"
-    PATH="$work/bin:$PATH" composefs-info --basedir="$work/objects" objects "$work/kernel/firmware-light.composefs" > "$work/expected"
+    PATH="$work/bin:$PATH" cfs objects "$work/kernel/firmware-light.composefs" > "$work/expected"
     cut -f1 "$work/release/img/slot.links" >> "$work/expected"
     sort -u "$work/expected" -o "$work/expected"
     find "$work/release/img/composefs/objects" -type f |

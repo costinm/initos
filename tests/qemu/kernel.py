@@ -494,12 +494,12 @@ export PATH=/mnt/initos/opt/initos/bin:/mnt/initos/opt/busybox/bin:/opt/initos/b
 [ ! -e /run/initos/next ] && [ ! -L /run/initos/next ]
 [ "$(readlink /mnt/initos/opt/busybox/bin/sh)" = busybox ]
 [ "$(readlink /opt/busybox/bin/sh)" = busybox ]
-for tool in initos cfsctl nix-composefs regctl crane umoci composefs-info mount.composefs; do
+for tool in initos cfs nix-cfs regctl crane umoci; do
     [ -x "/opt/initos/bin/$tool" ]
 done
 initos --help >/dev/null
-cfsctl --help >/dev/null
-nix-composefs --help >/dev/null
+cfs --help >/dev/null
+nix-cfs --help >/dev/null
 regctl version >/dev/null
 crane version >/dev/null
 umoci --version >/dev/null

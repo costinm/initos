@@ -14,7 +14,7 @@ if [[ -n "${INITOS_OCI_PACKAGE:-}" ]]; then
     for tool in env sh tar gzip find sed grep awk comm install; do
         [[ "$(readlink "$package/bin/$tool")" = busybox ]]
     done
-    for tool in bash busybox jq crane regctl umoci fsverity composefs-info; do
+    for tool in bash busybox jq crane regctl umoci fsverity cfs; do
         headers=$(readelf -lW -dW "$package/bin/$tool")
         ! grep -Eq 'INTERP|[(]NEEDED[)]' <<< "$headers"
     done
@@ -25,7 +25,7 @@ if [[ -n "${INITOS_OCI_PACKAGE:-}" ]]; then
     cp -a "$package/bin" "$isolated/opt/initos/"
     mkdir -p "$isolated/fixture/source" "$isolated/fixture/objects"
     printf fixture > "$isolated/fixture/source/file"
-    "${INITOS_TEST_MKCOMPOSEFS:-mkcomposefs}" \
+    "${INITOS_TEST_CFS:-cfs}" mkimage \
         --digest-store="$isolated/fixture/objects" "$isolated/fixture/source" "$isolated/fixture/image"
     bwrap --unshare-all --die-with-parent --new-session \
         --bind "$isolated" / --proc /proc --dev /dev --dir /tmp \
@@ -76,7 +76,7 @@ trap '[[ -z "$registry_pid" ]] || kill "$registry_pid" 2>/dev/null || true; chmo
 if [[ -d "$root/target/nix/signer/bin" ]]; then
     PATH="$PATH:$root/target/nix/signer/bin"
 fi
-for tool in regctl umoci jq crane python3 composefs-info mkcomposefs fsverity openssl; do command -v "$tool" >/dev/null; done
+for tool in regctl umoci jq crane python3 cfs fsverity openssl; do command -v "$tool" >/dev/null; done
 script="$root/sidecar/bin/initos-oci"
 source <(sed '/^case "${1:-}" in/,$d' "$script")
 export REGCTL_CONFIG="$work/regctl.json"
@@ -166,9 +166,9 @@ sign_fixture() (
     source "$root/sidecar/bin/sign.sh"
     SECRETS="$work/keys" SIGNING_KEYS_REQUIRED=1 image "$work/release/img" "$name"
 )
-mkcomposefs --digest-store="$work/release/img/composefs/objects" "$work/fw" "$work/release/img/firmware-light.composefs"
+cfs mkimage --digest-store="$work/release/img/composefs/objects" "$work/fw" "$work/release/img/firmware-light.composefs"
 cp "$work/release/img/firmware-light.composefs" "$work/boot/"
-mkcomposefs --digest-store="$work/release/img/composefs/objects" "$work/boot" "$work/release/img/slot.composefs"
+cfs mkimage --digest-store="$work/release/img/composefs/objects" "$work/boot" "$work/release/img/slot.composefs"
 for image in slot.composefs firmware-light.composefs; do
     sign_fixture "$image"
 done
@@ -184,7 +184,7 @@ for component in objects firmware; do
     [[ ! -e "$work/$component-import/bundle/rootfs/objects/$stale" ]]
     image=slot.composefs
     [[ "$component" != firmware ]] || image=firmware-light.composefs
-    composefs-info --basedir="$work/$component-import/bundle/rootfs/objects" objects "$work/release/img/$image" | sort > "$work/$component.expected"
+    cfs objects "$work/release/img/$image" | sort > "$work/$component.expected"
     find "$work/$component-import/bundle/rootfs/objects" -type f | sed "s#^$work/$component-import/bundle/rootfs/objects/##" | sort > "$work/$component.actual"
     diff "$work/$component.expected" "$work/$component.actual"
 done
@@ -218,7 +218,7 @@ diff -r "$work/firmware-import/bundle/rootfs/objects" "$work/legacy-import/bundl
         [[ ! "$work/packed/img/$name" -ef "$work/signed/img/$name" ]]
     done < "$work/packed/img/slot.links"
     [[ ! -e "$work/packed/img/composefs/objects/$stale" ]]
-    composefs-info --basedir="$work/packed/img/composefs/objects" objects "$work/packed/img/slot.composefs" > "$work/packed.closure"
+    cfs objects "$work/packed/img/slot.composefs" > "$work/packed.closure"
     digest=$(fsverity digest "$work/packed/img/slot.composefs")
     printf '%s' "${digest%% *}" | sed 's/^sha256://' | xxd -r -p > "$work/packed.digest"
     openssl dgst -sha256 -verify "$work/keys/public.pem" \
@@ -282,8 +282,7 @@ done
     ! grep -q 'blob-fetch.*ref=.*-firmware@' "$work/prepare-again.log"
     receipt="$UPDATE_DIR/boot-cfs/.firmware-layers"
     [[ -s "$receipt" ]]
-    object=$(composefs-info --basedir="$UPDATE_DIR/boot-cfs/objects" \
-        objects "$work/packed/img/firmware-light.composefs" | sed -n '1p')
+    object=$(cfs objects "$work/packed/img/firmware-light.composefs" | sed -n '1p')
     rm "$UPDATE_DIR/boot-cfs/objects/$object"
     prepare_oci "$ref" > "$work/prepare-repair.log" 2>&1
     grep -q 'already applied' "$work/prepare-repair.log"
@@ -334,9 +333,9 @@ wrapper_tag=$(regctl tag ls "$registry/wrapper" | grep -E '^[0-9]{8}T[0-9]{6}Z$'
 diff <(manifest "$registry/wrapper:latest") <(manifest "$registry/wrapper:$wrapper_tag")
 manifest "$registry/wrapper-firmware:latest" > "$work/firmware-before"
 head -c 4096 /dev/urandom > "$work/fw/added"
-mkcomposefs --digest-store="$work/release/img/composefs/objects" "$work/fw" "$work/release/img/firmware-light.composefs"
+cfs mkimage --digest-store="$work/release/img/composefs/objects" "$work/fw" "$work/release/img/firmware-light.composefs"
 cp "$work/release/img/firmware-light.composefs" "$work/boot/"
-mkcomposefs --digest-store="$work/release/img/composefs/objects" "$work/boot" "$work/release/img/slot.composefs"
+cfs mkimage --digest-store="$work/release/img/composefs/objects" "$work/boot" "$work/release/img/slot.composefs"
 sign_fixture firmware-light.composefs
 sign_fixture slot.composefs
 INITOS_OCI="http://$registry/wrapper" bash "$script" publish "$work/release" "$registry/wrapper" fixture-delta "$work/fixture-delta.refs"
@@ -408,7 +407,7 @@ exit 0
 SH
 manifest "$registry/initos:latest" > "$work/latest-before"
 printf another-release >> "$work/boot/initos.erofs"
-mkcomposefs --digest-store="$work/release/img/composefs/objects" "$work/boot" "$work/release/img/slot.composefs"
+cfs mkimage --digest-store="$work/release/img/composefs/objects" "$work/boot" "$work/release/img/slot.composefs"
 sign_fixture slot.composefs
 INITOS_PUBLISH_LATEST=0 OCI_INSECURE=1 bash "$script" publish "$work/release" \
     "$registry/initos" 20261116T130000Z "$work/date.refs"

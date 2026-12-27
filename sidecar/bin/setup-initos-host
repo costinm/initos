@@ -426,14 +426,13 @@ _initos_bin() {
   return 1
 }
 
-# _composefs_info - path of composefs-info (needed only to enumerate the
-# objects an image references). Hosts without nix may not have it.
-_composefs_info() {
-  if [ "${INITOS_TRUSTED_RECOVERY:-0}" = 1 ] && [ -x "$UPDATE_DIR/tools/composefs-info" ]; then
-    echo "$UPDATE_DIR/tools/composefs-info"; return 0
+# _cfs_bin - path of cfs (used to enumerate and verify composefs object closures).
+_cfs_bin() {
+  if [ "${INITOS_TRUSTED_RECOVERY:-0}" = 1 ] && [ -x "$UPDATE_DIR/tools/cfs" ]; then
+    echo "$UPDATE_DIR/tools/cfs"; return 0
   fi
-  command -v composefs-info 2>/dev/null && return 0
-  for b in /nix/store/*-composefs-*/bin/composefs-info; do
+  command -v cfs 2>/dev/null && return 0
+  for b in /mnt/initos/opt/initos/bin/cfs /opt/initos/bin/cfs; do
     [ -x "$b" ] && { echo "$b"; return 0; }
   done
   return 1
@@ -575,7 +574,7 @@ boot_trial_status() {
   local initos_bin=/opt/initos/bin tool
   [ -d /mnt/initos/opt/initos/bin ] && initos_bin=/mnt/initos/opt/initos/bin
   sha256sum "$initos_bin/setup-initos-host" "$initos_bin/initos-oci"
-  for tool in initos regctl composefs-info mount.composefs; do
+  for tool in initos regctl cfs; do
     test -x "$initos_bin/$tool" || return 1
   done
   findmnt /
@@ -619,13 +618,13 @@ cas_verity() {
 
 # cas_copy_closure IMAGE SRC_OBJECTS DEST_OBJECTS - copy only the objects the
 # composefs IMAGE references (no-clobber). Used to build minimal copies: a USB
-# stick, or a staging dir. Needs composefs-info.
+# stick, or a staging dir. Needs cfs.
 cas_copy_closure() {
   local image src dest cfs list rc
   image=$1 src=$2 dest=$3
-  cfs=$(_composefs_info) || { echo "cas_copy_closure: composefs-info not found" >&2; return 1; }
+  cfs=$(_cfs_bin) || { echo "cas_copy_closure: cfs not found" >&2; return 1; }
   list=$(mktemp)
-  "$cfs" --basedir="$src" objects "$image" > "$list" || { rm -f "$list"; return 1; }
+  "$cfs" objects "$image" > "$list" || { rm -f "$list"; return 1; }
   mkdir -p "$dest"
   rsync -a --ignore-existing --files-from="$list" "$src/" "$dest/"
   rc=$?
@@ -637,8 +636,8 @@ cas_copy_closure() {
 # Fail closed: a verified image is not usable until its closure is present.
 cas_missing() {
   local cfs out
-  cfs=$(_composefs_info) || { echo "cas_missing: composefs-info required" >&2; return 1; }
-  out=$("$cfs" --basedir="$1" missing-objects "$2") || return 1
+  cfs=$(_cfs_bin) || { echo "cas_missing: cfs required" >&2; return 1; }
+  out=$("$cfs" objects --missing --basedir="$1" "$2") || return 1
   [ -z "$out" ] || { echo "ERROR: missing objects for $2:"; echo "$out" | head -5; return 1; }
 }
 
@@ -1202,35 +1201,24 @@ pull_slot() (
 # Read only the authenticated flat slot format produced by pack. Payload
 # files come from digest-named objects or inline ComposeFS data.
 _checkout_boot_slot() (
-  local metadata=$1 repo=$2 dest=$3 cfs object name size data
-  cfs=$(_composefs_info) || exit 1
-  "$cfs" dump "$metadata" > "$dest.dump" || exit 1
-  awk '
-    $1 == "/" && NR == 1 { next }
-    NF != 11 || $1 !~ /^\/[A-Za-z0-9_][A-Za-z0-9_.+-]*$/ ||
-    $3 !~ /^10[0-7][0-7][0-7][0-7]$/ || $2 !~ /^[0-9]+$/ { exit 1 }
-    seen[$1]++ { exit 1 }
-    $9 == "-" {
-      if ($11 != "-") exit 1
-      data = $10
-      gsub(/\\(\\|n|r|t|x[0-9a-fA-F][0-9a-fA-F])/, "", data)
-      if (index(data, "\\")) exit 1
-      print $9, substr($1, 2), $2, $10
-      next
-    }
-    $10 != "-" || $9 !~ /^[0-9a-f][0-9a-f]\/[0-9a-f]+$/ || length($9) != 65 { exit 1 }
-    { digest = $9; sub("/", "", digest); if (digest != $11) exit 1 }
-    { print $9, substr($1, 2), $2, "-" }
-  ' "$dest.dump" > "$dest.links" || exit 1
-  while read -r object name size data; do
-    if [ "$object" = "-" ]; then
-      if [ "$size" = 0 ] && [ "$data" = "-" ]; then data=""; fi
-      printf '%b' "$data" > "$dest/$name" || exit 1
-    else
-      ln -T "$repo/$object" "$dest/$name" || exit 1
-    fi
-    [ "$(stat -c %s "$dest/$name")" = "$size" ] || exit 1
-  done < "$dest.links"
+  local metadata=$1 repo=$2 dest=$3 cfs cas entry name
+  cfs=$(_cfs_bin) || exit 1
+  cas=${repo%/objects}
+  [ "$cas/objects" = "$repo" ] || exit 1
+  CFS_CAS="$cas" "$cfs" checkout "$metadata" "$dest" >/dev/null || exit 1
+  for entry in "$dest"/* "$dest"/.*; do
+    name=${entry##*/}
+    case "$name" in .|..) continue ;; esac
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    [ -f "$entry" ] && [ ! -L "$entry" ] || exit 1
+    case "$name" in
+      [A-Za-z0-9_]*) ;;
+      *) exit 1 ;;
+    esac
+    case "$name" in
+      *[!A-Za-z0-9_.+-]*) exit 1 ;;
+    esac
+  done
   [ -s "$dest/boot-initos-signed.vfat" ] && [ -s "$dest/initos.erofs" ] &&
     [ -s "$dest/firmware-light.composefs" ]
 )

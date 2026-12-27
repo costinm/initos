@@ -69,7 +69,7 @@ need() {
 # Copy only the selected signed firmware closure, dereferencing store symlinks.
 release_copy_closure() {
     local image=$1 source=$2 dest=$3 object
-    composefs-info --basedir="$source" objects "$image" > "$stage/firmware.inventory"
+    cfs objects "$image" > "$stage/firmware.inventory"
     mkdir -p "$dest"
     while IFS= read -r object; do
         [[ "$object" =~ ^[0-9a-f]{2}/[0-9a-f]{62}$ ]] || return 1
@@ -111,7 +111,7 @@ slot_composefs() {
         ln "$f" "$stage/slot/"
     done
     # No --digest-store: generate metadata without copying large payloads.
-    mkcomposefs --use-epoch --threads=1 "$stage/slot" "$d/slot.composefs"
+    cfs mkimage --mtime 0 --threads 1 "$stage/slot" "$d/slot.composefs"
     SIGNING_KEYS_REQUIRED=1 sign.sh image "$d" slot.composefs
     slot_links "$d"
     rm -rf "$stage/slot"
@@ -123,7 +123,7 @@ pack() (
     local signed="${1:?signed boot directory}" firmware="${2:?firmware objects}" release="${3:?release directory}"
     local stage f name
     [ -n "${SECRETS:-}" ] || { echo "ERROR: pack requires explicit SECRETS" >&2; exit 1; }
-    for tool in mkcomposefs composefs-info fsverity sign.sh flock; do need "$tool"; done
+    for tool in cfs fsverity sign.sh flock; do need "$tool"; done
     signed=$(realpath "$signed")
     mkdir -p "$(dirname "$release")"
     release="$(cd "$(dirname "$release")" && pwd)/$(basename "$release")"
@@ -194,7 +194,7 @@ release_index() {
 export_release() (
     local release="${1:?release directory}" output="${2:?OCI layout}" stage img kind
     need regctl
-    need composefs-info
+    need cfs
     [ -d "$release/img/composefs/objects" ] || {
         echo "ERROR: expected unpacked signed release/img/composefs/objects" >&2; exit 1;
     }
@@ -244,7 +244,7 @@ publish() (
         echo "ERROR: publish requires REGISTRY/PREFIX or INITOS_OCI" >&2; exit 2;
     }
     need regctl
-    need composefs-info
+    need cfs
     [ -d "$release/img/composefs/objects" ] || {
         echo "ERROR: expected unpacked signed release/img/composefs/objects" >&2; exit 1;
     }
@@ -330,13 +330,13 @@ publish() (
     [ "${INITOS_PUBLISH_LATEST:-1}" != 1 ] || echo "release=$prefix:$channel"
 )
 
-# Build-only composefs-info enumeration. Symlinks avoid another payload-sized
+# Build-only cfs object enumeration. Symlinks avoid another payload-sized
 # staging copy; baseline materializes regular, epoch-stamped transport files.
 closure_objects() {
     local image=$1 source=$2 dest=$3 object
-    need composefs-info
+    need cfs
     mkdir -p "$dest"
-    composefs-info --basedir="$source" objects "$image" > "$dest.inventory"
+    cfs objects "$image" > "$dest.inventory"
     while IFS= read -r object; do
         [[ "$object" =~ ^[0-9a-f]{2}/[0-9a-f]{62}$ ]] || {
             echo "ERROR: invalid closure object: $object" >&2; return 1;
@@ -625,7 +625,7 @@ import_oci() {
     [ "$(id -u)" -eq 0 ] || { echo "ERROR: import must run as root" >&2; exit 1; }
     [ -f "${composefs_image}" ] || { echo "ERROR: composefs image not found: ${composefs_image}" >&2; exit 1; }
     need fsverity
-    need composefs-info
+    need cfs
     need regctl
     need umoci
     install -d -m 0755 "${root}" "${root}/objects"
@@ -653,7 +653,7 @@ import_oci() {
             }
         fi
     done
-    composefs-info --basedir="${objects}" missing-objects "${composefs_image}"
+    cfs objects --missing --basedir="${objects}" "${composefs_image}"
     trap - EXIT
     chmod -R u+w "${layout}" "${bundle}" 2>/dev/null || true
     rm -rf -- "${layout}" "${bundle}"
@@ -704,8 +704,8 @@ import_docker() {
     done
 
     if [ -n "${composefs_image}" ]; then
-        need composefs-info
-        composefs-info --basedir="${objects}" missing-objects "${composefs_image}"
+        need cfs
+        cfs objects --missing --basedir="${objects}" "${composefs_image}"
     fi
     trap - EXIT
     chmod -R u+w "${stage}" 2>/dev/null || true

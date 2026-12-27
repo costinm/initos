@@ -52,8 +52,8 @@ COPY . .
 RUN set -eu; \
     CARGO_PROFILE_RELEASE_DEBUG=0 \
     CARGO_PROFILE_RELEASE_STRIP=symbols \
-    cargo build --release --target x86_64-unknown-linux-musl --bin initos; \
-    for bin in /ws/initos/target/x86_64-unknown-linux-musl/release/initos; do \
+    cargo build --release --target x86_64-unknown-linux-musl --bin initos --bin initos-initrd --bin initos-login; \
+    for bin in /ws/initos/target/x86_64-unknown-linux-musl/release/initos /ws/initos/target/x86_64-unknown-linux-musl/release/initos-initrd /ws/initos/target/x86_64-unknown-linux-musl/release/initos-login; do \
         [ -x "$bin" ] || { echo "ERROR: missing executable $bin" >&2; exit 1; }; \
         readelf -h "$bin" >/dev/null; \
         if readelf -lW "$bin" | grep -F INTERP >/dev/null; then \
@@ -81,6 +81,8 @@ ENV KERNEL_BZIMAGE=${KERNEL_BZIMAGE}
 WORKDIR /ws/initos
 COPY . .
 COPY --from=rust-builder /ws/initos/target/x86_64-unknown-linux-musl/release/initos /ws/initos/target/x86_64-unknown-linux-musl/release/initos
+COPY --from=rust-builder /ws/initos/target/x86_64-unknown-linux-musl/release/initos-initrd /ws/initos/target/x86_64-unknown-linux-musl/release/initos-initrd
+COPY --from=rust-builder /ws/initos/target/x86_64-unknown-linux-musl/release/initos-login /ws/initos/target/x86_64-unknown-linux-musl/release/initos-login
 COPY --from=rust-builder /ws/initos/target/x86_64-unknown-uefi/release/efi.efi /ws/initos/target/x86_64-unknown-uefi/release/efi.efi
 RUN ./scripts/build.sh build_initos
 RUN ./scripts/build.sh build_boot

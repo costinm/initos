@@ -15,32 +15,11 @@
         let
           pkgs = import nixpkgs { inherit system; };
 
-          cfsctl = pkgs.pkgsStatic.rustPlatform.buildRustPackage {
-            pname = "cfsctl";
-            version = "0.10.0";
-            src = pkgs.fetchCrate {
-              crateName = "composefs-ctl";
-              version = "0.10.0";
-              sha256 = "sha256-mtLjAVMKpkDzUq8ewgQkj89u/bqc0ugAfjILrO4oYPI=";
-            };
-            cargoHash = "sha256-uuTN0V11xKgh5jHWRPHttRJRSlFuICvZDa6HJjcc8H8=";
-            noDefaultFeatures = true;
-            features = [ "oci" "pre-6.15" ];
-            nativeBuildInputs = [ pkgs.pkg-config ];
-            buildInputs = with pkgs.pkgsStatic; [ openssl zlib zstd ];
-          };
-          composefsTools = pkgs.pkgsStatic.composefs;
-          cfsMkcomposefs = pkgs.runCommand "cfs-mkcomposefs" { } ''
-            mkdir -p "$out/bin"
-            ln -s ${cfsctl}/bin/cfsctl "$out/bin/mkcomposefs"
-          '';
-
           ociCrane = pkgs.pkgsStatic.go-containerregistry;
           ociRegctl = pkgs.pkgsStatic.regclient;
           ociUmoci = pkgs.pkgsStatic.umoci;
 
           signRuntimeDeps = with pkgs; [
-            cfsMkcomposefs
             coreutils
             diffutils
             erofs-utils
@@ -66,9 +45,6 @@
           initos-dev = pkgs.symlinkJoin {
             name = "initos-dev";
             paths = [
-              (pkgs.lib.hiPrio cfsMkcomposefs)
-              (pkgs.lib.lowPrio composefsTools)
-              cfsctl
               ociCrane
               ociRegctl
               ociUmoci
@@ -98,8 +74,6 @@
             postBuild = ''
               mkdir -p "$out/share/initos-dev"
               ln -s ${pkgs.pkgsStatic.busybox}/bin/busybox "$out/share/initos-dev/busybox"
-              ln -s ${composefsTools} "$out/share/initos-dev/composefs-tools"
-              ln -s ${cfsctl} "$out/share/initos-dev/cfsctl"
               ln -s ${pkgs.pkgsStatic.bubblewrap}/bin/bwrap "$out/share/initos-dev/bwrap"
               cat > "$out/bin/activate" <<'EOF'
 # Source this file (do not execute): . <devenv>/bin/activate
@@ -150,8 +124,6 @@ _devenv_set INITOS_DEV "$_devenv_root"
 _devenv_set_default USE_BUSYBOX "$_devenv_root/share/initos-dev/busybox"
 _devenv_set_default BUSYBOX "$USE_BUSYBOX"
 _devenv_set_default INITOS_TEST_BUSYBOX "$USE_BUSYBOX"
-_devenv_set_default COMPOSEFS_TOOLS_PKG "$_devenv_root/share/initos-dev/composefs-tools"
-_devenv_set_default CFSCTL_PKG "$_devenv_root/share/initos-dev/cfsctl"
 _devenv_set_default BWRAP_BIN "$_devenv_root/share/initos-dev/bwrap"
 
 _devenv_path_prepend "$_devenv_root/bin"
@@ -187,7 +159,7 @@ EOF
         in
         {
           default = initos-dev;
-          inherit initos-dev cfsctl composefsTools ociCrane ociRegctl ociUmoci;
+          inherit initos-dev ociCrane ociRegctl ociUmoci;
         }
       );
     };

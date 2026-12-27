@@ -281,8 +281,7 @@ in
     wget
     curl
     git
-    # nix-composefs, cfsctl (also mkcomposefs), composefs-info and
-    # mount.composefs come from the signed slot, as does the mesh runtime.
+    # cfs, nix-cfs, and cfs-oci come from the signed slot, as does the mesh runtime.
     fsverity-utils
     jq
 

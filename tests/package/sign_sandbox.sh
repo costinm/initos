@@ -155,9 +155,13 @@ check_sig() {
 check_file "${OUT}/img/initos.erofs"
 check_sig "${OUT}/img/initos.erofs"
 if [ -n "${KERNEL_DIR:-}" ]; then
-    if [ -f "${KERNEL_DIR}/firmware-light.composefs" ]; then
+    if [ -d "${KERNEL_DIR}/firmware" ] || [ -f "${KERNEL_DIR}/firmware-light.composefs" ]; then
         check_file "${OUT}/img/firmware-light.composefs"
         check_sig "${OUT}/img/firmware-light.composefs"
+    fi
+    if [ -e "${OUT}/img/firmware.erofs" ]; then
+        echo "FAIL: unexpected firmware.erofs" >&2
+        exit 1
     fi
     for m in "${OUT}"/img/modules-*.erofs; do
         if [ -f "$m" ]; then

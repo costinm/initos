@@ -97,7 +97,7 @@
 
       # ── Runtime deps for signing ────────────────────────────────────────
       signRuntimeDeps = with pkgs; [
-        cfsMkcomposefs
+        nixComposefs
         coreutils
         diffutils
         erofs-utils
@@ -123,15 +123,58 @@
         inherit nixpkgs flake-utils;
       };
       sshMesh = ssh-mesh.packages.${system}.default;
-      # Upstream now supplies the static musl package.
-      dmeshPkg = dmesh.packages.${system}.dmesh.overrideAttrs (old: {
-        # Use the Git revisions in dmesh's Cargo.lock for ssh-mesh and fval.
-        cargoDeps = pkgs.rustPlatform.importCargoLock {
+      wpaSupplicantNan = dmesh.packages.${system}.wpa-supplicant-nan;
+      dmeshPkg = pkgs.pkgsStatic.rustPlatform.buildRustPackage {
+        pname = "dmesh";
+        version = "0.1.0";
+        src = pkgs.lib.cleanSourceWith {
+          src = dmesh;
+          filter = path: type:
+            let name = builtins.baseNameOf (toString path);
+            in !(builtins.elem name [ ".git" "target" "result" ".vscode" ".agents" "android" ]);
+        };
+        cargoLock = {
           lockFile = "${dmesh}/Cargo.lock";
           allowBuiltinFetchGit = true;
         };
-        nativeBuildInputs = (old.nativeBuildInputs or []) ++ [ pkgs.binutils ];
-        postFixup = (old.postFixup or "") + ''
+        postPatch = ''
+          cat >> Cargo.toml <<'EOF'
+          [patch."https://github.com/costinm/ssh-mesh"]
+          ssh-mesh = { path = "${ssh-mesh}/crates/ssh-mesh" }
+          mesh = { path = "${ssh-mesh}/crates/mesh" }
+          quic-base = { path = "${ssh-mesh}/crates/quic-base" }
+          quic-link = { path = "${ssh-mesh}/crates/quic-link" }
+          quic-mux = { path = "${ssh-mesh}/crates/quic-mux" }
+          quic-relay = { path = "${ssh-mesh}/crates/quic-relay" }
+          quic-tools = { path = "${ssh-mesh}/crates/quic-tools" }
+          EOF
+        '';
+        doCheck = false;
+        env.RUSTFLAGS = "-C target-feature=+crt-static";
+        cargoBuildFlags = [
+          "-p" "lmesh"
+          "-p" "mesh-tun"
+          "-p" "dmeshtui"
+        ];
+        nativeBuildInputs = [ pkgs.makeWrapper pkgs.binutils ];
+        postInstall = ''
+          install -Dm644 crates/lmesh/resources/tools.json "$out/share/mesh/schemas/lmesh/1/tools.json"
+          install -Dm644 crates/lmesh/mesh-init/lmesh.toml "$out/etc/mesh-init/lmesh.toml"
+          ln -sfn ../share/mesh/schemas "$out/etc/schemas"
+          mkdir -p "$out/opt"
+          ln -sfn .. "$out/opt/dmesh"
+          for tool in wpa_supplicant wpa_cli; do
+            if [ -x "${wpaSupplicantNan}/sbin/$tool" ]; then
+              install -Dm755 "${wpaSupplicantNan}/sbin/$tool" "$out/bin/$tool"
+            elif [ -x "${wpaSupplicantNan}/bin/$tool" ]; then
+              install -Dm755 "${wpaSupplicantNan}/bin/$tool" "$out/bin/$tool"
+            else
+              echo "missing $tool in ${wpaSupplicantNan}" >&2
+              exit 1
+            fi
+          done
+        '';
+        postFixup = ''
           for tool in lmesh mesh-tun wpa_supplicant wpa_cli; do
             test -x "$out/bin/$tool"
             headers=$(readelf -lW -dW "$out/bin/$tool") || exit 1
@@ -141,39 +184,11 @@
             fi
           done
         '';
-      });
+      };
       nixComposefs = nix-composefs.packages.${system}.nixComposefs.overrideAttrs {
         # Upstream 8b60bca1 mount_cli test assumes host /sys/firmware/efi/efivars in the Nix sandbox.
         doCheck = false;
       };
-      # cfsctl - the composefs-rs CLI, managing the repository format that
-      # nix-composefs emits (--cas: objects/ + images/refs roots + gc).
-      # composefs-rs ships no flake and is not in nixpkgs yet, so build
-      # from the published crates.io tarball. The heavy optional C links
-      # (fuse, ostree/containers-storage) are disabled; oci keeps registry
-      # and OCI-layout repo management. Runtime registry ops spawn skopeo
-      # (packaged alongside); local layouts - e.g. 'oras cp --to-oci-layout'
-      # mirrors - are read directly, no daemon needed.
-      cfsctl = pkgs.pkgsStatic.rustPlatform.buildRustPackage {
-        pname = "cfsctl";
-        version = "0.10.0";
-        src = pkgs.fetchCrate {
-          crateName = "composefs-ctl";
-          version = "0.10.0";
-          sha256 = "sha256-mtLjAVMKpkDzUq8ewgQkj89u/bqc0ugAfjILrO4oYPI=";
-        };
-        cargoHash = "sha256-uuTN0V11xKgh5jHWRPHttRJRSlFuICvZDa6HJjcc8H8=";
-        noDefaultFeatures = true;
-        features = [ "oci" "pre-6.15" ];
-        nativeBuildInputs = [ pkgs.pkg-config ];
-        buildInputs = with pkgs.pkgsStatic; [ openssl zlib zstd ];
-      };
-      composefsTools = pkgs.pkgsStatic.composefs;
-      # Rust multicall CLI; do not confuse this with the remaining C tools.
-      cfsMkcomposefs = pkgs.runCommand "cfs-mkcomposefs" {} ''
-        mkdir -p "$out/bin"
-        ln -s ${cfsctl}/bin/cfsctl "$out/bin/mkcomposefs"
-      '';
       # OCI tooling shipped in the sidecar (static musl, so any host can be
       # an OCI client or serve as a registry):
       #   crane   - push/pull/copy and `crane registry serve` (local registry)
@@ -204,7 +219,7 @@
           ${ociUmoci}/bin/umoci ${pkgs.pkgsStatic.bash}/bin/bash \
           ${pkgs.pkgsStatic.jq}/bin/jq \
           ${pkgs.pkgsStatic.fsverity-utils}/bin/fsverity \
-          ${composefsTools}/bin/composefs-info; do
+          ${nixComposefs}/bin/cfs; do
           cp -L --remove-destination "$tool" "$out/bin/"
         done
         cp ${./sidecar/bin/initos-oci} "$out/bin/initos-oci"
@@ -286,8 +301,6 @@
         export INITOS_LOGIN_BIN="${initos}/bin/initos-login"
         export EFI_BIN="${efi}/bin/efi.efi"
         export NIX_COMPOSEFS_PKG="${nixComposefs}"
-        export COMPOSEFS_TOOLS_PKG="${composefsTools}"
-        export CFSCTL_PKG="${cfsctl}"
         export OCI_CRANE_PKG="${ociCrane}"
         export OCI_REGCTL_PKG="${ociRegctl}"
         export OCI_UMOCI_PKG="${ociUmoci}"
@@ -319,7 +332,7 @@
         find "$out/staging" -type d -exec chmod u+w {} +
         rm -rf "$out/artifacts" "$out/staging"
 
-        # Wrap sign.sh and initos-oci portably so they work in a Nix profile or mounted at /mnt/initos-signer/bin
+        # Wrap sign.sh and initos-oci portably so they work in a Nix profile or container root
         for script in sign.sh initos-oci; do
           mv "$out/bin/$script" "$out/bin/.$script-wrapped"
           cat > "$out/bin/$script" <<EOF
@@ -368,10 +381,9 @@
         # Fetchable as one file with regctl; use the portable runtime only.
         tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
           -cf - -C opt/initos bin share | gzip -n > initos-installer.tar.gz
-        cp -L ${nixComposefs}/bin/{nix-cfs,cfs-sync,cfs-oci} ${cfsctl}/bin/cfsctl opt/initos/bin/
+        cp -L ${nixComposefs}/bin/{cfs,nix-cfs,cfs-oci} opt/initos/bin/
         ln -sf nix-cfs opt/initos/bin/nix-composefs
-        ln -sf cfs-sync opt/initos/bin/composefs-sync
-        ln -sf cfsctl opt/initos/bin/mkcomposefs
+        ln -sf cfs opt/initos/bin/composefs-sync
       '';
       signerImageConfig = {
         Entrypoint = [ "/bin/sign.sh" ];
@@ -413,8 +425,6 @@
       dev-inputs = pkgs.runCommand "initos-dev-inputs" {} ''
         mkdir -p "$out"
         ln -s ${pkgs.pkgsStatic.busybox}/bin/busybox "$out/busybox"
-        ln -s ${composefsTools} "$out/composefs-tools"
-        ln -s ${cfsctl} "$out/cfsctl"
         ln -s ${nixComposefs} "$out/nix-composefs"
         ln -s ${initos-registry-tools} "$out/oci-runtime"
         ln -s ${sshMesh} "$out/ssh-mesh"
@@ -552,7 +562,7 @@
       packages.${system} = {
         inherit initos-bwrap;
         inherit (vmFlake.packages.${system}) vm-image;
-        inherit initos efi sshMesh initos-signer initos-install-tools initos-host-tools initos-registry-tools initos-registry-service docker-host-tools-image docker-nix-sync-image docker-signer-tools-image docker-host-runtime-image deps dev-inputs qemu-activation-tools initos-host vm nixComposefs cfsctl cfsMkcomposefs composefsTools ociCrane ociRegctl ociUmoci dmeshPkg;
+        inherit initos efi sshMesh initos-signer initos-install-tools initos-host-tools initos-registry-tools initos-registry-service docker-host-tools-image docker-nix-sync-image docker-signer-tools-image docker-host-runtime-image deps dev-inputs qemu-activation-tools initos-host vm nixComposefs ociCrane ociRegctl ociUmoci dmeshPkg;
         default = initos-signer;
       };
     };

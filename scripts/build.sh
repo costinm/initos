@@ -15,9 +15,8 @@
 #   USE_BUSYBOX   — path to static busybox binary (sidecar + dev initrd only)
 #   KERNEL_BZIMAGE — path to a kernel bzImage
 #   KERNEL_DIR     — directory containing bzImage
-# For sidecar and tool packaging, also supply COMPOSEFS_TOOLS_PKG,
-# CFSCTL_PKG, NIX_COMPOSEFS_PKG and OCI_RUNTIME_PKG.
-# Build tools must already be on PATH.
+# For sidecar and tool packaging, also supply NIX_COMPOSEFS_PKG and OCI_RUNTIME_PKG.
+# Auto-sources ~/opt/rust-dev and ~/opt/initos-dev (or /mnt, /opt) when build tools are not already on PATH.
 
 set -euo pipefail
 
@@ -42,14 +41,24 @@ export src out
 
 ARTIFACTS="${out}/artifacts"
 
-# 1. Rust binaries: EFI loader and the helper binary.
-# May run directly in a dev container.
-build_rust() {
-    (
-        cd "${src}"
-        cargo build --release --target "${MUSL_TARGET}" --bin initos --bin initos-initrd --bin initos-login
-        cargo build --release --target x86_64-unknown-uefi --bin efi
-    )
+use_env() {
+    local env=$1 ref=$2 check=${3:-} p
+    [[ -n $check ]] && command -v "$check" >/dev/null 2>&1 && return 0
+    for p in "${HOME:-}/opt/$env/bin/activate" "/mnt/$env/bin/activate" "/opt/$env/bin/activate"; do
+        if [[ -r $p ]]; then . "$p"; return 0; fi
+    done
+    printf 'Missing %s. Setup:\n  nix build %s -o ~/opt/%s\n' "$env" "$ref" "$env" >&2
+    return 1
+}
+
+build() {
+    use_env rust-dev "github:costinm/ssh-mesh?dir=devenv#rust-dev" cargo
+    (cd "${src}" && cargo build --release --target "${MUSL_TARGET}" --bin initos --bin initos-initrd --bin initos-login)
+}
+
+efi() {
+    use_env rust-dev "github:costinm/ssh-mesh?dir=devenv#rust-dev" cargo
+    (cd "${src}" && cargo build --release --target x86_64-unknown-uefi --bin efi)
 }
 
 
@@ -104,44 +113,6 @@ _stage_mesh_stack() {
         ln -s ../share/mesh/schemas "${staging_dir}/opt/dmesh/etc/schemas"
         chmod -R u+w "${staging_dir}/opt/dmesh"
     fi
-}
-
-# Required host CAS tools belong in both the sidecar and artifacts/bin.
-# Never reuse a stale artifact or silently produce an incomplete sidecar.
-_stage_composefs_tools() {
-    local dest="${1:?Usage: _stage_composefs_tools <bin-dir>}"
-    local pkg tools tool output headers
-    command -v readelf >/dev/null 2>&1 || {
-        echo "ERROR: readelf is required to verify static composefs tools" >&2
-        return 1
-    }
-    mkdir -p "${dest}"
-    for pkg in composefsTools cfsctl; do
-        case "${pkg}" in
-            composefsTools) tools="composefs-info mount.composefs"; output="${COMPOSEFS_TOOLS_PKG:-}" ;;
-            cfsctl) tools="cfsctl"; output="${CFSCTL_PKG:-}" ;;
-        esac
-        if [ -z "${output}" ]; then
-            echo "ERROR: set COMPOSEFS_TOOLS_PKG and CFSCTL_PKG" >&2
-            return 1
-        fi
-        for tool in ${tools}; do
-            [ -x "${output}/bin/${tool}" ] || {
-                echo "ERROR: ${pkg} is missing required tool ${tool}" >&2
-                return 1
-            }
-            headers=$(readelf -lW -dW "${output}/bin/${tool}") || return 1
-            if grep -Eq 'INTERP|[(]NEEDED[)]' <<< "${headers}"; then
-                echo "ERROR: ${tool} must be static (no interpreter or shared libraries)" >&2
-                return 1
-            fi
-            cp -L --remove-destination "${output}/bin/${tool}" "${dest}/${tool}"
-            chmod 755 "${dest}/${tool}"
-        done
-    done
-    # cfsctl's multicall entry point implements the tested C-compatible
-    # mkcomposefs CLI. Keep C inspection/mount helpers until separately tested.
-    ln -sf cfsctl "${dest}/mkcomposefs"
 }
 
 # The pinned input builds OpenSSL-free static musl binaries (cfs, nix-cfs,
@@ -282,7 +253,6 @@ _stage_sidecar() {
     if [ -d "$root/opt/ssh-mesh/share/mesh-init" ]; then
         ln -s ../../../initos/share/mesh-init/defaults "$root/opt/ssh-mesh/share/mesh-init/fallback"
     fi
-    _stage_composefs_tools "$bin"
     _stage_nix_composefs "$bin"
     _stage_oci_runtime "$bin"
     _stage_bwrap "$root"
@@ -370,15 +340,9 @@ build_bin() {
     chmod -R u+w "${ARTIFACTS}/share"
     cp --remove-destination "${INITOS_BIN:-$src/target/$MUSL_TARGET/$PROFILE/initos}" "${ARTIFACTS}/bin/initos"
     install -m755 "${INITOS_LOGIN_BIN:-$src/target/$MUSL_TARGET/$PROFILE/initos-login}" "${ARTIFACTS}/bin/initos-login" || return 1
-    _stage_composefs_tools "${ARTIFACTS}/bin"
     _stage_nix_composefs "${ARTIFACTS}/bin"
     _stage_oci_runtime "${ARTIFACTS}/bin"
     chmod 755 "${ARTIFACTS}/bin/"*
-}
-
-deps() {
-    echo "Activate initos-dev (nix build path:devenv#initos-dev -o ~/opt/initos-dev && . ~/opt/initos-dev/bin/activate)" >&2
-    exit 2
 }
 
 # Remove incremental packaging outputs only; retain signed releases and caches.
@@ -388,29 +352,20 @@ clean() {
     rm -rf -- "${out}/artifacts" "${out}/staging" "${out}/qemu" "${out}/disks" "${out}/test_efi" "${out}/nix-qemu"
 }
 
-help() {
-    cat <<'EOF'
-Usage: scripts/build.sh [FUNCTION [ARGS...]]
-  clean
-      Remove incremental packaging outputs, not signed releases or caches.
-      Keep signing keys outside target, in $HOME/.config/initos/signing/<keyid>.
-  build_rust | build_initos | build_boot | build_bin
-Without arguments: iterative unsigned build.
-For QEMU fixtures: bash tests/qemu/lib/build-fixture.sh
-To run tests:      ./tests/run.sh [unit|offline|package|qemu-kernel|qemu-e2e|all]
-EOF
-}
-
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     return
 fi
 
 cd "${src}"
-if [[ $# -gt 0 ]]; then
-    case "$1" in --help|-h) help ;; *) "$@" ;; esac
-else
-    build_rust
-    build_initos
-    build_boot
-    build_bin
-fi
+[[ $# -gt 0 ]] || set -- build
+case "$1" in
+    build|efi|clean) "$@" ;;
+    build_initos|build_initrd|build_boot|build_bin)
+        if ! command -v mkfs.erofs >/dev/null 2>&1 || [[ -z "${USE_BUSYBOX:-}" ]]; then
+            use_env initos-dev "path:devenv#initos-dev"
+        fi
+        "$@"
+        ;;
+    --help|-h) echo 'Usage: scripts/build.sh [build|efi|build_initos|build_initrd|build_boot|build_bin|clean]' ;;
+    *) echo 'Usage: scripts/build.sh [build|efi|build_initos|build_initrd|build_boot|build_bin|clean]' >&2; exit 2 ;;
+esac

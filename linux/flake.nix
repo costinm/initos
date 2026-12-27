@@ -145,35 +145,10 @@
           python3 ${./compress-firmware.py} "$firmwareRoot"
         '';
 
-      mkFirmwareImages = firmwareTree:
-        pkgs.runCommand "initos-firmware-images" {
-          nativeBuildInputs = with pkgs; [ composefs fsverity-utils ];
-        } ''
-          firmwareRoot=${firmwareTree}/lib/firmware
-          mkdir -p "$out/objects"
-
-          # This image contains the same tree metadata, but regular file data
-          # is resolved through a content-addressed backing directory. Its
-          # object entries are symlinks into the immutable Nix firmware tree.
-          mkcomposefs --use-epoch --threads=1 \
-            "$firmwareRoot" "$out/firmware-light.composefs"
-          find "$firmwareRoot" -type f -print0 | while IFS= read -r -d "" firmwareFile; do
-            digest=$(fsverity digest "$firmwareFile" | awk '{print $1}' | sed 's/^sha256://')
-            objectDir="$out/objects/$(printf '%s' "$digest" | cut -c1-2)"
-            objectName=$(printf '%s' "$digest" | cut -c3-)
-            mkdir -p "$objectDir"
-            if [ ! -e "$objectDir/$objectName" ]; then
-              ln -s "$firmwareFile" "$objectDir/$objectName"
-            fi
-          done
-        '';
-
       # Default firmware trees contain no NVIDIA-specific firmware; the
       # NVIDIA variants are the kernel-host-nvidia payload only.
       firmwareTree = mkFirmwareTree { };
-      firmwareImages = mkFirmwareImages firmwareTree;
       firmwareTreeNvidia = mkFirmwareTree { nvidiaFirmware = nvidiaPackage.firmware; };
-      firmwareImagesNvidia = mkFirmwareImages firmwareTreeNvidia;
 
       mkMergedConfigWithExtra = { packageName, extraConfigText ? "" }:
         let
@@ -241,7 +216,7 @@
       # the nvidia variant folds the open-kernel-modules build, the
       # nvidia-compute userspace, and NVIDIA firmware into the bundle for
       # GPU servers only.
-      mkKernelHostPackage = { packageName, kernel, configfile, firmwareImages, outputDir ? "kernel-image", nvidiaPackage ? null, nvidiaOpen ? null }:
+      mkKernelHostPackage = { packageName, kernel, configfile, firmwareTree, outputDir ? "kernel-image", nvidiaPackage ? null, nvidiaOpen ? null }:
         pkgs.runCommand packageName {
           nativeBuildInputs = [ pkgs.erofs-utils pkgs.kmod ];
           passthru = {
@@ -321,15 +296,8 @@
             printf '%s\n' '${nvidiaPackage.version}' > "$imageOut/nvidia-version"
           ''}
 
-          cp ${firmwareImages}/firmware-light.composefs "$imageOut/"
-          # Digest objects backing the light view. Without them the
-          # composefs metadata still mounts, but every file READ fails at
-          # runtime ("overlayfs: lazy lowerdata lookup failed") - e.g.
-          # iwlwifi reporting "no suitable firmware" though the ucodes
-          # are visible. Ship them with the payload; hosts merge them
-          # content-addressed into /z/initos/boot-cfs/objects.
-          mkdir -p "$imageOut/composefs-objects"
-          cp -aL "${firmwareImages}/objects/." "$imageOut/composefs-objects/"
+          mkdir -p "$imageOut/firmware"
+          cp -a "${firmwareTree}/lib/firmware/." "$imageOut/firmware/"
 
           echo "${packageName}:"
           ls -lh "$imageOut"
@@ -348,14 +316,13 @@
             if withNvidia
             then mkFirmwareTree { nvidiaFirmware = nvidiaPackageForConfig.firmware; }
             else mkFirmwareTree { };
-          firmwareImagesForConfig = mkFirmwareImages firmwareTreeForConfig;
         in
         mkKernelHostPackage {
           inherit packageName configfile outputDir;
           kernel = kernelForConfig;
           nvidiaPackage = nvidiaPackageForConfig;
           nvidiaOpen = nvidiaOpenForConfig;
-          firmwareImages = firmwareImagesForConfig;
+          firmwareTree = firmwareTreeForConfig;
         };
 
       nvidiaUserspace = pkgs.linuxPackages.nvidiaPackages.stable;
@@ -489,7 +456,7 @@
       kernel-host = (mkKernelHostPackage {
         packageName = "initos-kernel-host";
         configfile = mergedConfig;
-        inherit kernel firmwareImages;
+        inherit kernel firmwareTree;
       }).overrideAttrs (old: {
         passthru = (old.passthru or { }) // {
           inherit mkKernelHostWithExtraConfig;
@@ -578,10 +545,9 @@
         inherit kernel kernel-host kernel-host-nvidia docker-image
           docker-kernel-artifacts-image docker-kernel-artifacts-gpu-image
           nvidia-compute opengl-driver opengl-driver-intel-legacy opengl-driver-nvidia
-          firmwareTree firmwareImages firmwareTreeNvidia firmwareImagesNvidia;
+          firmwareTree firmwareTreeNvidia;
         opengl-driver-intel = opengl-driver;
         opengl-driver-gpu = opengl-driver-nvidia;
-        firmwareImagesLight = firmwareImages;
         default = kernel-host;
       };
     };

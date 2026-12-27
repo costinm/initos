@@ -161,7 +161,7 @@ build_installer_disk() {
     local keys="${INITOS_TEST_KEYS:-${src}/prebuilt/testdata/uefi-keys}"
     SECRETS="$keys" SIGNING_KEYS_REQUIRED=1 \
         "${src}/sidecar/bin/sign.sh" image "$signed/img" boot-initos-signed.vfat
-    if command -v mkcomposefs >/dev/null 2>&1 && command -v composefs-info >/dev/null 2>&1; then
+    if command -v cfs >/dev/null 2>&1; then
         SECRETS="$keys" "${src}/sidecar/bin/initos-oci" pack "$signed" \
             "${out}/artifacts/img/composefs/objects" "$release"
     else
@@ -432,7 +432,7 @@ oci_slot() {
         while read -r tool; do
             cp -aL "$tool" "${out}/qemu/activation-tools/store/"
         done < <(nix-store -qR "$activation_pkg")
-        for pair in ociCrane:crane ociRegctl:regctl ociUmoci:umoci composefsTools:composefs-info; do
+        for pair in ociCrane:crane ociRegctl:regctl ociUmoci:umoci nixComposefs:cfs; do
             local attr="${pair%%:*}" cmd="${pair#*:}" package
             if ! command -v "$cmd" >/dev/null 2>&1; then
                 package=$(command nix build "path:${src}#${attr}" --no-link --print-out-paths)

@@ -22,29 +22,11 @@ _resolve_pkg() {
     return 1
 }
 
-cfsctl_compat() {
-    local work=${WORK}
-    CFSCTL_PKG=$(_resolve_pkg CFSCTL_PKG cfsctl cfsctl)
-    COMPOSEFS_TOOLS_PKG=$(_resolve_pkg COMPOSEFS_TOOLS_PKG composefs-tools composefsTools)
-    export CFSCTL_PKG COMPOSEFS_TOOLS_PKG
-    export out="$work/build"
-    source "$INITOS_ROOT/scripts/build.sh" true
-    nix() { echo "unexpected nested nix" >&2; return 1; }
-    _stage_composefs_tools "$work/bin"
-    export INITOS_BIN=/bin/true INITOS_LOGIN_BIN=/bin/true USE_BUSYBOX=/bin/true
-    _stage_mesh_stack() { :; }
-    _stage_nix_composefs() { :; }
-    export INITOS_NO_OCI_TOOLS=1
-    _stage_sidecar "$work/root"
-    build_bin
-    local dest
-    for dest in "$work/root/opt/initos/bin" "$out/artifacts/bin"; do
-        cmp "$CFSCTL_PKG/bin/cfsctl" "$dest/cfsctl"
-        [[ "$(readlink "$dest/mkcomposefs")" = cfsctl ]]
-        env -i PATH=/nonexistent "$dest/mkcomposefs" --help > /dev/null
-    done
-    local c="$COMPOSEFS_TOOLS_PKG/bin" r="$work/bin/cfsctl"
-    mkdir -p "$work/source/sub"
+cfs_image_tools() {
+    local work=${WORK} cfs_bin
+    NIX_COMPOSEFS_PKG=$(_resolve_pkg NIX_COMPOSEFS_PKG nix-composefs nixComposefs)
+    cfs_bin="$NIX_COMPOSEFS_PKG/bin/cfs"
+    mkdir -p "$work/source/sub" "$work/empty"
     printf 'inline\n' > "$work/source/small"
     head -c 8192 /dev/zero > "$work/source/sub/large"
     ln "$work/source/sub/large" "$work/source/hardlink"
@@ -54,108 +36,44 @@ cfsctl_compat() {
 import os, sys
 os.setxattr(sys.argv[1], "user.compat", b"composefs fixture")
 PY
-    local version store
-    for version in 0 1; do
-        "$c/mkcomposefs" --use-epoch --threads=1 --min-version="$version" \
-            --digest-store="$work/c-objects" --print-digest \
-            "$work/source" "$work/c.img" > "$work/c.digest"
-        env -i PATH=/nonexistent "$work/bin/mkcomposefs" \
-            --use-epoch --threads=1 --min-version="$version" \
-            --digest-store="$work/r-objects" --print-digest \
-            "$work/source" "$work/r.img" > "$work/r.digest"
-        cmp "$work/c.img" "$work/r.img"
-        cmp "$work/c.digest" "$work/r.digest"
-        diff -r "$work/c-objects" "$work/r-objects"
-        "$c/composefs-info" objects "$work/r.img" | sort -u > "$work/c.list"
-        "$r" composefs-info objects "$work/c.img" | sort -u > "$work/r.list"
-        cmp "$work/c.list" "$work/r.list"
-        [[ -s "$work/c.list" ]]
-        "$c/composefs-info" measure-file "$work/r.img" > "$work/c.measure"
-        "$r" composefs-info measure-file "$work/c.img" > "$work/r.measure"
-        cmp "$work/c.measure" "$work/r.measure"
-        cmp "$work/c.digest" "$work/r.measure"
-    done
-    mkdir "$work/empty"
-    for store in "$work/c-objects" "$work/empty"; do
-        "$c/composefs-info" --basedir="$store" missing-objects "$work/r.img" \
-            | sort -u > "$work/c.missing"
-        "$r" composefs-info missing-objects --basedir="$store" "$work/c.img" \
-            | sort -u > "$work/r.missing"
-        cmp "$work/c.missing" "$work/r.missing"
-    done
-    [[ -s "$work/r.missing" ]]
+    env -i PATH=/nonexistent "$cfs_bin" mkimage --mtime 0 --threads 1 \
+        --digest-store="$work/objects" --print-digest \
+        "$work/source" "$work/a.img" > "$work/a.digest"
+    env -i PATH=/nonexistent "$cfs_bin" mkimage --mtime 0 --threads 1 \
+        --digest-store="$work/objects2" --print-digest \
+        "$work/source" "$work/b.img" > "$work/b.digest"
+    cmp "$work/a.img" "$work/b.img"
+    cmp "$work/a.digest" "$work/b.digest"
+    diff -r "$work/objects" "$work/objects2"
+    env -i PATH=/nonexistent "$cfs_bin" objects "$work/a.img" > "$work/list"
+    [[ -s "$work/list" ]]
+    [[ -z "$(env -i PATH=/nonexistent "$cfs_bin" objects --missing --basedir="$work/objects" "$work/a.img")" ]]
+    env -i PATH=/nonexistent "$cfs_bin" objects --missing --basedir="$work/empty" "$work/a.img" > "$work/missing"
+    cmp "$work/list" "$work/missing"
     printf 'not an erofs image\n' > "$work/bad.img"
-    if "$r" composefs-info objects "$work/bad.img" > /dev/null 2>&1; then
+    if "$cfs_bin" objects "$work/bad.img" > /dev/null 2>&1; then
         echo "FAIL: invalid image accepted" >&2
         exit 1
     fi
-}
-
-composefs_staging() {
-    local tmp=${WORK} tool
-    . "$INITOS_ROOT/scripts/build.sh" true
-    mkdir -p "$tmp/package/bin"
-    for tool in composefs-info mkcomposefs mount.composefs cfsctl; do
-        printf '#!/bin/sh\nexit 0\n' > "$tmp/package/bin/$tool"
-        chmod +x "$tmp/package/bin/$tool"
-    done
-    nix() { echo "unexpected nested nix" >&2; return 1; }
-    export COMPOSEFS_TOOLS_PKG="$tmp/package" CFSCTL_PKG="$tmp/package"
-    readelf() { printf '%s\n' 'There is no dynamic section in this file.'; }
-    _stage_composefs_tools "$tmp/staged"
-    for tool in composefs-info mount.composefs cfsctl; do
-        cmp "$tmp/package/bin/$tool" "$tmp/staged/$tool"
-    done
-    [[ "$(readlink "$tmp/staged/mkcomposefs")" = cfsctl ]]
-    rm "$tmp/package/bin/composefs-info"
-    if (_stage_composefs_tools "$tmp/missing") > "$tmp/error" 2>&1; then
-        echo "FAIL: missing composefs-info accepted" >&2
-        exit 1
-    fi
-    grep -q 'missing required tool composefs-info' "$tmp/error"
-    cp "$tmp/package/bin/mkcomposefs" "$tmp/package/bin/composefs-info"
-    readelf() { printf '%s\n' 'INTERP'; }
-    if (_stage_composefs_tools "$tmp/dynamic") > "$tmp/error" 2>&1; then
-        echo "FAIL: dynamic tool accepted" >&2
-        exit 1
-    fi
-    grep -q 'must be static' "$tmp/error"
-    readelf() { printf '%s\n' '0x0000000000000001 (NEEDED) Shared library: [libc.so]'; }
-    if (_stage_composefs_tools "$tmp/shared") > "$tmp/error" 2>&1; then
-        echo "FAIL: shared library dependency accepted" >&2
-        exit 1
-    fi
-    grep -q 'must be static' "$tmp/error"
-    readelf() { return 1; }
-    if (_stage_composefs_tools "$tmp/invalid") > "$tmp/error" 2>&1; then
-        echo "FAIL: unreadable ELF accepted" >&2
-        exit 1
-    fi
-    if (unset COMPOSEFS_TOOLS_PKG; _stage_composefs_tools "$tmp/unset") > "$tmp/error" 2>&1; then
-        echo "FAIL: unspecified package accepted" >&2
-        exit 1
-    fi
-    mkdir -p "$tmp/objects"
-    touch "$tmp/anchor.composefs"
+    touch "$work/anchor.composefs"
     (
         . "$INITOS_ROOT/sidecar/bin/setup-initos-host" true
-        _composefs_info() { return 1; }
-        if cas_missing "$tmp/objects" "$tmp/anchor.composefs"; then
-            echo "FAIL: completeness check accepted missing composefs-info" >&2
+        _cfs_bin() { return 1; }
+        if cas_missing "$work/objects" "$work/anchor.composefs"; then
+            echo "FAIL: completeness check accepted missing cfs" >&2
             exit 1
         fi
-    ) > "$tmp/error" 2>&1
-    grep -q 'cas_missing: composefs-info required' "$tmp/error"
+    ) > "$work/error" 2>&1
+    grep -q 'cas_missing: cfs required' "$work/error"
 }
 
 nix_composefs_staging() {
-    local work=${WORK} entry
+    local work=${WORK} tool
     NIX_COMPOSEFS_PKG=$(_resolve_pkg NIX_COMPOSEFS_PKG nix-composefs nixComposefs)
     export NIX_COMPOSEFS_PKG
     export out="$work/build"
     source "$INITOS_ROOT/scripts/build.sh" true
     export INITOS_BIN=/bin/true INITOS_LOGIN_BIN=/bin/true USE_BUSYBOX=/bin/true
-    _stage_composefs_tools() { :; }
     _stage_mesh_stack() { :; }
     nix() { return 1; }
     export INITOS_NO_OCI_TOOLS=1
@@ -163,29 +81,37 @@ nix_composefs_staging() {
     [[ -x "$work/root/opt/initos/bin/initos-installer" ]]
     [[ ! -e "$work/root/opt/initos/bin/initos-usb-install" ]]
     cmp "$INITOS_LOGIN_BIN" "$work/root/opt/initos/bin/initos-login"
-    cmp "$NIX_COMPOSEFS_PKG/bin/nix-composefs" "$work/root/opt/initos/bin/nix-composefs"
-    "$work/root/opt/initos/bin/nix-composefs" --help >/dev/null
-    cmp "$NIX_COMPOSEFS_PKG/bin/composefs-sync" "$work/root/opt/initos/bin/composefs-sync"
-    "$work/root/opt/initos/bin/composefs-sync" --help >/dev/null
+    for tool in cfs nix-cfs cfs-oci; do
+        cmp "$NIX_COMPOSEFS_PKG/bin/$tool" "$work/root/opt/initos/bin/$tool"
+    done
+    "$work/root/opt/initos/bin/cfs" --help >/dev/null
+    "$work/root/opt/initos/bin/nix-cfs" --help >/dev/null
     build_bin
     cmp "$INITOS_LOGIN_BIN" "$out/artifacts/bin/initos-login"
-    cmp "$NIX_COMPOSEFS_PKG/bin/nix-composefs" "$out/artifacts/bin/nix-composefs"
-    cmp "$NIX_COMPOSEFS_PKG/bin/composefs-sync" "$out/artifacts/bin/composefs-sync"
+    for tool in cfs nix-cfs cfs-oci; do
+        cmp "$NIX_COMPOSEFS_PKG/bin/$tool" "$out/artifacts/bin/$tool"
+    done
     mkdir -p "$work/dynamic/bin"
-    cp /bin/sh "$work/dynamic/bin/nix-composefs"
+    cp /bin/sh "$work/dynamic/bin/cfs"
+    cp /bin/sh "$work/dynamic/bin/nix-cfs"
     if NIX_COMPOSEFS_PKG="$work/dynamic" _stage_nix_composefs "$work/rejected"; then
         echo "ERROR: accepted a dynamically linked binary" >&2
         exit 1
     fi
-    [[ ! -e "$work/rejected/nix-composefs" ]]
-    entry=g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-demo
+    [[ ! -e "$work/rejected/cfs" ]]
+    mkdir -p "$work/src/bin"
+    head -c 4096 /dev/zero > "$work/src/bin/app"
+    env -i PATH=/nonexistent "$work/root/opt/initos/bin/cfs" mkimage --mtime 0 \
+        --digest-store="$work/mk-objects" "$work/src" "$work/mk.composefs"
+    [[ -s "$work/mk.composefs" ]]
+    [[ -n "$(env -i PATH=/nonexistent "$work/root/opt/initos/bin/cfs" objects "$work/mk.composefs")" ]]
+    local entry=g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-demo
     mkdir -p "$work/store/$entry/bin"
     head -c 4096 /dev/zero > "$work/store/$entry/bin/app"
     printf '/nix/store/%s\n' "$entry" > "$work/paths"
-    env -i PATH=/nonexistent "$work/root/opt/initos/bin/nix-composefs" \
-        --store "$work/store" --cas "$work/cas" --paths "$work/paths" \
-        --image staging-test --threads 1
-    [[ -L "$work/cas/images/refs/staging-test" ]]
+    env -i PATH=/nonexistent CFS_CAS="$work/cas" "$work/root/opt/initos/bin/nix-cfs" \
+        build --store "$work/store" --paths "$work/paths" --image staging-test
+    [[ -L "$work/cas/images/refs/staging-test.cfs" ]]
     [[ -n "$(find "$work/cas/objects" -type f -print -quit)" ]]
 }
 
@@ -202,16 +128,17 @@ PY
     ln -s device/real.bin "$work/tree/alias.bin"
     python3 "$INITOS_ROOT/linux/compress-firmware.py" "$work/tree"
     cmp "$work/tree/device/real.bin.zst" "$work/tree/device/hard.bin.zst"
-    mkcomposefs --use-epoch --threads=1 "$work/tree" "$work/firmware-light.composefs"
-    mkcomposefs --use-epoch --threads=1 "$work/tree" "$work/repeated.composefs"
+    cfs mkimage --mtime 0 --threads 1 "$work/tree" "$work/firmware-light.composefs"
+    cfs mkimage --mtime 0 --threads 1 "$work/tree" "$work/repeated.composefs"
     cmp "$work/firmware-light.composefs" "$work/repeated.composefs"
     digest=$(fsverity digest "$work/tree/device/real.bin.zst" | awk '{print $1}' | sed 's/^sha256://')
     mkdir -p "$work/objects/${digest:0:2}"
     ln -s "$work/tree/device/real.bin.zst" "$work/objects/${digest:0:2}/${digest:2}"
-    composefs-info dump "$work/firmware-light.composefs" > "$work/metadata.txt"
-    grep -q "$digest" "$work/metadata.txt"
-    grep -q 'alias.bin.zst' "$work/metadata.txt"
-    grep -q 'device/real.bin.zst' "$work/metadata.txt"
+    cfs objects "$work/firmware-light.composefs" > "$work/objects.txt"
+    grep -Fx "${digest:0:2}/${digest:2}" "$work/objects.txt"
+    [[ -z "$(cfs objects --missing --basedir="$work/objects" "$work/firmware-light.composefs")" ]]
+    dump.erofs --path=/alias.bin.zst "$work/firmware-light.composefs" > /dev/null
+    dump.erofs --path=/device/real.bin.zst "$work/firmware-light.composefs" > /dev/null
     [[ $(find "$work/objects" -type l | wc -l) = 1 ]]
     keys="$INITOS_ROOT/prebuilt/testdata/uefi-keys"
     openssl dgst -sha256 -sign "$keys/db.key" -out "$work/metadata.sig" \
@@ -428,5 +355,5 @@ encrypt_decrypt() {
 
 SUITE_ARGS=("$@")
 run_suite_cases signing_and_images \
-    cfsctl_compat composefs_staging nix_composefs_staging \
+    cfs_image_tools nix_composefs_staging \
     firmware_cas firmware_compression initrd_staging sign_modules_cache encrypt_decrypt

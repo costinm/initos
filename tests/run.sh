@@ -120,13 +120,27 @@ run_bash_syntax() {
         tests/qemu/*.sh tests/qemu/lib/*.sh
 }
 
+use_env() {
+    local env=$1 ref=$2 check=${3:-} p
+    [[ -n $check ]] && command -v "$check" >/dev/null 2>&1 && return 0
+    for p in "${HOME:-}/opt/$env/bin/activate" "/mnt/$env/bin/activate" "/opt/$env/bin/activate"; do
+        if [[ -r $p ]]; then . "$p"; return 0; fi
+    done
+    printf 'Missing %s. Setup:\n  nix build %s -o ~/opt/%s\n' "$env" "$ref" "$env" >&2
+    return 1
+}
+
 run_unit_tier() {
+    use_env rust-dev "github:costinm/ssh-mesh?dir=devenv#rust-dev" cargo || { FAILURES=$((FAILURES + 1)); return 1; }
     run_step unit "cargo check uefi" cargo check --target x86_64-unknown-uefi --bin efi
     run_step unit "cargo check all-targets" cargo check --all-targets
     run_step unit "cargo test -p initos" cargo test -p initos
 }
 
 run_offline_tier() {
+    if ! command -v mkfs.erofs >/dev/null 2>&1 || [[ -z "${USE_BUSYBOX:-}" ]]; then
+        use_env initos-dev "path:devenv#initos-dev" || { FAILURES=$((FAILURES + 1)); return 1; }
+    fi
     run_step offline "bash -n syntax check" run_bash_syntax
     local s
     for s in \
@@ -143,6 +157,9 @@ run_offline_tier() {
 }
 
 run_package_tier() {
+    if ! command -v mkfs.erofs >/dev/null 2>&1 || [[ -z "${USE_BUSYBOX:-}" ]]; then
+        use_env initos-dev "path:devenv#initos-dev" || { FAILURES=$((FAILURES + 1)); return 1; }
+    fi
     local s
     for s in \
         tests/package/signer_artifacts.sh \
@@ -155,10 +172,16 @@ run_package_tier() {
 }
 
 run_qemu_kernel_tier() {
+    if ! command -v mkfs.erofs >/dev/null 2>&1 || [[ -z "${USE_BUSYBOX:-}" ]]; then
+        use_env initos-dev "path:devenv#initos-dev" || { FAILURES=$((FAILURES + 1)); return 1; }
+    fi
     run_step qemu-kernel "kernel.py" python3 tests/qemu/kernel.py
 }
 
 run_qemu_e2e_tier() {
+    if ! command -v mkfs.erofs >/dev/null 2>&1 || [[ -z "${USE_BUSYBOX:-}" ]]; then
+        use_env initos-dev "path:devenv#initos-dev" || { FAILURES=$((FAILURES + 1)); return 1; }
+    fi
     local -a cmd=(bash tests/qemu/e2e.sh)
     if [[ -n "$NIX_RESULT_ARG" ]]; then
         cmd+=(--nix-result "$NIX_RESULT_ARG")
