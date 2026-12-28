@@ -121,6 +121,10 @@ _devenv_path_prepend() {
 }
 
 _devenv_set INITOS_DEV "$_devenv_root"
+case "$_devenv_root" in
+    /opt/*) _devenv_set_default OPT /opt ;;
+    *) _devenv_set_default OPT "''${HOME:-}/opt" ;;
+esac
 _devenv_set_default USE_BUSYBOX "$_devenv_root/share/initos-dev/busybox"
 _devenv_set_default BUSYBOX "$USE_BUSYBOX"
 _devenv_set_default INITOS_TEST_BUSYBOX "$USE_BUSYBOX"

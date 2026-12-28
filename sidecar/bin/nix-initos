@@ -226,8 +226,6 @@ push_composefs() {
     remote_serve_cmd="CFS_CAS=$remote_cas $remote_sync_bin serve --allow-push"
     if [ "$insecure" = 1 ]; then
         remote_serve_cmd="$remote_serve_cmd --unverified"
-    elif [ "$verify" = 1 ]; then
-        remote_serve_cmd="$remote_serve_cmd --require-verity"
     fi
 
     CFS_CAS="$cas" "$cfs_bin" push --remote "$host" \
@@ -335,11 +333,7 @@ checkout_into_nix() {
     local nix_cfs="${NIX_CFS:-nix-cfs}"
     check_bin NIX_CFS "$nix_cfs"
 
-    if [ "$verify" = 1 ] && [ "$insecure" != 1 ]; then
-        CFS_CAS="$remote_cas" "$nix_cfs" checkout --store "$store_dir" --require-verity "$image"
-    else
-        CFS_CAS="$remote_cas" "$nix_cfs" checkout --store "$store_dir" "$image"
-    fi
+    CFS_CAS="$remote_cas" "$nix_cfs" checkout --store "$store_dir" "$image"
     install_profile "$name" "$path"
 }
 

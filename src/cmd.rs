@@ -663,6 +663,7 @@ pub fn print_help() {
         "  verity-provision <DIR>        Trusted install: enable only, without digest checks"
     );
     eprintln!("  efi                           Read EFI variables (SecureBoot, BootCurrent, db)");
+    eprintln!("  export-trust [OUT_DIR]        Export UEFI db + /z/c/initos/trust keys (default /run/trust/cfs)");
     eprintln!("  unseal [--dev|--secure] [--handle HANDLE]");
     eprintln!("                                 Unseal TPM2 key via PCR SHA256:7 policy");
     eprintln!("  seal [--dev|--secure] [--handle HANDLE] [--secret-file PATH]");

@@ -24,6 +24,8 @@
 //!   verity-enable [--full] <DIR>  Enable fs-verity on digest-named CAS objects
 //!   verity-provision <DIR> Trusted install: enable only, without digest checks
 //!   efi                    Read EFI variables (SecureBoot, BootCurrent, db)
+//!   export-trust [OUT_DIR] Export UEFI db + /z/c/initos/trust keys to OUT_DIR
+//!                          (default /run/trust/cfs)
 //!   encrypt [ARGS]         Encrypt stdin using age to x25519 recipients (args).
 //!   decrypt [FILE] [-i KEY] [-o OUT]
 //!                          Decrypt file or stdin using age with identity from KEY_FILE, KEY, or CLI
@@ -179,6 +181,14 @@ fn main() {
                 cmd_mount_slot(&args[2], &args[3])
             }
             "efi" => cmd_efi(),
+            "export-trust" => {
+                if args.len() > 3 {
+                    eprintln!("Usage: initos export-trust [OUT_DIR]");
+                    process::exit(1);
+                }
+                let out_dir = args.get(2).map(String::as_str).unwrap_or("/run/trust/cfs");
+                cmd_export_trust(out_dir)
+            }
             "encrypt" => initos::cmd::cmd_encrypt(),
             "decrypt" => initos::cmd::cmd_decrypt(),
             "recovery-encrypt" => {
@@ -614,6 +624,26 @@ fn cmd_efi() -> Result<(), Box<dyn std::error::Error>> {
         env::var("INITOS_EFI_PATH").unwrap_or_else(|_| "/sys/firmware/efi/efivars".to_string());
     let info = initos::efi::read_efi_info(&base_path)?;
     print!("{}", info);
+    Ok(())
+}
+
+/// Export UEFI db certs and encrypted STATE trust keys into `out_dir` (`/run/trust/cfs`).
+fn cmd_export_trust(out_dir: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let efi_base =
+        env::var("INITOS_EFI_PATH").unwrap_or_else(|_| "/sys/firmware/efi/efivars".to_string());
+    let state_trust =
+        env::var("INITOS_TRUST_DIR").unwrap_or_else(|_| "/z/c/initos/trust".to_string());
+    let pub_key = env::var("INITOS_PUB_KEY").unwrap_or_default();
+    let count = initos::boot::export_cfs_trust(
+        std::path::Path::new(out_dir),
+        &efi_base,
+        Some(std::path::Path::new(&state_trust)),
+        &pub_key,
+    )?;
+    if count == 0 {
+        return Err("no trusted keys found in UEFI db or state trust directory".into());
+    }
+    eprintln!("initos: exported {count} trust key(s) to {out_dir}");
     Ok(())
 }
 

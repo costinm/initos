@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Offline mock and real CFS/OCI end-to-end tests for initos-upgrade and sign.sh import-cfs.
+# Offline mock and real CFS/OCI end-to-end tests for initos-upgrade,
+# initos-boot-next, initos-promote, and sign.sh import-cfs.
 set -euo pipefail
 source "$(cd "$(dirname "$0")/.." && pwd)/lib/harness.sh"
 source "$(cd "$(dirname "$0")/.." && pwd)/lib/busybox.sh"
@@ -12,11 +13,14 @@ _write_script() {
 }
 
 mock_upgrade() {
-    local busybox_bin script="$INITOS_ROOT/sidecar/bin/initos-upgrade"
+    local busybox_bin
+    local upgrade_script="$INITOS_ROOT/sidecar/bin/initos-upgrade"
+    local boot_next_script="$INITOS_ROOT/sidecar/bin/initos-boot-next"
+    local promote_script="$INITOS_ROOT/sidecar/bin/initos-promote"
     busybox_bin=$(initos_busybox)
     mkdir -p "$WORK"/{c-initos,state/101,state/102,state/boot-cfs,run-initos,mock-bin}
 
-    # Poison /z/initos/boot-cfs/{config,worker.conf} to prove initos-upgrade never uses them.
+    # Poison /z/initos/boot-cfs/{config,worker.conf} to prove initos-upgrade uses CFS_CONFIG.
     printf 'remote = evil-untrusted\nunverified = true\n' > "$WORK/state/boot-cfs/config"
     printf 'remote = evil-untrusted\nunverified = true\n' > "$WORK/state/boot-cfs/worker.conf"
     printf 'remote = signer\n' > "$WORK/c-initos/cfs.conf"
@@ -31,13 +35,9 @@ mock_upgrade() {
     printf '1\n' > "$WORK/run-initos/verified"
 
     printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' > "$WORK/digest"
-    printf '1\n' > "$WORK/fw-missing"
-    printf '0101,0102\n' > "$WORK/bootorder"
+    printf '0102,0101,0005\n' > "$WORK/bootorder"
     : > "$WORK/bootnext"
     : > "$WORK/calls.log"
-
-    _write_script "$WORK/mock-bin/blockdev" \
-        'case "${1:-}" in --getsize64) stat -c %s "$2" ;; *) exit 1 ;; esac'
 
     _write_script "$WORK/mock-bin/systemctl" \
         'echo "systemctl $*" >> "$MOCK_LOG"'
@@ -47,9 +47,6 @@ mock_upgrade() {
 
     _write_script "$WORK/mock-bin/initos" \
         'echo "verify ${2##*/}" >> "$MOCK_LOG"'
-
-    _write_script "$WORK/mock-bin/cfs-oci" \
-        'echo "cfs-oci $*" >> "$MOCK_LOG"'
 
     _write_script "$WORK/mock-bin/efibootmgr" \
         'if [ "$#" -eq 0 ]; then' \
@@ -74,12 +71,10 @@ mock_upgrade() {
         '      case "$1" in' \
         '        --cas) echo "UNEXPECTED_CAS_FLAG" >&2; exit 1 ;;' \
         '        --dest-image) dest=$2; shift 2 ;;' \
-        '        --require-verity) shift ;;' \
         '        pull) shift ;;' \
         '        *) targ=$1; shift ;;' \
         '      esac' \
         '    done' \
-        '    case "$targ" in *-firmware) printf "0\n" > "$MOCK_STATE/fw-missing" ;; esac' \
         '    mkdir -p "$cas/images/refs"' \
         '    d=$(cat "$MOCK_STATE/digest")' \
         '    printf "img:%s:%s\n" "$targ" "$d" > "$cas/images/$d"' \
@@ -95,9 +90,6 @@ mock_upgrade() {
         '    printf "fw:%s\n" "$d" > "$dest/firmware-light.composefs"' \
         '    printf "mods:%s\n" "$d" > "$dest/modules-6.18.test.erofs"' \
         '    ;;' \
-        '  info)' \
-        '    printf "objects: unique=1 total_bytes=4096 missing=%s\n" "$(cat "$MOCK_STATE/fw-missing")"' \
-        '    ;;' \
         'esac'
 
     local env_vars=(
@@ -108,67 +100,54 @@ mock_upgrade() {
         "CFS_CONFIG=$WORK/c-initos/cfs.conf"
         "MOCK_LOG=$WORK/calls.log"
         "MOCK_STATE=$WORK"
-        "MOCK_SCRIPT=$script"
     )
 
-    # 1. First run: pulls initos-boot, checks out flat, pulls initos-boot-firmware (missing=1),
-    #    verifies payloads, removes stale modules-old.erofs, writes ESP, arms BootNext.
-    "${env_vars[@]}" "$busybox_bin" sh "$script"
-    grep -q '^CFS_CAS=.* cfs pull --dest-image slot-102 --require-verity initos-boot$' "$WORK/calls.log"
-    grep -q '^CFS_CAS=.* cfs checkout --require-verity slot-102 ' "$WORK/calls.log"
-    ! grep -q -- '--subpath' "$WORK/calls.log"
-    grep -q '^CFS_CAS=.* cfs pull --dest-image firmware-light-102 --require-verity initos-boot-firmware$' "$WORK/calls.log"
+    # 1. Option-less initos-upgrade: pulls slot + firmware, checks out, verifies, clears stale file,
+    #    writes ESP, and never calls efibootmgr or reboot.
+    "${env_vars[@]}" "$busybox_bin" sh "$upgrade_script"
+    grep -q '^CFS_CAS=.* cfs pull --dest-image slot-102 initos-boot$' "$WORK/calls.log"
+    grep -q '^CFS_CAS=.* cfs pull --dest-image firmware-light-102 initos-boot-firmware$' "$WORK/calls.log"
+    grep -q '^CFS_CAS=.* cfs checkout slot-102 .*/state/102$' "$WORK/calls.log"
     grep -q '^verify boot-initos-signed.vfat$' "$WORK/calls.log"
-    grep -q '^efibootmgr -n 0102$' "$WORK/calls.log"
+    ! grep -Eq '^(efibootmgr|systemctl|reboot)' "$WORK/calls.log"
     [ ! -e "$WORK/state/102/modules-old.erofs" ]
     head -c "$(stat -c %s "$WORK/state/102/boot-initos-signed.vfat")" "$WORK/esp102" | cmp -s - "$WORK/state/102/boot-initos-signed.vfat"
 
-    # 2. Second run with unchanged release skips verify, ESP write, firmware pull, and efibootmgr -n.
-    : > "$WORK/calls.log"
-    "${env_vars[@]}" "$busybox_bin" sh "$script"
-    ! grep -Eq '^(verify|efibootmgr)|-firmware' "$WORK/calls.log"
-
-    # 3. --no-arm updates ESP cleanly when fw-missing=0 without pulling firmware or calling efibootmgr -n.
+    # 2. Explicit tagged OCI target goes through plain `cfs pull` with `-firmware` before `:tag`.
     printf 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n' > "$WORK/digest"
     : > "$WORK/calls.log"
-    "${env_vars[@]}" "$busybox_bin" sh "$script" --no-arm
-    ! grep -q '^efibootmgr -n' "$WORK/calls.log"
-    ! grep -q -- '-firmware' "$WORK/calls.log"
-    [ -e "$WORK/state/boot-cfs/images/refs/firmware-light-102.cfs" ] || [ -f "$WORK/state/boot-cfs/images/refs/firmware-light-102.composefs" ]
+    "${env_vars[@]}" "$busybox_bin" sh "$upgrade_script" http://signer:15031/cfs/initos-boot-gpu:latest
+    grep -q '^CFS_CAS=.* cfs pull --dest-image slot-102 http://signer:15031/cfs/initos-boot-gpu:latest$' "$WORK/calls.log"
+    grep -q '^CFS_CAS=.* cfs pull --dest-image firmware-light-102 http://signer:15031/cfs/initos-boot-gpu-firmware:latest$' "$WORK/calls.log"
     grep -q 'vfat:bbbb' "$WORK/state/102/boot-initos-signed.vfat"
 
-    # 4. Trial-slot protection refuses overwriting first BootOrder entry without --promote.
-    printf 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\n' > "$WORK/digest"
-    printf '0102,0101\n' > "$WORK/bootorder"
+    # 3. initos-boot-next --no-reboot arms BootNext without rebooting.
     : > "$WORK/calls.log"
-    if "${env_vars[@]}" "$busybox_bin" sh "$script"; then
-        echo "FAIL: overwrote first BootOrder entry without --promote" >&2
-        exit 1
-    fi
-    grep -q 'vfat:bbbb' "$WORK/state/102/boot-initos-signed.vfat"
+    "${env_vars[@]}" "$busybox_bin" sh "$boot_next_script" --no-reboot
+    grep -qx 'efibootmgr -n 0102' "$WORK/calls.log"
+    ! grep -Eq '^(systemctl|reboot)' "$WORK/calls.log"
 
-    # 5. With --promote, moves 0101 to front before overwriting slot 102 and arming BootNext.
+    # 4. initos-boot-next (default) arms BootNext and reboots.
     : > "$WORK/calls.log"
-    : > "$WORK/bootnext"
-    "${env_vars[@]}" "$busybox_bin" sh "$script" --promote
-    grep -q '^efibootmgr -o 0101,0102$' "$WORK/calls.log"
-    grep -q '^efibootmgr -n 0102$' "$WORK/calls.log"
-    grep -q 'vfat:cccc' "$WORK/state/102/boot-initos-signed.vfat"
+    "${env_vars[@]}" "$busybox_bin" sh "$boot_next_script"
+    grep -qx 'efibootmgr -n 0102' "$WORK/calls.log"
+    grep -Eq '^(systemctl reboot|reboot -f)$' "$WORK/calls.log"
 
-    # 6. Already running current release short-circuits without touching slot 102.
-    printf 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\n' > "$WORK/digest"
-    printf 'vfat:%s\n' "$(cat "$WORK/digest")" > "$WORK/state/101/boot-initos-signed.vfat"
-    printf 'erofs:%s\n' "$(cat "$WORK/digest")" > "$WORK/state/101/initos.erofs"
-    printf 'fw:%s\n' "$(cat "$WORK/digest")" > "$WORK/state/101/firmware-light.composefs"
-    printf 'mods:%s\n' "$(cat "$WORK/digest")" > "$WORK/state/101/modules-6.18.test.erofs"
+    # 5. initos-promote moves current-bootnum to the front preserving remaining entries;
+    #    second run is a no-op.
     : > "$WORK/calls.log"
-    "${env_vars[@]}" "$busybox_bin" sh "$script"
-    ! grep -Eq '^(verify|efibootmgr)' "$WORK/calls.log"
-    grep -q 'vfat:cccc' "$WORK/state/102/boot-initos-signed.vfat"
+    "${env_vars[@]}" "$busybox_bin" sh "$promote_script"
+    grep -qx 'efibootmgr -o 0101,0102,0005' "$WORK/calls.log"
+    : > "$WORK/calls.log"
+    "${env_vars[@]}" "$busybox_bin" sh "$promote_script"
+    ! grep -q '^efibootmgr -o' "$WORK/calls.log"
 }
 
 real_cfs_oci_e2e() {
-    local tool busybox_bin script="$INITOS_ROOT/sidecar/bin/initos-upgrade"
+    local tool busybox_bin
+    local upgrade_script="$INITOS_ROOT/sidecar/bin/initos-upgrade"
+    local boot_next_script="$INITOS_ROOT/sidecar/bin/initos-boot-next"
+    local promote_script="$INITOS_ROOT/sidecar/bin/initos-promote"
     for tool in cfs cfs-oci fsverity openssl xxd; do
         if ! command -v "$tool" >/dev/null 2>&1; then
             echo "SKIP: real CFS/OCI boot_upgrade e2e ($tool missing)"
@@ -204,21 +183,23 @@ real_cfs_oci_e2e() {
     [ -L "$real/signer-cas/images/refs/initos-boot.cfs" ]
     [ -L "$real/signer-cas/images/refs/initos-boot-firmware.cfs" ]
 
-    # Mocks only for kernel blockdev/EFI/mount primitives unavailable without root.
-    _write_script "$real/mock-bin/blockdev" \
-        'case "${1:-}" in --getsize64) stat -c %s "$2" ;; *) exit 1 ;; esac'
+    # Mocks only for kernel block/EFI primitives unavailable without root.
     _write_script "$real/mock-bin/dd" \
         'case " $* " in *" of=$REAL_DIR/esp102 "*) echo "ESP_WRITE" >> "$REAL_DIR/efi.log" ;; esac' \
         'exec "'"$(command -v dd)"'" "$@"'
     _write_script "$real/mock-bin/efibootmgr" \
         'case "${1:-}" in' \
         '  "")' \
-        '    printf "BootCurrent: 0101\nBootOrder: 0101,0102\n"' \
+        '    printf "BootCurrent: 0101\nBootOrder: %s\n" "$(cat "$REAL_DIR/bootorder")"' \
         '    [ ! -s "$REAL_DIR/bootnext" ] || printf "BootNext: %s\n" "$(cat "$REAL_DIR/bootnext")"' \
         '    ;;' \
         '  -n)' \
         '    printf "%s\n" "$2" > "$REAL_DIR/bootnext"' \
         '    echo "ARMED:$2" >> "$REAL_DIR/efi.log"' \
+        '    ;;' \
+        '  -o)' \
+        '    printf "%s\n" "$2" > "$REAL_DIR/bootorder"' \
+        '    echo "PROMOTED:$2" >> "$REAL_DIR/efi.log"' \
         '    ;;' \
         'esac'
     _write_script "$real/mock-bin/initos" \
@@ -235,19 +216,21 @@ real_cfs_oci_e2e() {
     ln -s "$real/esp102" "$real/run-initos/next-esp"
     printf '0101\n' > "$real/run-initos/current-bootnum"
     printf '0102\n' > "$real/run-initos/next-bootnum"
+    printf '0102,0101\n' > "$real/bootorder"
 
     # Poison /z/initos/boot-cfs/{config,worker.conf}; real config lives in $real/c-initos/cfs.conf.
     printf 'remote = http://127.0.0.1:1/poison\nunverified = true\n' > "$real/target/boot-cfs/config"
     printf 'remote = http://127.0.0.1:1/poison\nunverified = true\n' > "$real/target/boot-cfs/worker.conf"
     local key_id
     key_id=$(openssl x509 -in "$real/keys/db.crt" -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum | cut -c1-16)
+    # Offline non-root test cannot write /run/trust/cfs; production hosts export UEFI db + /z/c/initos/trust via `initos export-trust`.
     mkdir -p "$real/target/boot-cfs/trust"
     cp "$real/keys/db.crt" "$real/target/boot-cfs/trust/$key_id"
 
     local port oci_pid="" srv_pid=""
     trap '[[ -z "${oci_pid:-}" ]] || kill "$oci_pid" 2>/dev/null || true; [[ -z "${srv_pid:-}" ]] || kill "$srv_pid" 2>/dev/null || true' RETURN
 
-    # Part 1: Real HTTP OCI server (cfs-oci serve) -> initos-upgrade
+    # Part 1: Real HTTP OCI server (cfs-oci serve) -> initos-upgrade + initos-boot-next
     port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
     CFS_CAS="$real/signer-cas" cfs-oci serve --listen "127.0.0.1:$port" > "$real/oci.log" 2>&1 &
     oci_pid=$!
@@ -258,27 +241,22 @@ for _ in range(100):
     except OSError: time.sleep(0.05)
 else: raise SystemExit("cfs-oci serve failed")' "$port"
 
-    printf 'remote = http://127.0.0.1:%s/composefs\n' "$port" > "$real/c-initos/cfs.conf"
+    printf 'remote = http://127.0.0.1:%s/cfs\n' "$port" > "$real/c-initos/cfs.conf"
     : > "$real/efi.log"
     env PATH="$real/mock-bin:$PATH" INITOS_RUN_DIR="$real/run-initos" INITOS_BOOT_CAS="$real/target/boot-cfs" \
         CFS_CONFIG="$real/c-initos/cfs.conf" REAL_DIR="$real" \
-        "$busybox_bin" sh "$script"
-    grep -qx 'ARMED:0102' "$real/efi.log"
+        "$busybox_bin" sh "$upgrade_script"
     grep -qx 'ESP_WRITE' "$real/efi.log"
     cmp -s "$real/signed/img/boot-initos-signed.vfat" "$real/target/102/boot-initos-signed.vfat"
     head -c "$(stat -c %s "$real/signed/img/boot-initos-signed.vfat")" "$real/esp102" | cmp -s - "$real/signed/img/boot-initos-signed.vfat"
     [ -z "$(cfs objects --missing --basedir="$real/target/boot-cfs/objects" "$real/target/102/firmware-light.composefs")" ]
-
-    # Second run is idempotent.
-    : > "$real/efi.log"
-    env PATH="$real/mock-bin:$PATH" INITOS_RUN_DIR="$real/run-initos" INITOS_BOOT_CAS="$real/target/boot-cfs" \
-        CFS_CONFIG="$real/c-initos/cfs.conf" REAL_DIR="$real" \
-        "$busybox_bin" sh "$script"
-    [ ! -s "$real/efi.log" ]
+    env PATH="$real/mock-bin:$PATH" INITOS_RUN_DIR="$real/run-initos" REAL_DIR="$real" \
+        "$busybox_bin" sh "$boot_next_script" --no-reboot
+    grep -qx 'ARMED:0102' "$real/efi.log"
     kill "$oci_pid" 2>/dev/null || true
     oci_pid=""
 
-    # Part 2: Real cfs serve over unix:// (checkout via real cfs).
+    # Part 2: Real cfs serve over unix:// -> initos-upgrade + initos-boot-next + initos-promote
     local sock="$real/sync.sock"
     python3 -c 'import os,socket,subprocess,sys
 srv=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); srv.bind(sys.argv[1]); srv.listen(8)
@@ -295,21 +273,21 @@ for _ in range(100):
 else: raise SystemExit("unix cfs server failed")' "$sock"
 
     printf 'remote = unix://%s\n' "$sock" > "$real/c-initos/cfs.conf"
-
-    # Clear ESP / slot 102 and run initos-upgrade via real unix:// cfs!
     rm -f "$real/target/102/"* "$real/bootnext"
     : > "$real/efi.log"
     env PATH="$real/mock-bin:$PATH" INITOS_RUN_DIR="$real/run-initos" INITOS_BOOT_CAS="$real/target/boot-cfs" \
         CFS_CONFIG="$real/c-initos/cfs.conf" REAL_DIR="$real" \
-        "$busybox_bin" sh "$script"
-    grep -qx 'ARMED:0102' "$real/efi.log"
+        "$busybox_bin" sh "$upgrade_script"
     grep -qx 'ESP_WRITE' "$real/efi.log"
-
-    # Second run is idempotent and skips ESP rewrite.
+    env PATH="$real/mock-bin:$PATH" INITOS_RUN_DIR="$real/run-initos" REAL_DIR="$real" \
+        "$busybox_bin" sh "$boot_next_script" --no-reboot
+    grep -qx 'ARMED:0102' "$real/efi.log"
+    env PATH="$real/mock-bin:$PATH" INITOS_RUN_DIR="$real/run-initos" REAL_DIR="$real" \
+        "$busybox_bin" sh "$promote_script"
+    grep -qx 'PROMOTED:0101,0102' "$real/efi.log"
     : > "$real/efi.log"
-    env PATH="$real/mock-bin:$PATH" INITOS_RUN_DIR="$real/run-initos" INITOS_BOOT_CAS="$real/target/boot-cfs" \
-        CFS_CONFIG="$real/c-initos/cfs.conf" REAL_DIR="$real" \
-        "$busybox_bin" sh "$script"
+    env PATH="$real/mock-bin:$PATH" INITOS_RUN_DIR="$real/run-initos" REAL_DIR="$real" \
+        "$busybox_bin" sh "$promote_script"
     [ ! -s "$real/efi.log" ]
 
     kill "$srv_pid" 2>/dev/null || true

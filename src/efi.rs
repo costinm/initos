@@ -267,7 +267,8 @@ pub fn extract_boot_device_info(base_path: &str) -> io::Result<Option<BootDevice
 ///   [16 bytes] SignatureOwner GUID
 ///   [SignatureSize - 16 bytes] DER X.509 certificate
 /// ```
-pub fn parse_esl(data: &[u8]) -> io::Result<Vec<DbCert>> {
+/// Parse an EFI Signature List (ESL) into `(DbCert, der_bytes)` pairs for X.509 entries.
+pub fn parse_esl_with_der(data: &[u8]) -> io::Result<Vec<(DbCert, Vec<u8>)>> {
     let mut certs = Vec::new();
     let mut offset = 0usize;
 
@@ -337,7 +338,7 @@ pub fn parse_esl(data: &[u8]) -> io::Result<Vec<DbCert>> {
             }
             let der = &data[sig_off + 16..next_off];
             match cfs_sig::verify::parse_x509_der(der) {
-                Ok(cert) => certs.push(cert),
+                Ok(cert) => certs.push((cert, der.to_vec())),
                 Err(e) => eprintln!(
                     "initos: efi: skipping unparseable X.509 cert in ESL at offset {}: {}",
                     sig_off, e
@@ -349,6 +350,17 @@ pub fn parse_esl(data: &[u8]) -> io::Result<Vec<DbCert>> {
     }
 
     Ok(certs)
+}
+
+pub fn parse_esl(data: &[u8]) -> io::Result<Vec<DbCert>> {
+    Ok(parse_esl_with_der(data)?.into_iter().map(|(c, _)| c).collect())
+}
+
+/// Read db (Signature Database) EFI variable with raw X.509 DER bytes.
+pub fn read_db_der(base_path: &str) -> io::Result<Vec<(DbCert, Vec<u8>)>> {
+    let db_path = Path::new(base_path).join(format!("db-{EFI_IMAGE_SECURITY_DB_GUID}"));
+    let payload = read_efi_var_file(&db_path)?;
+    parse_esl_with_der(&payload)
 }
 
 /// Read db (Signature Database) EFI variable. Returns parsed certificates.
@@ -673,6 +685,16 @@ mod tests {
         assert_eq!(info.partition_number, 2);
         assert_eq!(info.partition_format, 1);
         assert_eq!(info.partition_guid, None);
+    }
+
+    #[test]
+    fn test_read_db_der_parses_as_cfs_trusted_key() {
+        let dir = test_data_dir();
+        let certs = read_db_der(dir.to_str().unwrap()).unwrap();
+        assert_eq!(certs.len(), 1);
+        let (cert, der) = &certs[0];
+        let parsed = cfs_sig::verify::parse_trusted_public_key(der).unwrap();
+        assert_eq!(parsed.key_id(), cert.key_id);
     }
 
     #[test]

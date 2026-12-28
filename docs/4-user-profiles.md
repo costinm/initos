@@ -67,8 +67,7 @@ the profile:
 - Roll back transport to Nix store copy if needed with
   `NIX_INITOS_TRANSPORT=ssh-ng` or `NIX_INITOS_TRANSPORT=ssh`.
 - Sign and verify with UEFI `db` keys by setting `NIX_INITOS_SIGN_DIR` (which
-  uses `cfs sign` and defaults `NIX_INITOS_VERIFY=1` for `cfs`
-  `--require-verity` and `initos verify`), or pass
+  uses `cfs sign` and defaults `NIX_INITOS_VERIFY=1` for `initos verify`), or pass
   `NIX_INITOS_INSECURE=1` in dev (`--unverified`) to skip kernel fs-verity.
 - Set `NIX_INITOS_INSTALL=mount` to mount versioned images under
   `/mnt/profiles/NAME-<digest>` via `cfs mount` and swap symlinks (or

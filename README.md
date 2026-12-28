@@ -74,7 +74,7 @@ InitOS uses partition labels and `fs-verity` signatures verified against UEFI `d
 
 - **Zero-Trust Boot Chain**: Validates everything from the UEFI Secure Boot DB keys all the way up to the filesystem blocks using fs-verity Merkle trees.
 - **Host Portability**: Replaces machine-specific ramdisks. The same static `initos` initrd binary works across all physical servers.
-- **Boot updates**: Pull a signed CFS release (or OCI via `cfs-oci`) with `initos-upgrade`, verify every image against UEFI `db`, write the inactive EFI slot, and arm `BootNext`.
+- **Boot updates**: Pull a signed CFS or HTTP/OCI release (`cfs` execs `cfs-oci` automatically) with `initos-upgrade`, verify every image against UEFI `db`, write the inactive EFI slot, then arm and promote with `initos-boot-next` and `initos-promote`.
 - **Encryption**: Out-of-the-box support for TPM2 sealing (locked to PCR 7 policies with automatic anti-replay extension lockout) or passphrase recovery, using fscrypt v2 directory encryption.
 - **Auditable & Small**: Written in Rust with minimal dependencies, replacing thousands of lines of shell scripting in standard initramfs generators.
 

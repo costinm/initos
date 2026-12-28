@@ -1,131 +1,61 @@
 #!/bin/sh
-# Pull and stage the next InitOS boot slot from CFS/OCI and arm BootNext.
+# Pull the next InitOS boot slot and firmware into /z/initos/boot-cfs, verify
+# every payload against UEFI db, and dd the signed VFAT to next-esp.
+#
+# Normal CFS packages (like initos-signer) use plain `cfs` against /nix/var/cfs.
+# Boot upgrades pull into /z/initos/boot-cfs because early boot mounts firmware
+# from /z/initos/boot-cfs/objects before /nix is mounted, and /z/initos may be
+# on a different disk from /nix (so `cfs checkout` hardlinks directly into
+# /run/initos/next).
+#
+# Does not touch EFI BootNext or BootOrder: run `initos-boot-next` to arm and
+# reboot, and `initos-promote` after confirming the new slot boots.
 set -eu
 
 RUN=${INITOS_RUN_DIR:-/run/initos}
-CAS=${INITOS_BOOT_CAS:-/z/initos/boot-cfs}
+export CFS_CAS=${INITOS_BOOT_CAS:-/z/initos/boot-cfs}
+# Keep pull config on encrypted STATE, not unencrypted /z/initos/boot-cfs.
+# Trust keys come from /run/trust/cfs (exported from UEFI db + /z/c/initos/trust).
 export CFS_CONFIG=${CFS_CONFIG:-/z/c/initos/cfs.conf}
-PATH="$PATH:/mnt/initos/opt/initos/bin:/opt/initos/bin"
-export PATH
+export PATH="$PATH:/mnt/initos/opt/initos/bin:/opt/initos/bin"
 
-die() { echo "initos-upgrade: $*" >&2; exit 1; }
-[ ! -L "$CFS_CONFIG" ] || die "refusing symlinked config: $CFS_CONFIG"
-
-promote=0 reboot_now=0 arm=1 target=""
-for arg in "$@"; do
-  case "$arg" in
-    --promote) promote=1 ;;
-    --reboot) reboot_now=1 ;;
-    --no-arm) arm=0 ;;
-    -h|--help) echo "Usage: initos-upgrade [--promote] [--reboot] [--no-arm] [TARGET]"; exit 0 ;;
-    -*) die "unknown option: $arg" ;;
-    *) [ -z "$target" ] || die "unexpected argument: $arg"; target=$arg ;;
-  esac
-done
-
-remote=$(sed -n 's/^[[:space:]]*remote[[:space:]]*=[[:space:]]*//p' "$CFS_CONFIG" 2>/dev/null | tail -n 1 | sed "s/[[:space:]]*#.*$//; s/^[\"']//; s/[\"']$//")
-case "${target:-$remote}" in
-  http://*|https://*|oci://*|ocidir://*) pull=cfs-oci ;;
-  *) pull=cfs ;;
-esac
-verity=""; [ -f "$RUN/verified" ] && verity="--require-verity"
-
-next_dir=$(readlink -f "$RUN/next" 2>/dev/null || true)
-cur_dir=$(readlink -f "$RUN/current" 2>/dev/null || true)
+next_dir=$(readlink -f "$RUN/next")
 next_slot=${next_dir##*/}
-[ -d "$cur_dir" ] && [ -L "$RUN/next" ] || die "missing $RUN/current or $RUN/next"
-case "$next_slot" in 101|102) ;; *) die "bad next slot: $next_dir" ;; esac
-next_esp=$(readlink -f "$RUN/next-esp" 2>/dev/null || true)
-[ -b "$next_esp" ] || [ -n "${INITOS_RUN_DIR:-}" -a -f "$next_esp" ] || die "missing block device $RUN/next-esp"
-next_boot=$(tr -d ' \t\r\n' < "$RUN/next-bootnum" 2>/dev/null || true)
-cur_boot=$(tr -d ' \t\r\n' < "$RUN/current-bootnum" 2>/dev/null || true)
-[ -n "$next_boot" ] && [ -n "$cur_boot" ] || die "missing bootnum in $RUN"
+next_esp=$(readlink -f "$RUN/next-esp")
 
-mkdir -p "$CAS" "$next_dir"
-exec 9>"$CAS/.upgrade.lock"
-flock -n 9 || die "another upgrade is running"
+# Optional positional TARGET (default: initos-boot, or initos-boot-gpu).
+target=${1:-}
+if [ -z "$target" ]; then
+  if [ -f "$RUN/current/nvidia-compute.erofs" ]; then
+    target=initos-boot-gpu
+  else
+    target=initos-boot
+  fi
+fi
 
-[ -n "$target" ] || { [ -f "$cur_dir/nvidia-compute.erofs" ] && target=initos-boot-gpu || target=initos-boot; }
+# Companion firmware ref: insert `-firmware` before any OCI `:tag`.
 base=${target##*/}
 case "$base" in
-  *:*) prefix=${target%:*}; prefix=${prefix%.cfs}; fw_target="${prefix}-firmware:${base#*:}" ;;
-  *)   prefix=${target%.cfs}; fw_target="${prefix}-firmware" ;;
+  *:*) fw_target="${target%:*}-firmware:${target##*:}" ;;
+  *)   fw_target="${target%.cfs}-firmware" ;;
 esac
 
-stage=$(mktemp -d "${next_dir%/*}/.upgrade-stage.XXXXXX")
-trap 'chmod -R u+w "$stage" 2>/dev/null || true; rm -rf "$stage"' EXIT
+# 1. Pull the slot and firmware into /z/initos/boot-cfs (cfs verifies signatures,
+#    seals fs-verity, and transfers only missing objects).
+mkdir -p "$CFS_CAS" "$next_dir"
+cfs pull --dest-image "slot-$next_slot" "$target"
+cfs pull --dest-image "firmware-light-$next_slot" "$fw_target"
 
-CFS_CAS="$CAS" "$pull" pull --dest-image "slot-$next_slot" $verity "$target"
-CFS_CAS="$CAS" cfs checkout $verity "slot-$next_slot" "$stage"
-for f in boot-initos-signed.vfat initos.erofs firmware-light.composefs; do
-  [ -f "$stage/$f" ] || die "missing $f in $target"
+# 2. Check out the slot directly into /run/initos/next.
+rm -f "$next_dir"/*
+cfs checkout "slot-$next_slot" "$next_dir"
+
+# 3. Verify every boot image against UEFI db before writing the ESP.
+for img in "$next_dir/boot-initos-signed.vfat" "$next_dir/firmware-light.composefs" "$next_dir"/*.erofs; do
+  initos verify "$img"
 done
-ls "$stage"/modules-*.erofs >/dev/null 2>&1 || die "missing modules-*.erofs in $target"
 
-if CFS_CAS="$CAS" cfs info "$stage/firmware-light.composefs" | grep -Eq 'missing=[1-9]'; then
-  CFS_CAS="$CAS" "$pull" pull --dest-image "firmware-light-$next_slot" $verity "$fw_target"
-  CFS_CAS="$CAS" cfs info "$stage/firmware-light.composefs" | grep -q 'missing=0' \
-    || die "firmware objects missing after pulling $fw_target"
-fi
-
-_same_slot() {
-  [ -d "$1" ] && [ -d "$2" ] || return 1
-  for f in "$1"/*; do
-    [ -f "$f" ] || continue
-    [ -f "$2/${f##*/}" ] || return 1
-    [ "$f" -ef "$2/${f##*/}" ] || cmp -s "$f" "$2/${f##*/}" || return 1
-  done
-  for f in "$2"/*; do
-    [ -f "$f" ] || continue
-    case "${f##*/}" in slot.composefs*|slot.links) continue ;; esac
-    [ -f "$1/${f##*/}" ] || return 1
-  done
-}
-
-arm_next() {
-  [ "$arm" -eq 1 ] || return 0
-  cur_next=$(efibootmgr 2>/dev/null | sed -n 's/^BootNext:[[:space:]]*//p' | tr -d ' \t\r\n' | tr 'a-f' 'A-F')
-  [ "$cur_next" = "$next_boot" ] || efibootmgr -n "$next_boot"
-}
-
-if _same_slot "$stage" "$cur_dir"; then
-  echo "Already running $target"
-  exit 0
-fi
-if _same_slot "$stage" "$next_dir"; then
-  arm_next
-  sync
-  [ "$reboot_now" -eq 0 ] || { [ -d /run/systemd/system ] && systemctl reboot || reboot -f; }
-  echo "Slot $next_slot already up to date"
-  exit 0
-fi
-
-for f in "$stage/boot-initos-signed.vfat" "$stage/initos.erofs" "$stage/firmware-light.composefs" "$stage"/modules-*.erofs; do
-  initos verify "$f"
-done
-[ ! -f "$stage/nvidia-compute.erofs" ] || initos verify "$stage/nvidia-compute.erofs"
-
-boot_order=$(efibootmgr 2>/dev/null | sed -n 's/^BootOrder:[[:space:]]*//p' | tr 'a-f' 'A-F')
-if [ "${boot_order%%,*}" = "$next_boot" ]; then
-  [ "$promote" -eq 1 ] || die "refusing to overwrite first BootOrder entry $next_boot (pass --promote)"
-  rest=$(printf ',%s,' "$boot_order" | sed "s/ //g; s/,${cur_boot},/,/g; s/,${cur_boot},/,/g; s/^,//; s/,$//")
-  efibootmgr -o "$cur_boot${rest:+,$rest}"
-fi
-
-for f in "$next_dir"/* "$next_dir"/.cfs-digest; do
-  [ -e "$f" ] || [ -L "$f" ] || continue
-  [ ! -d "$f" ] || [ -L "$f" ] || die "unexpected directory in $next_dir: $f"
-  rm -f "$f"
-done
-mv -f "$stage"/* "$next_dir/"
-[ -L "$CAS/images/refs/firmware-light-$next_slot.cfs" ] || \
-  ln -f "$next_dir/firmware-light.composefs" "$CAS/images/refs/firmware-light-$next_slot.composefs"
-
-vfat_sz=$(stat -c %s "$next_dir/boot-initos-signed.vfat")
-esp_sz=$(blockdev --getsize64 "$next_esp")
-[ "$vfat_sz" -gt 0 ] && [ "$vfat_sz" -le "$esp_sz" ] || die "ESP $next_esp too small ($esp_sz < $vfat_sz)"
-dd if="$next_dir/boot-initos-signed.vfat" of="$next_esp" bs=4M conv=fsync status=none
-arm_next
+# 4. Write the signed VFAT image to the inactive EFI System Partition.
+dd if="$next_dir/boot-initos-signed.vfat" of="$next_esp" bs=4M conv=fsync
 sync
-[ "$reboot_now" -eq 0 ] || { [ -d /run/systemd/system ] && systemctl reboot || reboot -f; }
-echo "Upgraded slot $next_slot from $target ($next_esp, BootNext=$next_boot)"
+echo "Upgraded slot $next_slot from $target ($next_esp)"

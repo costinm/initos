@@ -16,7 +16,7 @@
 #   KERNEL_BZIMAGE — path to a kernel bzImage
 #   KERNEL_DIR     — directory containing bzImage
 # For sidecar and tool packaging, also supply NIX_COMPOSEFS_PKG and OCI_RUNTIME_PKG.
-# Auto-sources ~/opt/rust-dev and ~/opt/initos-dev (or /mnt, /opt) when build tools are not already on PATH.
+# Auto-sources rust-dev and initos-dev from $OPT when build tools are not already on PATH.
 
 set -euo pipefail
 
@@ -41,13 +41,15 @@ export src out
 
 ARTIFACTS="${out}/artifacts"
 
+if [[ -z ${OPT:-} ]]; then
+    [[ -d ${HOME:-}/opt ]] && OPT="$HOME/opt" || OPT=/opt
+fi
+
 use_env() {
-    local env=$1 ref=$2 check=${3:-} p
+    local env=$1 ref=$2 check=${3:-}
     [[ -n $check ]] && command -v "$check" >/dev/null 2>&1 && return 0
-    for p in "${HOME:-}/opt/$env/bin/activate" "/mnt/$env/bin/activate" "/opt/$env/bin/activate"; do
-        if [[ -r $p ]]; then . "$p"; return 0; fi
-    done
-    printf 'Missing %s. Setup:\n  nix build %s -o ~/opt/%s\n' "$env" "$ref" "$env" >&2
+    [[ -r "$OPT/$env/bin/activate" ]] && { . "$OPT/$env/bin/activate"; return 0; }
+    printf 'Missing %s. Setup:\n  nix build %s -o %s/%s\n' "$env" "$ref" "$OPT" "$env" >&2
     return 1
 }
 

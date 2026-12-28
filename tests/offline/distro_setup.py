@@ -402,12 +402,12 @@ subpath=
 store=
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --cas|--print-db) echo "unexpected flag: $1" >&2; exit 2 ;;
+    --cas|--print-db|--require-verity) echo "unexpected flag: $1" >&2; exit 2 ;;
     --image) image="$2"; shift 2 ;;
     --subpath) subpath="$2"; shift 2 ;;
     --store) store="$2"; shift 2 ;;
     --paths) paths="$2"; shift 2 ;;
-    --require-verity|--no-copy|--no-sign|--no-import|--force) shift ;;
+    --no-copy|--no-sign|--no-import|--force) shift ;;
     *)
       if [ "$sub" = "checkout" ] && [ -z "$image" ]; then
         image="$1"
@@ -743,7 +743,8 @@ exit 0
             lines = trace.read_text().splitlines()
             self.assertTrue(any(" cfs sign " in l for l in lines), lines)
             sync_line = [l for l in lines if " cfs push " in l][0]
-            self.assertIn("--require-verity", sync_line)
+            self.assertNotIn("--require-verity", sync_line)
+            self.assertNotIn("--unverified", sync_line)
             self.assertNotIn("--verify-db", sync_line)
             self.assertTrue(any(l.startswith("initos verify ") for l in lines), lines)
             mnt_line = [l for l in lines if " cfs mount " in l][0]

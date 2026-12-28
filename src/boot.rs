@@ -101,6 +101,212 @@ fn publish_boot_links(
     }
 }
 
+fn is_lower_hex_key_id(name: &str) -> bool {
+    name.len() == 16 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Export validated CFS trust keys into `out_dir` (typically `/run/trust/cfs`) from:
+/// 1. UEFI `db` RSA X.509 certificates (`efi_base_path`)
+/// 2. `INITOS_PUB_KEY` (`pub_key`, when non-empty)
+/// 3. Encrypted STATE trust directory (`state_trust_dir`, typically `/z/c/initos/trust`)
+///
+/// Leaves `out_dir` absent when zero valid keys are found so non-EFI systems are
+/// not stuck with an empty `/run/trust/cfs` directory.
+pub fn export_cfs_trust(
+    out_dir: &Path,
+    efi_base_path: &str,
+    state_trust_dir: Option<&Path>,
+    pub_key: &str,
+) -> io::Result<usize> {
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    const MAX_TRUST_KEY_BYTES: u64 = 65536;
+    let mut keys: BTreeMap<String, (Vec<u8>, &'static str)> = BTreeMap::new();
+
+    match crate::efi::read_db_der(efi_base_path) {
+        Ok(certs) => {
+            for (cert, der) in certs {
+                if !cert.rsa_pkcs1_der.is_empty() && is_lower_hex_key_id(&cert.key_id) {
+                    keys.insert(cert.key_id, (der, "uefi-db"));
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("initos: could not read UEFI db from {efi_base_path}: {e}");
+        }
+    }
+
+    let trimmed_pub = pub_key.trim();
+    if !trimmed_pub.is_empty() {
+        match cfs_sig::verify::parse_trusted_public_key(trimmed_pub.as_bytes()) {
+            Ok(parsed) => {
+                keys.entry(parsed.key_id().to_owned())
+                    .or_insert_with(|| (format!("{trimmed_pub}\n").into_bytes(), "INITOS_PUB_KEY"));
+            }
+            Err(e) => {
+                eprintln!("initos: ignoring invalid INITOS_PUB_KEY for cfs trust: {e}");
+            }
+        }
+    }
+
+    if let Some(dir) = state_trust_dir {
+        let mut usable = true;
+        if let Some(parent) = dir.parent() {
+            if let Ok(meta) = fs::symlink_metadata(parent) {
+                if meta.file_type().is_symlink() {
+                    eprintln!(
+                        "initos: warning: refusing symlinked state trust parent {}",
+                        parent.display()
+                    );
+                    usable = false;
+                }
+            }
+        }
+        if usable {
+            match fs::symlink_metadata(dir) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => usable = false,
+                Err(e) => {
+                    eprintln!(
+                        "initos: warning: could not inspect state trust dir {}: {e}",
+                        dir.display()
+                    );
+                    usable = false;
+                }
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                    eprintln!(
+                        "initos: warning: refusing non-directory or symlinked state trust dir {}",
+                        dir.display()
+                    );
+                    usable = false;
+                }
+                Ok(_) => {}
+            }
+        }
+        if usable {
+            let entries = fs::read_dir(dir)?;
+            for entry in entries {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(e) => {
+                        eprintln!("initos: warning: skipping unreadable trust entry: {e}");
+                        continue;
+                    }
+                };
+                let os_name = entry.file_name();
+                let Some(name) = os_name.to_str() else {
+                    eprintln!("initos: warning: skipping non-UTF-8 trust entry in {}", dir.display());
+                    continue;
+                };
+                if !is_lower_hex_key_id(name) {
+                    eprintln!("initos: warning: skipping invalid trust key filename: {name}");
+                    continue;
+                }
+                let path = entry.path();
+                let file = match fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&path)
+                {
+                    Ok(f) => f,
+                    Err(e) => {
+                        eprintln!("initos: warning: skipping trust key {}: {e}", path.display());
+                        continue;
+                    }
+                };
+                let meta = match file.metadata() {
+                    Ok(m) if m.is_file() => m,
+                    _ => {
+                        eprintln!("initos: warning: skipping non-regular trust key {}", path.display());
+                        continue;
+                    }
+                };
+                if meta.len() > MAX_TRUST_KEY_BYTES {
+                    eprintln!("initos: warning: skipping oversized trust key {}", path.display());
+                    continue;
+                }
+                let mut bytes = Vec::new();
+                if let Err(e) = file.take(MAX_TRUST_KEY_BYTES + 1).read_to_end(&mut bytes) {
+                    eprintln!("initos: warning: skipping unreadable trust key {}: {e}", path.display());
+                    continue;
+                }
+                if bytes.len() as u64 > MAX_TRUST_KEY_BYTES {
+                    eprintln!("initos: warning: skipping oversized trust key {}", path.display());
+                    continue;
+                }
+                let parsed = match cfs_sig::verify::parse_trusted_public_key(&bytes) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("initos: warning: skipping invalid trust key {}: {e}", path.display());
+                        continue;
+                    }
+                };
+                if parsed.key_id() != name {
+                    eprintln!(
+                        "initos: warning: skipping trust key {} (content key_id={} != filename)",
+                        path.display(),
+                        parsed.key_id()
+                    );
+                    continue;
+                }
+                keys.entry(name.to_owned())
+                    .or_insert((bytes, "state-trust"));
+            }
+        }
+    }
+
+    if keys.is_empty() {
+        return Ok(0);
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(out_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing symlinked trust output dir: {}", out_dir.display()),
+            ));
+        }
+    }
+    fs::create_dir_all(out_dir)?;
+    fs::set_permissions(out_dir, fs::Permissions::from_mode(0o755))?;
+
+    for (key_id, (bytes, source)) in &keys {
+        let tmp = out_dir.join(format!(".tmp.{key_id}"));
+        let dest = out_dir.join(key_id);
+        let write_res = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(bytes))
+            .and_then(|()| fs::rename(&tmp, &dest));
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        eprintln!("initos: exported trust key {key_id} ({source})");
+    }
+
+    for entry in fs::read_dir(out_dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        if let Some(s) = name.to_str() {
+            if s.starts_with(".tmp.") || keys.contains_key(s) {
+                continue;
+            }
+        }
+        fs::remove_file(entry.path())?;
+    }
+
+    Ok(keys.len())
+}
+
 // Update hints must never make an otherwise bootable root unavailable.
 fn ensure_next_slot_dir_best_effort(state: &Path, partition: Option<u32>) {
     if let Err(e) = ensure_next_slot_dir(state, partition) {
@@ -588,6 +794,17 @@ pub fn cmd_boot() -> Result<(), Box<dyn std::error::Error>> {
             boot_partition.as_deref(),
             verified_boot,
         );
+        let efi_base =
+            env::var("INITOS_EFI_PATH").unwrap_or_else(|_| "/sys/firmware/efi/efivars".to_string());
+        let state_trust = Path::new(state_mount).join("c/initos/trust");
+        if let Err(e) = export_cfs_trust(
+            &Path::new(root_mount).join("run/trust/cfs"),
+            &efi_base,
+            Some(&state_trust),
+            &pub_key,
+        ) {
+            eprintln!("initos: could not export cfs trust keys (continuing): {e}");
+        }
         if let Err(e) = boot_handoff::shared_nix_links(Path::new(root_mount)) {
             eprintln!("initos: shared Nix runtime links incomplete (continuing): {e}");
         }
@@ -744,6 +961,19 @@ fn boot_signed_sidecar_at(
     mount_system_filesystems(root)?;
     save_boot_key(root, boot_key);
     publish_boot_links(Path::new(root), boot_partition_id, boot_partition, verified_boot);
+    let efi_base =
+        env::var("INITOS_EFI_PATH").unwrap_or_else(|_| "/sys/firmware/efi/efivars".to_string());
+    let state_trust_path = Path::new(state_mount).join("c/initos/trust");
+    let state_trust = (!recovery && crate::state::c_is_unlocked(&Path::new(state_mount).join("c")))
+        .then_some(state_trust_path.as_path());
+    if let Err(e) = export_cfs_trust(
+        &Path::new(root).join("run/trust/cfs"),
+        &efi_base,
+        state_trust,
+        pub_key,
+    ) {
+        eprintln!("initos: could not export cfs trust keys (continuing): {e}");
+    }
     // Recovery never depends on persistent home, even when STATE unlocked.
     if recovery || !crate::state::c_is_unlocked(&Path::new(state_mount).join("c")) {
         mount_fs_in_root(root, "tmpfs", "home", "tmpfs")?;
@@ -2756,5 +2986,91 @@ mod tests {
         fs::write(&initrd, b"#!/bin/sh\n").unwrap();
         fs::set_permissions(&initrd, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(select_dev_emergency_shell(dir.path()), "/opt/busybox/bin/sh");
+    }
+
+    #[test]
+    fn export_cfs_trust_merges_uefi_db_and_state_trust_and_prunes_stale() {
+        use base64::Engine;
+        use ed25519_dalek::SigningKey;
+        use rand::rngs::OsRng;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let efi_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/efi");
+        let state_trust = dir.path().join("c/initos/trust");
+        let out_dir = dir.path().join("run/trust/cfs");
+        fs::create_dir_all(&state_trust).unwrap();
+
+        let sk = SigningKey::generate(&mut OsRng);
+        let raw = sk.verifying_key().to_bytes();
+        let ed_id = cfs_sig::verify::public_key_id(&raw);
+        let ed_b64 = format!("{}\n", base64::engine::general_purpose::STANDARD.encode(raw));
+        fs::write(state_trust.join(&ed_id), ed_b64.as_bytes()).unwrap();
+
+        // Misnamed key and symlink must be skipped.
+        let other_raw = SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
+        fs::write(state_trust.join("0000000000000000"), other_raw).unwrap();
+        let linked_id = cfs_sig::verify::public_key_id(&other_raw);
+        let outside = dir.path().join("outside-key");
+        fs::write(&outside, other_raw).unwrap();
+        std::os::unix::fs::symlink(&outside, state_trust.join(&linked_id)).unwrap();
+
+        let count = export_cfs_trust(&out_dir, efi_dir.to_str().unwrap(), Some(&state_trust), "")
+            .unwrap();
+        assert_eq!(count, 2);
+
+        let (db_cert, _) = &crate::efi::read_db_der(efi_dir.to_str().unwrap()).unwrap()[0];
+        for id in [&db_cert.key_id, &ed_id] {
+            let exported = out_dir.join(id);
+            let mode = fs::metadata(&exported).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644);
+            let parsed =
+                cfs_sig::verify::parse_trusted_public_key(&fs::read(&exported).unwrap()).unwrap();
+            assert_eq!(parsed.key_id(), id.as_str());
+        }
+        assert!(!out_dir.join("0000000000000000").exists());
+        assert!(!out_dir.join(&linked_id).exists());
+
+        // Removing the state key and re-running prunes it from out_dir.
+        fs::remove_file(state_trust.join(&ed_id)).unwrap();
+        let count2 = export_cfs_trust(&out_dir, efi_dir.to_str().unwrap(), Some(&state_trust), "")
+            .unwrap();
+        assert_eq!(count2, 1);
+        assert!(out_dir.join(&db_cert.key_id).exists());
+        assert!(!out_dir.join(&ed_id).exists());
+    }
+
+    #[test]
+    fn export_cfs_trust_skips_empty_dir_when_no_keys() {
+        let dir = tempdir().unwrap();
+        let out_dir = dir.path().join("run/trust/cfs");
+        let missing = dir.path().join("missing");
+        let count =
+            export_cfs_trust(&out_dir, missing.to_str().unwrap(), Some(&missing), "").unwrap();
+        assert_eq!(count, 0);
+        assert!(!out_dir.exists());
+    }
+
+    #[test]
+    fn export_cfs_trust_refuses_symlinked_state_trust_dir() {
+        use ed25519_dalek::SigningKey;
+        use rand::rngs::OsRng;
+
+        let dir = tempdir().unwrap();
+        let real_trust = dir.path().join("real-trust");
+        fs::create_dir_all(&real_trust).unwrap();
+        let raw = SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
+        let ed_id = cfs_sig::verify::public_key_id(&raw);
+        fs::write(real_trust.join(&ed_id), raw).unwrap();
+
+        let state_link = dir.path().join("trust-link");
+        std::os::unix::fs::symlink(&real_trust, &state_link).unwrap();
+        let out_dir = dir.path().join("run/trust/cfs");
+        let missing = dir.path().join("missing-efi");
+
+        let count =
+            export_cfs_trust(&out_dir, missing.to_str().unwrap(), Some(&state_link), "").unwrap();
+        assert_eq!(count, 0);
+        assert!(!out_dir.exists());
     }
 }

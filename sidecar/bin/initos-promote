@@ -1,0 +1,32 @@
+#!/bin/sh
+# Promote the currently booted InitOS slot to first in EFI BootOrder (stable).
+# Run after testing a slot booted via `initos-boot-next`.
+set -eu
+
+RUN=${INITOS_RUN_DIR:-/run/initos}
+cur_boot=$(tr -d ' \t\r\n' < "$RUN/current-bootnum")
+next_boot=$(tr -d ' \t\r\n' < "$RUN/next-bootnum")
+
+# Read current EFI BootOrder and move current-bootnum to the front while
+# preserving any other entries.
+boot_order=$(efibootmgr | awk '/^BootOrder:/ { print toupper($2); exit }')
+if [ "${boot_order%%,*}" = "$cur_boot" ]; then
+  echo "Slot $cur_boot is already first in BootOrder ($boot_order)"
+  exit 0
+fi
+
+new_order="$cur_boot"
+old_ifs=$IFS
+IFS=,
+for entry in $boot_order; do
+  if [ -n "$entry" ] && [ "$entry" != "$cur_boot" ]; then
+    new_order="$new_order,$entry"
+  fi
+done
+IFS=$old_ifs
+
+# Fallback if BootOrder was empty.
+[ "$new_order" = "$cur_boot" ] && new_order="$cur_boot,$next_boot"
+
+efibootmgr -o "$new_order"
+echo "Promoted slot $cur_boot (BootOrder=$new_order)"

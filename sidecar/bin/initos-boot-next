@@ -1,0 +1,20 @@
+#!/bin/sh
+# Arm EFI BootNext to boot the inactive InitOS slot once, then reboot.
+# Pass --no-reboot to set BootNext without rebooting immediately.
+set -eu
+
+RUN=${INITOS_RUN_DIR:-/run/initos}
+next_boot=$(tr -d ' \t\r\n' < "$RUN/next-bootnum")
+
+# Set one-shot EFI BootNext to the inactive slot (0101 or 0102).
+efibootmgr -n "$next_boot"
+sync
+echo "Armed BootNext=$next_boot"
+
+[ "${1:-}" = "--no-reboot" ] && exit 0
+
+if [ -d /run/systemd/system ]; then
+  systemctl reboot
+else
+  reboot -f
+fi
