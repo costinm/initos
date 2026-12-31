@@ -5,4 +5,4 @@ NoNewPrivileges = true
 CapabilityBoundingSet = ["CAP_SYS_ADMIN", "CAP_DAC_OVERRIDE", "CAP_FOWNER"]
 
 [Environment]
-PATH = "/opt/cfs/bin:/mnt/initos/opt/initos/bin:/opt/initos/bin:/usr/bin:/bin"
+PATH = "/opt/cfs/bin:/mnt/initos/opt/ssh-mesh/bin:/opt/ssh-mesh/bin:/mnt/initos/opt/initos/bin:/opt/initos/bin:/usr/bin:/bin"

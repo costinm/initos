@@ -36,10 +36,10 @@ cfs_image_tools() {
 import os, sys
 os.setxattr(sys.argv[1], "user.compat", b"composefs fixture")
 PY
-    env -i PATH=/nonexistent "$cfs_bin" mkimage --mtime 0 --threads 1 \
+    env -i PATH=/nonexistent "$cfs_bin" mkimage --mtime 0 \
         --digest-store="$work/objects" --print-digest \
         "$work/source" "$work/a.img" > "$work/a.digest"
-    env -i PATH=/nonexistent "$cfs_bin" mkimage --mtime 0 --threads 1 \
+    env -i PATH=/nonexistent "$cfs_bin" mkimage --mtime 0 \
         --digest-store="$work/objects2" --print-digest \
         "$work/source" "$work/b.img" > "$work/b.digest"
     cmp "$work/a.img" "$work/b.img"
@@ -73,19 +73,87 @@ nix_composefs_staging() {
     export NIX_COMPOSEFS_PKG
     export out="$work/build"
     source "$INITOS_ROOT/scripts/build.sh" true
-    export INITOS_BIN=/bin/true INITOS_LOGIN_BIN=/bin/true USE_BUSYBOX=/bin/true
-    _stage_mesh_stack() { :; }
+    cat > "$work/mock-busybox" <<'EOF'
+#!/bin/sh
+printf '%s\n' sh cat env
+EOF
+    chmod +x "$work/mock-busybox"
+    export INITOS_BIN=/bin/true INITOS_LOGIN_BIN=/bin/true USE_BUSYBOX="$work/mock-busybox"
+    export BASH_BIN="" BWRAP_BIN=""
+    # Build synthetic ssh-mesh and dmesh packages using a real static ELF binary.
+    mkdir -p "$work/mesh/bin" "$work/mesh/share/mesh-init/defaults" "$work/mesh/share/mesh/schemas/mesh/1"
+    cp "$NIX_COMPOSEFS_PKG/bin/cfs" "$work/mesh/bin/mesh-init"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$work/mesh/bin/run_bwrap.sh"
+    chmod 755 "$work/mesh/bin/run_bwrap.sh"
+    printf '[Service]\nExecStart = "ssh-mesh"\n' > "$work/mesh/share/mesh-init/defaults/ssh-mesh.toml"
+    printf '{}\n' > "$work/mesh/share/mesh/schemas/mesh/1/tools.json"
+    mkdir -p "$work/dmesh/bin" "$work/dmesh/etc/mesh-init" "$work/dmesh/share/mesh/schemas/lmesh/1"
+    for tool in lmesh mesh-tun wpa_supplicant wpa_cli dmeshtui mesh-uart android-control-cli; do
+        cp "$NIX_COMPOSEFS_PKG/bin/cfs" "$work/dmesh/bin/$tool"
+    done
+    printf '[Service]\nExecStart = "lmesh"\n' > "$work/dmesh/etc/mesh-init/lmesh.toml"
+    printf 'schema\n' > "$work/dmesh/share/mesh/schemas/lmesh/1/schema.fval"
+    export MESH_PKG="$work/mesh" DMESH_PKG="$work/dmesh"
     nix() { return 1; }
     export INITOS_NO_OCI_TOOLS=1
     _stage_sidecar "$work/root"
     [[ -x "$work/root/opt/initos/bin/initos-installer" ]]
     [[ ! -e "$work/root/opt/initos/bin/initos-usb-install" ]]
     cmp "$INITOS_LOGIN_BIN" "$work/root/opt/initos/bin/initos-login"
-    for tool in cfs nix-cfs cfs-oci; do
-        cmp "$NIX_COMPOSEFS_PKG/bin/$tool" "$work/root/opt/initos/bin/$tool"
+    [[ -z "$(find "$work/root/opt/initos/bin" -maxdepth 1 -type l -print)" ]]
+    for tool in busybox sh cfs nix-cfs cfs-oci umoci regctl fsverity crane jq bash; do
+        [[ ! -e "$work/root/opt/initos/bin/$tool" ]]
     done
-    "$work/root/opt/initos/bin/cfs" --help >/dev/null
-    "$work/root/opt/initos/bin/nix-cfs" --help >/dev/null
+    [[ ! -e "$work/root/usr/bin/bash" ]]
+    [[ "$(readlink "$work/root/opt/busybox/bin/sh")" = busybox ]]
+    [[ -x "$work/root/opt/ssh-mesh/bin/run_bwrap.sh" ]]
+    for tool in cfs nix-cfs cfs-oci; do
+        cmp "$NIX_COMPOSEFS_PKG/bin/$tool" "$work/root/opt/ssh-mesh/bin/$tool"
+    done
+    for tool in lmesh mesh-tun wpa_supplicant wpa_cli dmeshtui mesh-uart android-control-cli; do
+        [[ -x "$work/root/opt/dmesh/bin/$tool" ]]
+    done
+    [[ -f "$work/root/opt/dmesh/etc/mesh-init/lmesh.toml" ]]
+    [[ "$(readlink "$work/root/opt/dmesh/etc/schemas")" = ../share/mesh/schemas ]]
+    [[ -f "$work/root/opt/dmesh/share/mesh/schemas/lmesh/1/schema.fval" ]]
+    "$work/root/opt/ssh-mesh/bin/cfs" --help >/dev/null
+    "$work/root/opt/ssh-mesh/bin/nix-cfs" --help >/dev/null
+    # Verify direct ssh-mesh staging when cfs is already bundled in MESH_PKG.
+    for tool in cfs nix-cfs cfs-oci; do
+        cp "$NIX_COMPOSEFS_PKG/bin/$tool" "$work/mesh/bin/$tool"
+    done
+    NIX_COMPOSEFS_PKG="" _stage_mesh_stack "$work/mesh-direct"
+    for tool in cfs nix-cfs cfs-oci; do
+        cmp "$NIX_COMPOSEFS_PKG/bin/$tool" "$work/mesh-direct/opt/ssh-mesh/bin/$tool"
+    done
+    # Verify _stage_bash accepts static binaries and rejects dynamic ones.
+    BASH_BIN="$NIX_COMPOSEFS_PKG/bin/cfs" _stage_bash "$work/root"
+    [[ -x "$work/root/opt/initos/bin/bash" ]]
+    [[ "$(readlink "$work/root/usr/bin/bash")" = /opt/initos/bin/bash ]]
+    BASH_BIN="" _stage_bash "$work/root"
+    [[ ! -e "$work/root/opt/initos/bin/bash" && ! -e "$work/root/usr/bin/bash" ]]
+    if BASH_BIN="$(command -v bash)" _stage_bash "$work/root" 2>"$work/bash-err"; then
+        echo "ERROR: accepted dynamically linked bash" >&2
+        exit 1
+    fi
+    grep -q 'bash must be static' "$work/bash-err"
+    # Verify _stage_mesh_stack rejects dynamic binaries in both MESH_PKG and DMESH_PKG.
+    mkdir -p "$work/dyn-mesh/bin" "$work/dyn-dmesh/bin"
+    cp /bin/sh "$work/dyn-mesh/bin/mesh-init"
+    if MESH_PKG="$work/dyn-mesh" DMESH_PKG="" _stage_mesh_stack "$work/rejected-mesh"; then
+        echo "ERROR: accepted dynamically linked ssh-mesh binary" >&2
+        exit 1
+    fi
+    [[ ! -e "$work/rejected-mesh/opt/ssh-mesh/bin/mesh-init" ]]
+    cp /bin/sh "$work/dyn-dmesh/bin/lmesh"
+    for tool in mesh-tun wpa_supplicant wpa_cli; do
+        cp "$NIX_COMPOSEFS_PKG/bin/cfs" "$work/dyn-dmesh/bin/$tool"
+    done
+    if MESH_PKG="" DMESH_PKG="$work/dyn-dmesh" _stage_mesh_stack "$work/rejected-dmesh"; then
+        echo "ERROR: accepted dynamically linked dmesh binary" >&2
+        exit 1
+    fi
+    [[ ! -e "$work/rejected-dmesh/opt/dmesh/bin/lmesh" ]]
     build_bin
     cmp "$INITOS_LOGIN_BIN" "$out/artifacts/bin/initos-login"
     for tool in cfs nix-cfs cfs-oci; do
@@ -101,15 +169,15 @@ nix_composefs_staging() {
     [[ ! -e "$work/rejected/cfs" ]]
     mkdir -p "$work/src/bin"
     head -c 4096 /dev/zero > "$work/src/bin/app"
-    env -i PATH=/nonexistent "$work/root/opt/initos/bin/cfs" mkimage --mtime 0 \
+    env -i PATH=/nonexistent "$work/root/opt/ssh-mesh/bin/cfs" mkimage --mtime 0 \
         --digest-store="$work/mk-objects" "$work/src" "$work/mk.composefs"
     [[ -s "$work/mk.composefs" ]]
-    [[ -n "$(env -i PATH=/nonexistent "$work/root/opt/initos/bin/cfs" objects "$work/mk.composefs")" ]]
+    [[ -n "$(env -i PATH=/nonexistent "$work/root/opt/ssh-mesh/bin/cfs" objects "$work/mk.composefs")" ]]
     local entry=g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-demo
     mkdir -p "$work/store/$entry/bin"
     head -c 4096 /dev/zero > "$work/store/$entry/bin/app"
     printf '/nix/store/%s\n' "$entry" > "$work/paths"
-    env -i PATH=/nonexistent CFS_CAS="$work/cas" "$work/root/opt/initos/bin/nix-cfs" \
+    env -i PATH=/nonexistent CFS_CAS="$work/cas" "$work/root/opt/ssh-mesh/bin/nix-cfs" \
         build --store "$work/store" --paths "$work/paths" --image staging-test
     [[ -L "$work/cas/images/refs/staging-test.cfs" ]]
     [[ -n "$(find "$work/cas/objects" -type f -print -quit)" ]]
@@ -128,8 +196,8 @@ PY
     ln -s device/real.bin "$work/tree/alias.bin"
     python3 "$INITOS_ROOT/linux/compress-firmware.py" "$work/tree"
     cmp "$work/tree/device/real.bin.zst" "$work/tree/device/hard.bin.zst"
-    cfs mkimage --mtime 0 --threads 1 "$work/tree" "$work/firmware-light.composefs"
-    cfs mkimage --mtime 0 --threads 1 "$work/tree" "$work/repeated.composefs"
+    cfs mkimage --mtime 0 "$work/tree" "$work/firmware-light.composefs"
+    cfs mkimage --mtime 0 "$work/tree" "$work/repeated.composefs"
     cmp "$work/firmware-light.composefs" "$work/repeated.composefs"
     digest=$(fsverity digest "$work/tree/device/real.bin.zst" | awk '{print $1}' | sed 's/^sha256://')
     mkdir -p "$work/objects/${digest:0:2}"

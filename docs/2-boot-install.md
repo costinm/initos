@@ -1,5 +1,7 @@
 # Install InitOS boot on a new disk
 
+> Installing on top of an existing running Linux system or upgrading an older InitOS slot? See [Install or upgrade on an existing system](2-install-existing.md).
+
 [Copy a signed release from the signer](#install-from-a-copied-release),
 or [use an available OCI release](#prepare-slot-101-from-oci). Enroll the
 signer’s public `db` certificate in firmware. To publish a release, see

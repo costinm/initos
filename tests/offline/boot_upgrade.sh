@@ -102,14 +102,13 @@ mock_upgrade() {
         "MOCK_STATE=$WORK"
     )
 
-    # 1. Option-less initos-upgrade: pulls slot + firmware, checks out, verifies, clears stale file,
-    #    writes ESP, and never calls efibootmgr or reboot.
+    # 1. Option-less initos-upgrade: pulls slot + firmware, checks out, clears stale file,
+    #    writes ESP, and never calls initos, efibootmgr, or reboot.
     "${env_vars[@]}" "$busybox_bin" sh "$upgrade_script"
     grep -q '^CFS_CAS=.* cfs pull --dest-image slot-102 initos-boot$' "$WORK/calls.log"
     grep -q '^CFS_CAS=.* cfs pull --dest-image firmware-light-102 initos-boot-firmware$' "$WORK/calls.log"
     grep -q '^CFS_CAS=.* cfs checkout slot-102 .*/state/102$' "$WORK/calls.log"
-    grep -q '^verify boot-initos-signed.vfat$' "$WORK/calls.log"
-    ! grep -Eq '^(efibootmgr|systemctl|reboot)' "$WORK/calls.log"
+    ! grep -Eq '^(verify|efibootmgr|systemctl|reboot)' "$WORK/calls.log"
     [ ! -e "$WORK/state/102/modules-old.erofs" ]
     head -c "$(stat -c %s "$WORK/state/102/boot-initos-signed.vfat")" "$WORK/esp102" | cmp -s - "$WORK/state/102/boot-initos-signed.vfat"
 
@@ -162,7 +161,7 @@ real_cfs_oci_e2e() {
     openssl req -new -x509 -newkey rsa:2048 -nodes -days 1 \
         -subj /CN=initos-cfs-test/ -keyout "$real/keys/db.key" -out "$real/keys/db.crt" 2>/dev/null
     python3 -c 'import sys; open(sys.argv[1],"wb").write(b"fw"*4096)' "$real/fw-tree/test.bin"
-    cfs mkimage --mtime 0 --threads 1 --digest-store="$real/fw-store" \
+    cfs mkimage --mtime 0 --digest-store="$real/fw-store" \
         "$real/fw-tree" "$real/signed/img/firmware-light.composefs"
     local f obj
     for f in "$real/fw-store"/*/*; do

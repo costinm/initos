@@ -1,0 +1,9 @@
+# Render with envsubst to /home/net/net.toml (chmod 0640, chown root:net).
+# ipv4_auto derives <ipv4_auto_base + N>/<ipv4_prefix> from hostname host<N>.
+iface = "wlan0"
+power_save = false
+ipv4_auto = true
+ipv4_auto_base = "${IPV4_AUTO_BASE}"
+ipv4_prefix = ${IPV4_PREFIX}
+default_gateway = "${DEFAULT_GATEWAY}"
+dns = ["${DNS_SERVER}"]

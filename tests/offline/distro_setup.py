@@ -398,13 +398,11 @@ printf 'CFS_CAS=%s nix-cfs %s\\n' "${CFS_CAS:-}" "$*" >> "$MOCK_TRACE"
 sub="$1"; shift
 cas="${CFS_CAS:-}"
 image=
-subpath=
 store=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --cas|--print-db|--require-verity) echo "unexpected flag: $1" >&2; exit 2 ;;
     --image) image="$2"; shift 2 ;;
-    --subpath) subpath="$2"; shift 2 ;;
     --store) store="$2"; shift 2 ;;
     --paths) paths="$2"; shift 2 ;;
     --no-copy|--no-sign|--no-import|--force) shift ;;

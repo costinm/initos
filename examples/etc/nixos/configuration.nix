@@ -2,6 +2,8 @@
 # Edit accounts here; install desktop/apps from remote-unlock (#hostui).
 # Local init/rc.local hooks: /z/c/home/root/etc.
 
+# nixos-rebuild switch --no-reexec --flake /etc/nixos#initos
+
 { config, lib, pkgs, ... }:
 
 let
@@ -33,6 +35,19 @@ let
     override = _: initosKernelStub;
     overrideAttrs = _: initosKernelStub;
   };
+
+  # Merged, compiled GSettings schemas at a fixed system path for foreign GTK apps.
+  gsettingsSchemas = pkgs.runCommand "initos-gsettings-schemas" {
+    nativeBuildInputs = [ pkgs.glib ];
+  } ''
+    mkdir -p "$out/share/glib-2.0/schemas"
+    for dir in \
+      "${pkgs.gtk3}/share/gsettings-schemas/${pkgs.gtk3.name}/glib-2.0/schemas" \
+      "${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}/glib-2.0/schemas"; do
+      cp -L --no-preserve=mode "$dir"/*.xml "$out/share/glib-2.0/schemas/"
+    done
+    glib-compile-schemas "$out/share/glib-2.0/schemas"
+  '';
 in
 {
   nix.settings.experimental-features = [
@@ -43,6 +58,8 @@ in
   ];
   # Bound Nix memory use on small, swapless hosts.
   systemd.services.nix-daemon.serviceConfig.MemoryMax = "1G";
+  # Prevent /root/.config/nix/nix.conf (e.g. store = daemon) from recursing into nix-daemon.
+  systemd.services.nix-daemon.environment.NIX_CONFIG = "store = local";
   nixpkgs.config.allowUnfree = true;
   nix.settings.trusted-users = [ "root" ];
 
@@ -84,6 +101,9 @@ in
 
   # Leave the installer/boot hostname unchanged instead of baking in a host.
   networking.hostName = "";
+  networking.useDHCP = false;
+  networking.dhcpcd.enable = false;
+  networking.nameservers = [ "1.1.1.1" ];
 
   networking.firewall.enable = false;
   # NetworkManager is opt-in; manual Wi-Fi tools are installed below.
@@ -230,13 +250,22 @@ in
       expat
       fontconfig freetype
       libxkbcommon
-      mesa libgbm libdrm
+      libglvnd mesa libgbm libdrm
       xorg.libX11 xorg.libXcomposite xorg.libXdamage xorg.libXext
       xorg.libXfixes xorg.libXrandr xorg.libxcb xorg.libXcursor xorg.libXi
       wayland
       libnotify
       pipewire
+      fuse
     ]);
+  };
+  programs.fuse.enable = true;
+  # AppImage v2 runtime dlopens libfuse.so.2, which execs /run/wrappers/bin/fusermount.
+  security.wrappers.fusermount = {
+    group = "root";
+    owner = "root";
+    setuid = true;
+    source = "${lib.getBin pkgs.fuse}/bin/fusermount";
   };
   systemd.tmpfiles.rules = [
     "d /run/mesh 0755 root root -"
@@ -258,6 +287,7 @@ in
     "d /usr 0755 root root -"
     "L+ /usr/bin - - - - /run/current-system/sw/bin"
     "L+ /usr/lib - - - - /run/current-system/sw/share/nix-ld/lib"
+    "L+ /usr/share - - - - /run/current-system/sw/share"
   ];
 
   system.autoUpgrade.enable = false;
@@ -271,8 +301,10 @@ in
     export PATH="$PATH:/opt/initos/bin:/opt/ssh-mesh/bin:/opt/dmesh/bin"
   '';
 
+  environment.pathsToLink = [ "/share/glib-2.0/schemas" ];
+
   # Host tools; desktop/apps live in remote-unlock (#hostui).
-  environment.systemPackages = with pkgs; [
+  environment.systemPackages = [ gsettingsSchemas ] ++ (with pkgs; [
     # Common
     tmux
     mc
@@ -281,7 +313,8 @@ in
     wget
     curl
     git
-    # cfs, nix-cfs, and cfs-oci come from the signed slot, as does the mesh runtime.
+    # nix-composefs, cfsctl (also mkcomposefs), composefs-info and
+    # mount.composefs come from the signed slot, as does the mesh runtime.
     fsverity-utils
     jq
 
@@ -312,7 +345,7 @@ in
     dhcpcd
     ifupdown-ng
     kmod
-  ];
+  ]);
 
   services.openssh = {
     enable = true;

@@ -432,7 +432,7 @@ _cfs_bin() {
     echo "$UPDATE_DIR/tools/cfs"; return 0
   fi
   command -v cfs 2>/dev/null && return 0
-  for b in /mnt/initos/opt/initos/bin/cfs /opt/initos/bin/cfs; do
+  for b in /mnt/initos/opt/ssh-mesh/bin/cfs /opt/ssh-mesh/bin/cfs /mnt/initos/opt/initos/bin/cfs /opt/initos/bin/cfs; do
     [ -x "$b" ] && { echo "$b"; return 0; }
   done
   return 1
@@ -574,9 +574,8 @@ boot_trial_status() {
   local initos_bin=/opt/initos/bin tool
   [ -d /mnt/initos/opt/initos/bin ] && initos_bin=/mnt/initos/opt/initos/bin
   sha256sum "$initos_bin/setup-initos-host" "$initos_bin/initos-oci"
-  for tool in initos regctl cfs; do
-    test -x "$initos_bin/$tool" || return 1
-  done
+  test -x "$initos_bin/initos" || return 1
+  _cfs_bin >/dev/null || return 1
   findmnt /
   journalctl -b -p warning --no-pager -n 100
 }
@@ -1301,7 +1300,7 @@ activate() (
     }; no_reboot=yes ;;
     *) echo "Usage: activate [--no-reboot]" >&2; exit 2 ;;
   esac
-  PATH=/mnt/initos/opt/initos/bin:/mnt/initos/opt/busybox/bin:/opt/initos/bin:/opt/busybox/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  PATH=/mnt/initos/opt/initos/bin:/mnt/initos/opt/busybox/bin:/opt/initos/bin:/opt/busybox/bin:/mnt/initos/opt/ssh-mesh/bin:/opt/ssh-mesh/bin:/usr/sbin:/usr/bin:/sbin:/bin
   export PATH
   unset INITOS_PUB_KEY INITOS_EFI_PATH INITOS_TRUSTED_RECOVERY
   _upgrade_lock || exit 1

@@ -1,0 +1,10 @@
+# Optional manual network recovery unit (not autostarted; lmesh owns normal Wi-Fi).
+[Service]
+# Type = "oneshot"
+ExecStart = "/home/net/start.sh"
+User = "0"
+Group = "0"
+Restart = "no"
+
+[Environment]
+PATH = "/run/current-system/sw/bin:/opt/busybox/bin:/opt/dmesh/bin:/usr/bin:/bin"

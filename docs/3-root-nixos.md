@@ -73,13 +73,13 @@ From a builder/signer with `rsa.key`/`rsa.crt` (under `~/.config/cfs/keys` or `-
 nix-cfs build target/nix/nixos-root --no-copy --no-sign --image nixos-cfs
 cfs sign nixos-cfs --keys "$SECRETS"
 cfs push "$HOST/nixos-cfs" \
-  --remote-cmd 'CFS_CAS=/nix/var/cfs /mnt/initos/opt/initos/bin/cfs serve --allow-push'
+  --remote-cmd 'CFS_CAS=/nix/var/cfs /mnt/initos/opt/ssh-mesh/bin/cfs serve --allow-push'
 ```
 
 Or on the target from OCI (`setup-initos-host pull_root`): set `METADATA_REF` and `OBJECTS_REF`. In both cases, check out and register the NixOS closure (already-valid store paths are skipped automatically unless `--force` is passed):
 
 ```sh
-TOOLS=/mnt/initos/opt/initos/bin
+TOOLS=/mnt/initos/opt/ssh-mesh/bin
 CFS_CAS=/nix/var/cfs "$TOOLS/cfs" verify nixos-cfs
 "$TOOLS/nix-cfs" checkout nixos-cfs
 nix path-info --store local "$SYSTEM"

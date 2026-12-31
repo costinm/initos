@@ -1,0 +1,21 @@
+# Managed template for same-UID .desktop entries. Match the desktop login UID.
+[Service]
+ExecStart = "/opt/remote-unlock/bin/desktop-launch"
+MeshActivationMode = "managed"
+User = "system"
+WorkingDirectory = "/home/system"
+NoNewPrivileges = true
+Restart = "no"
+
+[[Peer]]
+uid = 1000
+
+[Environment]
+HOME = "/home/system"
+USER = "system"
+LOGNAME = "system"
+PATH = "/opt/remote-unlock/bin:/opt/ui/bin:/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin"
+XDG_DATA_DIRS = "/opt/ui/share:/usr/local/share:/usr/share"
+XDG_CURRENT_DESKTOP = "wlroots"
+WAYLAND_DISPLAY = "wayland-0"
+DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1000/bus"

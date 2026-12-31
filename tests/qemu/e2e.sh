@@ -418,7 +418,7 @@ oci_slot() {
         [ ! -e "${out}/disks/state/c" ]
         local tpm_dir="$work/tpm"
         local activation_pkg="${QEMU_ACTIVATION_TOOLS:-${INITOS_INPUTS:+$INITOS_INPUTS/qemu-activation-tools}}"
-        if [[ -z "$activation_pkg" || ! -x "$activation_pkg/bin/efibootmgr" || ! -x "$activation_pkg/bin/rsync" ]]; then
+        if [[ -z "$activation_pkg" || ! -x "$activation_pkg/bin/efibootmgr" || ! -x "$activation_pkg/bin/rsync" || ! -x "$activation_pkg/bin/regctl" ]]; then
             activation_pkg=$(command nix build "path:${src}#qemu-activation-tools" --no-link --print-out-paths)
         fi
         activation_pkg=$(readlink -f "$activation_pkg")
@@ -427,7 +427,7 @@ oci_slot() {
             rm -rf "${out}/qemu/activation-tools"
         fi
         mkdir -p "${out}/qemu/activation-tools"
-        cp -L "$activation_pkg/bin/"{efibootmgr,rsync} "${out}/qemu/activation-tools/"
+        cp -L "$activation_pkg/bin/"{efibootmgr,rsync,regctl} "${out}/qemu/activation-tools/"
         mkdir -p "${out}/qemu/activation-tools/store"
         while read -r tool; do
             cp -aL "$tool" "${out}/qemu/activation-tools/store/"
@@ -452,7 +452,7 @@ oci_slot() {
         {
             cat <<'GUEST'
 #!/opt/busybox/bin/sh
-export PATH=/opt/initos/bin:/opt/busybox/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH=/opt/ssh-mesh/bin:/opt/initos/bin:/opt/busybox/bin:/usr/sbin:/usr/bin:/sbin:/bin
 exec 2>&1
 set -eu
 fail() { echo "OCI-SLOT-FAIL: $*"; sync; poweroff -f; exit 1; }
@@ -486,7 +486,7 @@ echo "FIRSTBOOT-PRODUCTION-PASS bootcurrent=257"
 
 # Host disk tools are acquired separately; mount only a disposable guest tmpfs.
 mount -t tmpfs tmpfs /usr/sbin
-cp /x/activation-tools/efibootmgr /x/activation-tools/rsync /usr/sbin/
+cp /x/activation-tools/efibootmgr /x/activation-tools/rsync /x/activation-tools/regctl /usr/sbin/
 mount -t tmpfs tmpfs /nix
 mkdir /nix/store
 mount --bind /x/activation-tools/store /nix/store
@@ -557,7 +557,7 @@ GUEST
         # Boot 2: activated slot 102 + mesh-init SSH/console rescue auth.
         cat > "${out}/qemu/test.sh" <<'GUEST'
 #!/opt/busybox/bin/sh
-export PATH=/opt/initos/bin:/opt/busybox/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH=/opt/ssh-mesh/bin:/opt/initos/bin:/opt/busybox/bin:/usr/sbin:/usr/bin:/sbin:/bin
 exec 2>&1
 set -eu
 [ "$(cat /z/c/firstboot-proof)" = retained-encrypted-state ]

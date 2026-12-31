@@ -1,0 +1,77 @@
+<?xml version="1.0" ?>
+<labwc_config>
+  <windowSwitcher show="yes" preview="yes" outlines="yes" allWorkspaces="yes">
+    <fields>
+      <field content="icon" width="5%" />
+      <field content="title" width="65%" />
+      <field content="type_short" width="5%" />
+      <field content="trimmed_identifier" width="25%" />
+    </fields>
+  </windowSwitcher>
+  <libinput>
+    <device category="touchpad">
+      <pointerSpeed>0.6</pointerSpeed>
+      <accelProfile>adaptive</accelProfile>
+    </device>
+  </libinput>
+
+  <keyboard>
+    <layoutScope>global</layoutScope>
+    <repeatRate>25</repeatRate>
+    <repeatDelay>600</repeatDelay>
+    <keybind key="A-Tab">
+      <action name="NextWindow" />
+    </keybind>
+    <keybind key="A-S-Tab">
+      <action name="PreviousWindow" />
+    </keybind>
+    <keybind key="W-Return">
+      <action name="Execute" command="foot" />
+    </keybind>
+    <keybind key="A-F4">
+      <action name="Close" />
+    </keybind>
+    <keybind key="A-Space">
+      <action name="ShowMenu" menu="client-menu" atCursor="no" />
+    </keybind>
+    <keybind key="XF86_AudioLowerVolume">
+      <action name="Execute" command="amixer sset Master 5%-" />
+    </keybind>
+    <keybind key="XF86_AudioRaiseVolume">
+      <action name="Execute" command="amixer sset Master 5%+" />
+    </keybind>
+    <keybind key="XF86_AudioMute">
+      <action name="Execute" command="amixer sset Master toggle" />
+    </keybind>
+    <keybind key="XF86_MonBrightnessUp">
+      <action name="Execute" command="brightnessctl set +10%" />
+    </keybind>
+    <keybind key="XF86_MonBrightnessDown">
+      <action name="Execute" command="brightnessctl set 10%-" />
+    </keybind>
+    <keybind key="W-d">
+      <action name="Execute" command="barctl apps" />
+    </keybind>
+    <keybind key="W-e">
+      <action name="Execute" command="barctl apps" />
+    </keybind>
+    <keybind key="W-s">
+      <action name="Execute" command="rofi -show combi -combi-modes window,drun,ssh,run -modi combi" />
+    </keybind>
+    <keybind key="W-f">
+      <action name="Execute" command="rofi -show filebrowser" />
+    </keybind>
+    <keybind key="W-p">
+      <action name="Execute" command="wlopm --off \*" />
+    </keybind>
+    <keybind key="W-u">
+      <action name="Execute" command="systemctl suspend -i" />
+    </keybind>
+    <keybind key="W-l">
+      <action name="Execute" command="~/.config/labwc/lock.sh on" />
+    </keybind>
+    <keybind key="W-k">
+      <action name="Execute" command="~/.config/labwc/lock.sh menu" />
+    </keybind>
+  </keyboard>
+</labwc_config>

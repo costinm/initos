@@ -1,0 +1,33 @@
+# Linux mesh service and host networking. InitOS reserves UID/GID 1006 for net.
+
+[Service]
+Type = "exec"
+ExecStart = "/opt/dmesh/bin/lmesh"
+Priority = 20
+WorkingDirectory = "/home/net"
+User = "1006"
+Group = "1006"
+Restart = "always"
+RestartSec = "1s"
+KillMode = "control-group"
+TimeoutStopSec = "2s"
+NoNewPrivileges = false
+CapabilityBoundingSet = ["CAP_SETPCAP", "CAP_NET_ADMIN", "CAP_NET_RAW"]
+AmbientCapabilities = ["CAP_NET_ADMIN", "CAP_NET_RAW"]
+
+[Environment]
+LMESH_DISCOVERY_DIR = "/run/mesh/lmesh/discovery"
+MESH_SCHEMA_DIR = "/opt/ssh-mesh/share/mesh/schemas:/opt/dmesh/share/mesh/schemas"
+TRACE_SOCKET_DIR = "/run/mesh/lmesh"
+HOME = "/home/net"
+MESH_LOG_DIR = "/home/net/log"
+MESH_LOG_FILE = "/home/net/log/lmesh.log"
+PATH = "/opt/dmesh/bin:/opt/ssh-mesh/bin:/opt/busybox/bin:/mnt/initos/opt/dmesh/bin:/mnt/initos/opt/ssh-mesh/bin:/mnt/initos/opt/busybox/bin:/usr/bin:/bin"
+DMESH_PAIRED_DEVICES_DIR = "/home/net/etc/paired"
+LMESH_RESOLV_CONF = "/run/mesh/lmesh/resolv.conf"
+# Empty selects the configured iface in /home/net/net.toml or first wlanN.
+LMESH_INTERFACES = ""
+LMESH_WPA_RUNTIME_DIR = "/run/mesh/lmesh/wpa"
+
+[Mesh]
+Address = "unix:///run/mesh/lmesh/mesh.sock.fval"

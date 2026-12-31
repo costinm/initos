@@ -1,0 +1,3 @@
+# Session stack lives in /opt/remote-unlock/bin/start-labwc (bus, pipewire,
+# portals, bar, idle, terminal). Kept empty so a bare `labwc` run cannot
+# start a half-session.

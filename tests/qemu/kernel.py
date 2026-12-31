@@ -489,20 +489,24 @@ def _prepare_minimal_initrd_fixture(ctx: Context) -> Path:
     init_script = work / "fixture/usr/sbin/init"
     init_script.write_text("""#!/mnt/initos/opt/busybox/bin/sh
 set -eu
-export PATH=/mnt/initos/opt/initos/bin:/mnt/initos/opt/busybox/bin:/opt/initos/bin:/opt/busybox/bin:/bin:/sbin
+export PATH=/mnt/initos/opt/ssh-mesh/bin:/mnt/initos/opt/initos/bin:/mnt/initos/opt/busybox/bin:/opt/ssh-mesh/bin:/opt/initos/bin:/opt/busybox/bin:/bin:/sbin
 [ ! -e /z/initos/next ] && [ ! -L /z/initos/next ]
 [ ! -e /run/initos/next ] && [ ! -L /run/initos/next ]
 [ "$(readlink /mnt/initos/opt/busybox/bin/sh)" = busybox ]
 [ "$(readlink /opt/busybox/bin/sh)" = busybox ]
-for tool in initos cfs nix-cfs regctl crane umoci; do
+for tool in initos bash bwrap; do
     [ -x "/opt/initos/bin/$tool" ]
+done
+for tool in busybox sh cfs nix-cfs cfs-oci regctl crane umoci fsverity; do
+    [ ! -e "/opt/initos/bin/$tool" ]
+done
+for tool in cfs nix-cfs cfs-oci mesh-init ssh-mesh mesh; do
+    [ -x "/opt/ssh-mesh/bin/$tool" ]
 done
 initos --help >/dev/null
 cfs --help >/dev/null
 nix-cfs --help >/dev/null
-regctl version >/dev/null
-crane version >/dev/null
-umoci --version >/dev/null
+cfs-oci --help >/dev/null
 echo 'DISTRO-EROFS-HANDOFF-PASS next=absent'
 sync
 poweroff -f

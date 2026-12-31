@@ -1,6 +1,6 @@
 #!/bin/sh
-# Pull the next InitOS boot slot and firmware into /z/initos/boot-cfs, verify
-# every payload against UEFI db, and dd the signed VFAT to next-esp.
+# Pull the next InitOS boot slot and firmware into /z/initos/boot-cfs and dd
+# the signed VFAT to next-esp. `cfs pull` verifies signatures and fs-verity.
 #
 # Normal CFS packages (like initos-signer) use plain `cfs` against /nix/var/cfs.
 # Boot upgrades pull into /z/initos/boot-cfs because early boot mounts firmware
@@ -14,10 +14,10 @@ set -eu
 
 RUN=${INITOS_RUN_DIR:-/run/initos}
 export CFS_CAS=${INITOS_BOOT_CAS:-/z/initos/boot-cfs}
-# Keep pull config on encrypted STATE, not unencrypted /z/initos/boot-cfs.
-# Trust keys come from /run/trust/cfs (exported from UEFI db + /z/c/initos/trust).
+# Keep pull config and trust anchor on encrypted STATE, not unencrypted /z/initos/boot-cfs.
+# System cfs defaults to /z/c/initos/trust (no EFI db dependency post-boot).
 export CFS_CONFIG=${CFS_CONFIG:-/z/c/initos/cfs.conf}
-export PATH="$PATH:/mnt/initos/opt/initos/bin:/opt/initos/bin"
+export PATH="$PATH:/mnt/initos/opt/ssh-mesh/bin:/opt/ssh-mesh/bin:/mnt/initos/opt/initos/bin:/opt/initos/bin"
 
 next_dir=$(readlink -f "$RUN/next")
 next_slot=${next_dir##*/}
@@ -50,12 +50,8 @@ cfs pull --dest-image "firmware-light-$next_slot" "$fw_target"
 rm -f "$next_dir"/*
 cfs checkout "slot-$next_slot" "$next_dir"
 
-# 3. Verify every boot image against UEFI db before writing the ESP.
-for img in "$next_dir/boot-initos-signed.vfat" "$next_dir/firmware-light.composefs" "$next_dir"/*.erofs; do
-  initos verify "$img"
-done
-
-# 4. Write the signed VFAT image to the inactive EFI System Partition.
+# 3. Write the signed VFAT image to the inactive EFI System Partition.
+# (UEFI/initrd verify the slot against EFI db on next boot.)
 dd if="$next_dir/boot-initos-signed.vfat" of="$next_esp" bs=4M conv=fsync
 sync
 echo "Upgraded slot $next_slot from $target ($next_esp)"

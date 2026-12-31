@@ -622,7 +622,7 @@ _artifacts_build() (
               "${output_dir}/img/firmware-light.composefs."*.db.sig \
               "${output_dir}/img/firmware-light.composefs.sig"
         rm -rf "${output_dir}/firmware-objects"
-        cfs mkimage --mtime 0 --threads 1 \
+        cfs mkimage --mtime 0 \
             --digest-store="${output_dir}/firmware-objects" \
             "${kernel_dir}/firmware" "${output_dir}/img/firmware-light.composefs"
     elif [ -f "${kernel_dir}/firmware-light.composefs" ]; then

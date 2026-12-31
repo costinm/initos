@@ -1,0 +1,49 @@
+# Main mesh SSH/HTTP gateway service. InitOS reserves UID/GID 150 for ssh-mesh.
+
+[Service]
+Type = "exec"
+Restart = "always"
+RestartSec = "2s"
+ExecStart = "/opt/ssh-mesh/bin/ssh-mesh"
+User = "150"
+Group = "150"
+OOMScoreAdjust = -900
+
+[Resources]
+MemoryMax = "1G"
+CPUWeight = 100
+
+[Socket]
+Accept = false
+SocketMode = 0o666
+
+[[Socket.Listen]]
+Type = "stream"
+Address = "0.0.0.0:15022"
+Name = "ssh"
+
+[[Socket.Listen]]
+Type = "stream"
+Address = "0.0.0.0:8080"
+Name = "http"
+
+# Enable once the boot slot's mesh-init supports seqpacket activation:
+# [[Socket.Listen]]
+# Type = "seqpacket"
+# Address = "/run/mesh/ssh-mesh/mesh.sock.fval"
+# Name = "mesh"
+
+[Environment]
+MESH_SCHEMA_DIR = "/opt/ssh-mesh/share/mesh/schemas:/opt/dmesh/share/mesh/schemas"
+MESH_LOG_DIR = "/home/ssh-mesh/logs"
+TRACE_SOCKET_DIR = "/run/mesh/ssh-mesh"
+PATH = "/opt/ssh-mesh/bin:/mnt/initos/opt/ssh-mesh/bin:/opt/busybox/bin:/mnt/initos/opt/busybox/bin"
+RUST_LOG = "info"
+SSH_PORT = "15022"
+HTTP_PORT = "8080"
+SSH_BASEDIR = "/home/ssh-mesh/.ssh"
+SSH_MUX = "/home/ssh-mesh/run/ssh-mesh/mux"
+MESH_HOME_BASE = "/home"
+MESH_OPT_BASE = "/opt"
+MESH_RUN_BASE = "/run/mesh"
+MESH_INIT_SOCK = "/run/mesh/mesh-init/mesh.sock"

@@ -1,0 +1,12 @@
+# Manual/scheduled InitOS boot auto-upgrade service (omitting Type disables boot autostart).
+# Schedule daily via mesh-init:
+#   mesh unix:///run/mesh/mesh-init/mesh.sock.fval mesh-init schedule_job \
+#     'config={"name":"initos-upgrade","service":"initos-upgrade","schedule":{"periodic_secs":86400},"constraints":{"network_type":"any"},"persisted":true}'
+[Service]
+ExecStart = "/bin/sh -ec 'initos-promote && initos-upgrade && initos-boot-next --no-reboot'"
+User = "0"
+Group = "0"
+Restart = "no"
+
+[Environment]
+PATH = "/mnt/initos/opt/initos/bin:/opt/initos/bin:/mnt/initos/opt/ssh-mesh/bin:/opt/ssh-mesh/bin:/mnt/initos/opt/busybox/bin:/opt/busybox/bin:/run/current-system/sw/bin:/usr/sbin:/usr/bin:/sbin:/bin"

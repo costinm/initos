@@ -1,0 +1,8 @@
+#!/bin/sh
+/mnt/initos/opt/busybox/bin/install -d -o 1000 -g 1000 -m 2751 /run/wayland-apps /run/mesh-bus
+dir=$(readlink -f /opt/remote-unlock/share/mesh-init/greeters)
+if [ -S /run/mesh/mesh-init/mesh.sock.fval ]; then
+    /opt/ssh-mesh/bin/mesh unix:///run/mesh/mesh-init/mesh.sock.fval mesh-init config_dir action=add "dir=$dir"
+elif [ -S /run/mesh/mesh-init/mesh.sock ]; then
+    /opt/ssh-mesh/bin/mesh --rpc-format json-rpc unix:///run/mesh/mesh-init/mesh.sock mesh-init config_dir action=add "dir=$dir"
+fi

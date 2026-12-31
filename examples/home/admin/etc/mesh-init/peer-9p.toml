@@ -1,0 +1,12 @@
+# Optional read-only 9p mount through an ssh-mesh local_forward on 127.0.0.1:15102.
+# Configure the remote peer in /home/ssh-mesh/etc/mesh.toml (zero hostnames here).
+[Service]
+Type = "oneshot"
+ExecStart = "/bin/sh -ec 'd=/mnt/peer; mkdir -p $d; if grep -q \"^127[.]0[.]0[.]1 /mnt/peer 9p \" /proc/mounts; then umount $d; fi; if mountpoint -q $d; then exit 1; fi; mount -t 9p -o trans=tcp,port=15102,version=9p2000.L,cache=fscache 127.0.0.1 $d'"
+Restart = "on-failure"
+RestartSec = "10s"
+NoNewPrivileges = true
+CapabilityBoundingSet = ["CAP_SYS_ADMIN"]
+
+[Environment]
+PATH = "/bin:/usr/bin:/sbin"

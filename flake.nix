@@ -124,67 +124,74 @@
       };
       sshMesh = ssh-mesh.packages.${system}.default;
       wpaSupplicantNan = dmesh.packages.${system}.wpa-supplicant-nan;
-      dmeshPkg = pkgs.pkgsStatic.rustPlatform.buildRustPackage {
-        pname = "dmesh";
-        version = "0.1.0";
-        src = pkgs.lib.cleanSourceWith {
-          src = dmesh;
-          filter = path: type:
-            let name = builtins.baseNameOf (toString path);
-            in !(builtins.elem name [ ".git" "target" "result" ".vscode" ".agents" "android" ]);
-        };
-        cargoLock = {
-          lockFile = "${dmesh}/Cargo.lock";
-          allowBuiltinFetchGit = true;
-        };
-        postPatch = ''
-          cat >> Cargo.toml <<'EOF'
-          [patch."https://github.com/costinm/ssh-mesh"]
-          ssh-mesh = { path = "${ssh-mesh}/crates/ssh-mesh" }
-          mesh = { path = "${ssh-mesh}/crates/mesh" }
-          quic-base = { path = "${ssh-mesh}/crates/quic-base" }
-          quic-link = { path = "${ssh-mesh}/crates/quic-link" }
-          quic-mux = { path = "${ssh-mesh}/crates/quic-mux" }
-          quic-relay = { path = "${ssh-mesh}/crates/quic-relay" }
-          quic-tools = { path = "${ssh-mesh}/crates/quic-tools" }
-          EOF
-        '';
-        doCheck = false;
-        env.RUSTFLAGS = "-C target-feature=+crt-static";
-        cargoBuildFlags = [
-          "-p" "lmesh"
-          "-p" "mesh-tun"
-          "-p" "dmeshtui"
-        ];
-        nativeBuildInputs = [ pkgs.makeWrapper pkgs.binutils ];
-        postInstall = ''
-          install -Dm644 crates/lmesh/resources/tools.json "$out/share/mesh/schemas/lmesh/1/tools.json"
-          install -Dm644 crates/lmesh/mesh-init/lmesh.toml "$out/etc/mesh-init/lmesh.toml"
-          ln -sfn ../share/mesh/schemas "$out/etc/schemas"
-          mkdir -p "$out/opt"
-          ln -sfn .. "$out/opt/dmesh"
-          for tool in wpa_supplicant wpa_cli; do
-            if [ -x "${wpaSupplicantNan}/sbin/$tool" ]; then
-              install -Dm755 "${wpaSupplicantNan}/sbin/$tool" "$out/bin/$tool"
-            elif [ -x "${wpaSupplicantNan}/bin/$tool" ]; then
-              install -Dm755 "${wpaSupplicantNan}/bin/$tool" "$out/bin/$tool"
-            else
-              echo "missing $tool in ${wpaSupplicantNan}" >&2
-              exit 1
-            fi
-          done
-        '';
-        postFixup = ''
-          for tool in lmesh mesh-tun wpa_supplicant wpa_cli; do
-            test -x "$out/bin/$tool"
-            headers=$(readelf -lW -dW "$out/bin/$tool") || exit 1
-            if grep -Eq 'INTERP|[(]NEEDED[)]' <<< "$headers"; then
-              echo "ERROR: dmesh $tool must be static" >&2
-              exit 1
-            fi
-          done
-        '';
-      };
+      dmeshPkg =
+        if dmesh ? lib && dmesh.lib ? ${system} && dmesh.lib.${system} ? mkDmesh then
+          dmesh.lib.${system}.mkDmesh {
+            sshMeshRoot = ssh-mesh;
+            fvalGenBin = "${sshMesh}/bin/fval-gen";
+          }
+        else
+          pkgs.pkgsStatic.rustPlatform.buildRustPackage {
+            pname = "dmesh";
+            version = "0.1.0";
+            src = pkgs.lib.cleanSourceWith {
+              src = dmesh;
+              filter = path: type:
+                let name = builtins.baseNameOf (toString path);
+                in !(builtins.elem name [ ".git" "target" "result" ".vscode" ".agents" "android" ]);
+            };
+            cargoLock = {
+              lockFile = "${dmesh}/Cargo.lock";
+              allowBuiltinFetchGit = true;
+            };
+            postPatch = ''
+              cat >> Cargo.toml <<'EOF'
+              [patch."https://github.com/costinm/ssh-mesh"]
+              ssh-mesh = { path = "${ssh-mesh}/crates/ssh-mesh" }
+              mesh = { path = "${ssh-mesh}/crates/mesh" }
+              quic-base = { path = "${ssh-mesh}/crates/quic-base" }
+              quic-link = { path = "${ssh-mesh}/crates/quic-link" }
+              quic-mux = { path = "${ssh-mesh}/crates/quic-mux" }
+              quic-relay = { path = "${ssh-mesh}/crates/quic-relay" }
+              quic-tools = { path = "${ssh-mesh}/crates/quic-tools" }
+              EOF
+            '';
+            doCheck = false;
+            env.RUSTFLAGS = "-C target-feature=+crt-static";
+            cargoBuildFlags = [
+              "-p" "lmesh"
+              "-p" "mesh-tun"
+              "-p" "dmeshtui"
+            ];
+            nativeBuildInputs = [ pkgs.makeWrapper pkgs.binutils ];
+            postInstall = ''
+              install -Dm644 crates/lmesh/resources/tools.json "$out/share/mesh/schemas/lmesh/1/tools.json"
+              install -Dm644 crates/lmesh/mesh-init/lmesh.toml "$out/etc/mesh-init/lmesh.toml"
+              ln -sfn ../share/mesh/schemas "$out/etc/schemas"
+              mkdir -p "$out/opt"
+              ln -sfn .. "$out/opt/dmesh"
+              for tool in wpa_supplicant wpa_cli; do
+                if [ -x "${wpaSupplicantNan}/sbin/$tool" ]; then
+                  install -Dm755 "${wpaSupplicantNan}/sbin/$tool" "$out/bin/$tool"
+                elif [ -x "${wpaSupplicantNan}/bin/$tool" ]; then
+                  install -Dm755 "${wpaSupplicantNan}/bin/$tool" "$out/bin/$tool"
+                else
+                  echo "missing $tool in ${wpaSupplicantNan}" >&2
+                  exit 1
+                fi
+              done
+            '';
+            postFixup = ''
+              for tool in lmesh mesh-tun wpa_supplicant wpa_cli; do
+                test -x "$out/bin/$tool"
+                headers=$(readelf -lW -dW "$out/bin/$tool") || exit 1
+                if grep -Eq 'INTERP|[(]NEEDED[)]' <<< "$headers"; then
+                  echo "ERROR: dmesh $tool must be static" >&2
+                  exit 1
+                fi
+              done
+            '';
+          };
       nixComposefs = nix-composefs.packages.${system}.nixComposefs.overrideAttrs {
         # Upstream 8b60bca1 mount_cli test assumes host /sys/firmware/efi/efivars in the Nix sandbox.
         doCheck = false;
@@ -311,6 +318,7 @@
         # these vars skip the section.
         export MESH_PKG="${sshMesh}"
         export DMESH_PKG="${dmeshPkg}"
+        export BASH_BIN="${pkgs.pkgsStatic.bash}/bin/bash"
         export BWRAP_BIN="${initos-bwrap}/bin/bwrap"
 
         bash $src/scripts/build.sh build_initos
@@ -418,7 +426,7 @@
       # Portable activation helper binaries copied into QEMU guest tmpfs.
       qemu-activation-tools = pkgs.symlinkJoin {
         name = "qemu-activation-tools";
-        paths = [ pkgs.efibootmgr pkgs.pkgsStatic.rsync ];
+        paths = [ pkgs.efibootmgr pkgs.pkgsStatic.rsync ociRegctl ];
       };
 
       # Package-directory inputs expected by scripts/build.sh and tests/qemu/lib/build-fixture.sh.
@@ -429,6 +437,7 @@
         ln -s ${initos-registry-tools} "$out/oci-runtime"
         ln -s ${sshMesh} "$out/ssh-mesh"
         ln -s ${dmeshPkg} "$out/dmesh"
+        ln -s ${pkgs.pkgsStatic.bash}/bin/bash "$out/bash"
         ln -s ${initos-bwrap}/bin/bwrap "$out/bwrap"
         ln -s ${qemu-activation-tools} "$out/qemu-activation-tools"
       '';

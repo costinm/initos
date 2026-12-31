@@ -111,7 +111,7 @@ slot_composefs() {
         ln "$f" "$stage/slot/"
     done
     # No --digest-store: generate metadata without copying large payloads.
-    cfs mkimage --mtime 0 --threads 1 "$stage/slot" "$d/slot.composefs"
+    cfs mkimage --mtime 0 "$stage/slot" "$d/slot.composefs"
     SIGNING_KEYS_REQUIRED=1 sign.sh image "$d" slot.composefs
     slot_links "$d"
     rm -rf "$stage/slot"

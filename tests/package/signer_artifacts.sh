@@ -41,6 +41,22 @@ binary_package() {
     fsck.erofs --extract="$work/sidecar" "$signer/img/initos.erofs"
     [[ "$(readlink "$work/sidecar/opt/busybox/bin/sh")" = busybox ]]
     "$work/sidecar/opt/busybox/bin/sh" -c true
+    local tool headers
+    [[ -z "$(find "$work/sidecar/opt/initos/bin" -maxdepth 1 -type l -print)" ]]
+    for tool in busybox sh umoci regctl fsverity crane jq cfs nix-cfs cfs-oci; do
+        [[ ! -e "$work/sidecar/opt/initos/bin/$tool" ]]
+    done
+    for tool in bash bwrap; do
+        [[ -x "$work/sidecar/opt/initos/bin/$tool" ]]
+        headers=$(readelf -lW -dW "$work/sidecar/opt/initos/bin/$tool")
+        ! grep -Eq 'INTERP|[(]NEEDED[)]' <<< "$headers"
+        [[ "$(readlink "$work/sidecar/usr/bin/$tool")" = "/opt/initos/bin/$tool" ]]
+    done
+    for tool in cfs nix-cfs cfs-oci mesh-init ssh-mesh mesh; do
+        [[ -x "$work/sidecar/opt/ssh-mesh/bin/$tool" ]]
+        headers=$(readelf -lW -dW "$work/sidecar/opt/ssh-mesh/bin/$tool")
+        ! grep -Eq 'INTERP|[(]NEEDED[)]' <<< "$headers"
+    done
     login="$work/sidecar/opt/initos/bin/initos-login"
     [[ -x "$login" ]]
     [[ -x "$work/sidecar/opt/initos/bin/setup-initos-host" ]]

@@ -1,0 +1,10 @@
+# Optional fscache backing cache for 9p mounts (cache=fscache).
+[Service]
+Type = "exec"
+ExecStart = "/z/c/initos/fscache-bind"
+Restart = "on-failure"
+RestartSec = "10s"
+NoNewPrivileges = true
+
+[Environment]
+PATH = "/opt/initos/bin:/opt/busybox/bin:/bin:/usr/bin:/sbin"

@@ -14,13 +14,7 @@ remote = signer
 # remote = oci://ghcr.io/<owner>
 ```
 
-Never store trust keys in unencrypted `/z/initos/boot-cfs/trust`. Put persistent non-UEFI CFS signer keys on encrypted STATE under `/z/c/initos/trust/<16-hex-key-id>` (alongside `/z/c/initos/cfs.conf`). At boot, InitOS exports UEFI `db` certs and `/z/c/initos/trust/*` into tmpfs `/run/trust/cfs/` for root/system `cfs` (regular non-root users keep using `~/.config/cfs/` and ignore `/run/trust/cfs`).
-
-On hosts booted from an older initrd (or after changing `/z/c/initos/trust` without rebooting), run:
-
-```sh
-initos export-trust
-```
+Never store trust keys in unencrypted `/z/initos/boot-cfs/trust`. System `cfs` defaults to `/z/c/initos/trust/<16-hex-key-id>` on encrypted STATE (falling back to `/run/trust/cfs`, then `<cas>/trust`; regular non-root users use `~/.config/cfs/trust/`). (`initos export-trust` and `initos verify` remain available for debugging and inspecting UEFI `db` keys, but upgrades do not require them.)
 
 Pass `TARGET` explicitly to override `remote` or select `initos-boot-gpu` manually (NVIDIA hosts auto-select `initos-boot-gpu`).
 
@@ -44,7 +38,36 @@ Normal CFS images (such as `initos-signer`) use plain `cfs` against `/nix/var/cf
 - `initos-boot-next [--no-reboot]` sets one-shot `BootNext` via `efibootmgr -n` and reboots.
 - `initos-promote` moves `/run/initos/current-bootnum` to the front of `BootOrder` via `efibootmgr -o` while preserving other entries.
 
-## Unattended cron
+## Runtime packages
+
+After upgrading or booting a slot, pull runtime packages into `/opt`:
+
+```sh
+for pkg in remote-unlock ssh-mesh dmesh; do
+  cfs pull "$pkg"
+  d="/nix/var/cfs/checkouts/$pkg-$(basename "$(readlink "/nix/var/cfs/images/refs/$pkg.cfs")" | cut -c1-8)"
+  cfs checkout "$pkg" "$d"
+  ln -sfn "$d" "/opt/$pkg"
+done
+cfs pull ui && nix-cfs checkout ui
+```
+
+See [examples/home](../examples/home/README.md) for host-neutral `admin`, `system`, `net`, and `root` configs.
+
+## Upgrading from an older InitOS slot
+
+If the booted slot predates `/run/initos/*` or `cfs` boot upgrades, follow [Install or upgrade InitOS on an existing running system](2-install-existing.md).
+
+## Unattended auto-upgrade
+
+With `examples/home/admin/etc/mesh-init/initos-upgrade.toml` installed, register a daily `mesh-init` job:
+
+```sh
+mesh unix:///run/mesh/mesh-init/mesh.sock.fval mesh-init schedule_job \
+  'config={"name":"initos-upgrade","service":"initos-upgrade","schedule":{"periodic_secs":86400},"constraints":{"network_type":"any"},"persisted":true}'
+```
+
+Classic cron equivalent:
 
 ```cron
 0 4 * * * /mnt/initos/opt/initos/bin/initos-promote && /mnt/initos/opt/initos/bin/initos-upgrade && /mnt/initos/opt/initos/bin/initos-boot-next --no-reboot

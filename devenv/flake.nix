@@ -74,6 +74,7 @@
             postBuild = ''
               mkdir -p "$out/share/initos-dev"
               ln -s ${pkgs.pkgsStatic.busybox}/bin/busybox "$out/share/initos-dev/busybox"
+              ln -s ${pkgs.pkgsStatic.bash}/bin/bash "$out/share/initos-dev/bash"
               ln -s ${pkgs.pkgsStatic.bubblewrap}/bin/bwrap "$out/share/initos-dev/bwrap"
               cat > "$out/bin/activate" <<'EOF'
 # Source this file (do not execute): . <devenv>/bin/activate
@@ -128,6 +129,7 @@ esac
 _devenv_set_default USE_BUSYBOX "$_devenv_root/share/initos-dev/busybox"
 _devenv_set_default BUSYBOX "$USE_BUSYBOX"
 _devenv_set_default INITOS_TEST_BUSYBOX "$USE_BUSYBOX"
+_devenv_set_default BASH_BIN "$_devenv_root/share/initos-dev/bash"
 _devenv_set_default BWRAP_BIN "$_devenv_root/share/initos-dev/bwrap"
 
 _devenv_path_prepend "$_devenv_root/bin"

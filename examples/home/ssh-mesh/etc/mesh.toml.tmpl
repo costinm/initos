@@ -1,0 +1,11 @@
+# Optional outbound ssh-mesh tunnel template. Render with envsubst to /home/ssh-mesh/etc/mesh.toml.
+[clients.${PEER_NAME}]
+hostname = "${PEER_HOST}"
+port = 15022
+user = "root"
+keep_alive = true
+reconnect_interval_secs = 5
+keys = ["${PEER_PUBKEY}"]
+local_forward = [
+  { bind_address = "127.0.0.1", port = 15102, host = "127.0.0.1", host_port = 15102 },
+]
