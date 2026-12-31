@@ -389,7 +389,8 @@
         # Fetchable as one file with regctl; use the portable runtime only.
         tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
           -cf - -C opt/initos bin share | gzip -n > initos-installer.tar.gz
-        cp -L ${nixComposefs}/bin/{cfs,nix-cfs,cfs-oci} opt/initos/bin/
+        # initos-host-tools already includes cfs via initos-registry-tools.
+        cp -L ${nixComposefs}/bin/{nix-cfs,cfs-oci} opt/initos/bin/
         ln -sf nix-cfs opt/initos/bin/nix-composefs
         ln -sf cfs opt/initos/bin/composefs-sync
       '';
